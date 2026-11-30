@@ -530,3 +530,36 @@ fn per_field_analyzer_applies_by_field() {
     assert_eq!(reader.postings("body", "quick").unwrap(), vec![0]);
     assert_eq!(reader.postings("body", "The Quick Fox").unwrap(), vec![]);
 }
+
+#[test]
+fn english_analyzer_stems_at_index_time() {
+    use ruscene::analysis::EnglishAnalyzer;
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(EnglishAnalyzer::new())),
+        Box::new(directory.clone()),
+    );
+
+    let mut document = Document::new();
+    document.add(Field::text("body", "The dogs were running quickly"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // Stop words are gone and inflections are stemmed to a common root.
+    assert_eq!(reader.postings("body", "dog").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "run").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "the").unwrap(), vec![]);
+    assert_eq!(reader.postings("body", "dogs").unwrap(), vec![]);
+
+    let searcher = IndexSearcher::new(reader);
+    assert_eq!(
+        searcher
+            .search(&TermQuery::new("body", "run"), 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+}

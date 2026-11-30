@@ -320,6 +320,31 @@ impl Analyzer for StopAnalyzer {
     }
 }
 
+/// The default English analyzer: lowercase, stop words, then Porter stemming.
+///
+/// Lucene's `EnglishAnalyzer`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnglishAnalyzer;
+
+impl EnglishAnalyzer {
+    /// Creates an English analyzer.
+    pub const fn new() -> Self {
+        EnglishAnalyzer
+    }
+}
+
+impl Analyzer for EnglishAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = StopFilter::english().filter(tokens);
+        super::token_filter::PorterStemFilter::new().filter(tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +375,14 @@ mod tests {
         let analyzer: Box<dyn Analyzer> = Box::new(StandardAnalyzer::new());
         let copy = analyzer.clone();
         assert_eq!(copy.terms("body", "Fox"), ["fox"]);
+    }
+
+    #[test]
+    fn english_analyzer_stops_and_stems() {
+        let analyzer = EnglishAnalyzer::new();
+        assert_eq!(
+            analyzer.terms("body", "The running dogs are jumping"),
+            ["run", "dog", "jump"]
+        );
     }
 }

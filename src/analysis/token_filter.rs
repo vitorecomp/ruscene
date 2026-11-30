@@ -96,6 +96,32 @@ impl TokenFilter for StopFilter {
     }
 }
 
+/// Stems every token's term with the Porter algorithm.
+///
+/// Lucene's `PorterStemFilter`; expects lowercased English tokens.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PorterStemFilter;
+
+impl PorterStemFilter {
+    /// Creates a Porter stemming filter.
+    pub const fn new() -> Self {
+        PorterStemFilter
+    }
+}
+
+impl TokenFilter for PorterStemFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = super::porter_stemmer::stem(&token.term);
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 /// Drops tokens whose term is shorter than `min` or longer than `max` bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct LengthFilter {
@@ -154,6 +180,17 @@ mod tests {
         assert_eq!(tokens[0].position, 1);
         assert!(filter.contains("the"));
         assert!(!filter.contains("fox"));
+    }
+
+    #[test]
+    fn porter_filter_stems_terms() {
+        let tokens = PorterStemFilter::new().filter(vec![
+            token("running", 0),
+            token("caresses", 1),
+            token("happy", 2),
+        ]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["run", "caress", "happi"]);
     }
 
     #[test]

@@ -3,14 +3,16 @@
 //! Mirrors Lucene's `org.apache.lucene.analysis` package.
 
 pub mod analyzer;
+pub mod porter_stemmer;
 pub mod standard_analyzer;
 pub mod token_filter;
 pub mod tokenizer;
 
 pub use analyzer::{
-    Analyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper, SimpleAnalyzer,
-    StopAnalyzer, WhitespaceAnalyzer,
+    Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper,
+    SimpleAnalyzer, StopAnalyzer, WhitespaceAnalyzer,
 };
+pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
-pub use token_filter::{LengthFilter, LowerCaseFilter, StopFilter, TokenFilter};
+pub use token_filter::{LengthFilter, LowerCaseFilter, PorterStemFilter, StopFilter, TokenFilter};
 pub use tokenizer::Token;
