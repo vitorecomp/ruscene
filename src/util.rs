@@ -11,9 +11,11 @@ pub mod constants;
 pub mod crc32;
 pub mod math_util;
 pub mod packed;
+pub mod priority_queue;
 pub mod regex;
 pub mod string_helper;
 
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
 pub use constants::Version;
+pub use priority_queue::BoundedPriorityQueue;
 pub use regex::Regex;

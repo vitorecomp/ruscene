@@ -7,6 +7,8 @@
 //!
 //! [`IndexSearcher::collect`]: super::IndexSearcher::collect
 
+use crate::util::BoundedPriorityQueue;
+
 use super::{ScoreDoc, TopDocs};
 
 /// Receives each matching document while a query runs.
@@ -39,43 +41,45 @@ impl Collector for TotalHitCountCollector {
     }
 }
 
-/// Keeps every match and ranks them by score, like Lucene's `TopScoreDocCollector`.
-#[derive(Clone, Debug)]
+/// Keeps the best `top_n` matches, like Lucene's `TopScoreDocCollector`.
+#[derive(Debug)]
 pub struct TopScoreCollector {
-    top_n: usize,
-    hits: Vec<ScoreDoc>,
+    total: i64,
+    queue: BoundedPriorityQueue<ScoreDoc>,
 }
 
 impl TopScoreCollector {
     /// Creates a collector that will return the best `top_n` hits.
     pub fn new(top_n: usize) -> Self {
         TopScoreCollector {
-            top_n,
-            hits: Vec::new(),
+            total: 0,
+            queue: BoundedPriorityQueue::new(top_n, |a: &ScoreDoc, b: &ScoreDoc| {
+                // "less than" means "ranks after": lower score, then higher id.
+                a.score < b.score || (a.score == b.score && a.doc > b.doc)
+            }),
         }
     }
 
     /// The number of documents collected so far, before truncation.
     pub fn total_hits(&self) -> i64 {
-        self.hits.len() as i64
+        self.total
     }
 
     /// Ranks the collected hits and truncates to `top_n`.
-    pub fn into_top_docs(mut self) -> TopDocs {
-        self.hits
-            .sort_by(|a, b| b.score.total_cmp(&a.score).then(a.doc.cmp(&b.doc)));
-        let total_hits = self.hits.len() as i64;
-        self.hits.truncate(self.top_n);
+    pub fn into_top_docs(self) -> TopDocs {
+        let mut score_docs = self.queue.into_sorted_vec();
+        score_docs.reverse();
         TopDocs {
-            total_hits,
-            score_docs: self.hits,
+            total_hits: self.total,
+            score_docs,
         }
     }
 }
 
 impl Collector for TopScoreCollector {
     fn collect(&mut self, doc: i32, score: f32) {
-        self.hits.push(ScoreDoc { doc, score });
+        self.total += 1;
+        self.queue.insert_with_overflow(ScoreDoc { doc, score });
     }
 }
 
