@@ -43,6 +43,7 @@ pub struct IndexWriter {
     commit_data: BTreeMap<String, String>,
     merge_policy: Box<dyn MergePolicy>,
     merging: bool,
+    delete_all: bool,
     lock: Option<Box<dyn Lock>>,
 }
 
@@ -61,6 +62,7 @@ impl IndexWriter {
             commit_data: BTreeMap::new(),
             merge_policy,
             merging: false,
+            delete_all: false,
             lock: None,
         }
     }
@@ -123,6 +125,17 @@ impl IndexWriter {
             .push((field.to_string(), term.to_string()));
     }
 
+    /// Deletes every document in the index.
+    ///
+    /// Buffered documents and pending deletions are discarded, and the next
+    /// [`commit`](IndexWriter::commit) writes an index with no documents.
+    /// Documents added afterwards are committed normally.
+    pub fn delete_all(&mut self) {
+        self.buffer = SegmentWriter::with_analyzer(self.config.analyzer.clone());
+        self.pending_deletes.clear();
+        self.delete_all = true;
+    }
+
     /// Deletes every document containing `term` in `field`, then indexes
     /// `document` as its replacement.
     pub fn update_document(&mut self, field: &str, term: &str, document: Document) -> Result<()> {
@@ -137,13 +150,14 @@ impl IndexWriter {
 
     /// Flushes buffered changes and makes them visible to readers.
     ///
-    /// When there is nothing buffered and no deletions pending this is a no-op,
-    /// except that an empty commit is written if the index does not have one
-    /// yet.
+    /// When there is nothing buffered, no deletions pending and no pending
+    /// delete-all this is a no-op, except that an empty commit is written if the
+    /// index does not have one yet.
     pub fn commit(&mut self) -> Result<()> {
         let pending_deletes = std::mem::take(&mut self.pending_deletes);
+        let delete_all = std::mem::take(&mut self.delete_all);
 
-        if self.buffer.is_empty() && pending_deletes.is_empty() {
+        if self.buffer.is_empty() && pending_deletes.is_empty() && !delete_all {
             if read_latest(&*self.directory)?.is_none() {
                 let mut infos = SegmentInfos::new();
                 infos.set_id(random_id());
@@ -161,7 +175,10 @@ impl IndexWriter {
         // Apply pending deletes to the already-committed segments first, using
         // a reader that still sees the previous commit.
         let mut committed_segments = Vec::new();
-        if !pending_deletes.is_empty() && !infos.is_empty() {
+        if delete_all {
+            // `delete_all` drops every committed segment, leaving only the
+            // buffered documents added after the call.
+        } else if !pending_deletes.is_empty() && !infos.is_empty() {
             let reader = IndexReader::open(self.directory.clone_box())?;
             let ranges = reader.segment_ranges();
 
@@ -320,9 +337,10 @@ impl IndexWriter {
         self.directory.close()
     }
 
-    /// Whether there are buffered documents or pending deletions.
+    /// Whether there are buffered documents, pending deletions or a pending
+    /// delete-all.
     pub fn has_pending_changes(&self) -> bool {
-        !self.buffer.is_empty() || !self.pending_deletes.is_empty()
+        !self.buffer.is_empty() || !self.pending_deletes.is_empty() || self.delete_all
     }
 
     /// Discards buffered documents and pending deletions without committing.
@@ -331,6 +349,7 @@ impl IndexWriter {
     pub fn rollback(&mut self) {
         self.buffer = SegmentWriter::with_analyzer(self.config.analyzer.clone());
         self.pending_deletes.clear();
+        self.delete_all = false;
         let _ = self.release_lock();
     }
 

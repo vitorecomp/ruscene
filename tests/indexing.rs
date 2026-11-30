@@ -208,6 +208,32 @@ fn delete_documents_hides_matching_documents() {
 }
 
 #[test]
+fn delete_all_clears_the_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    add_document(&mut writer, "Two", "beta gamma", None);
+    writer.commit().unwrap();
+
+    writer.delete_all();
+    writer.commit().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory.clone())).unwrap();
+    assert_eq!(reader.num_docs(), 0);
+    assert_eq!(reader.num_segments(), 0);
+
+    // Documents added after `delete_all` are committed normally.
+    add_document(&mut writer, "Three", "gamma delta", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reopened = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reopened.num_docs(), 1);
+    assert_eq!(reopened.stored_field(0, "title"), Some("Three"));
+    assert_eq!(reopened.postings("body", "gamma").unwrap(), vec![0]);
+}
+
+#[test]
 fn delete_applies_to_uncommitted_documents() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
