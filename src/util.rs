@@ -9,6 +9,7 @@ pub mod automaton;
 pub mod bit_util;
 pub mod bitset;
 pub mod bytes_ref;
+pub mod char_ref;
 pub mod constants;
 pub mod crc32;
 pub mod int_ref;
@@ -20,6 +21,7 @@ pub mod string_helper;
 
 pub use automaton::LevenshteinAutomata;
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
+pub use char_ref::{CharsRef, CharsRefBuilder};
 pub use constants::Version;
 pub use int_ref::{IntsRef, IntsRefBuilder};
 pub use priority_queue::BoundedPriorityQueue;
