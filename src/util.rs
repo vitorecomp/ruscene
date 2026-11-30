@@ -1,8 +1,7 @@
 //! Low level value types and numeric primitives used across the crate.
 //!
-//! Mirrors Lucene's `org.apache.lucene.util` package. Only the pieces needed by
-//! the storage layer are implemented so far; the rest (FSTs, ...) arrive with
-//! the codec work.
+//! Mirrors Lucene's `org.apache.lucene.util` package. Only the pieces needed so
+//! far are implemented; the rest arrive as the port grows.
 
 pub mod array_util;
 pub mod automaton;
@@ -12,6 +11,7 @@ pub mod bytes_ref;
 pub mod char_ref;
 pub mod constants;
 pub mod crc32;
+pub mod fst;
 pub mod int_ref;
 pub mod math_util;
 pub mod numeric;
