@@ -2,8 +2,9 @@
 //! `org.apache.lucene.util.CharsRef`.
 //!
 //! `CharsRef` names a term as an owned character buffer plus an
-//! `[offset, offset + length)` window into it. Two references compare by their
-//! referenced characters, lexicographically.
+//! `[offset, offset + length)` window into it. Two references compare by the
+//! UTF-16 code units of their referenced characters (matching Lucene's Java
+//! `char[]` comparison), lexicographically.
 
 use std::cmp::Ordering;
 
@@ -80,8 +81,22 @@ impl PartialOrd for CharsRef {
 
 impl Ord for CharsRef {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_slice().cmp(other.as_slice())
+        // Lucene's `CharsRef.compareTo` compares UTF-16 code units (a Java
+        // `char[]`), not Unicode scalar values: a supplementary character's
+        // high surrogate (0xD800..0xDBFF) sorts before BMP code points above
+        // it. Match that by comparing the UTF-16 encodings.
+        utf16_units(self.as_slice()).cmp(&utf16_units(other.as_slice()))
     }
+}
+
+/// The UTF-16 code units of `text`, the ordering key Lucene uses for a `char[]`.
+fn utf16_units(text: &[char]) -> Vec<u16> {
+    let mut units = Vec::with_capacity(text.len());
+    for &ch in text {
+        let mut buffer = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buffer));
+    }
+    units
 }
 
 impl std::fmt::Display for CharsRef {
@@ -174,6 +189,15 @@ mod tests {
         assert!(a < b);
         // A proper prefix sorts before the longer sequence.
         assert!(a < c);
+    }
+
+    #[test]
+    fn orders_by_utf16_code_units() {
+        // A supplementary character's high surrogate (0xD83D) sorts before the
+        // BMP replacement character (0xFFFD), matching Lucene's char[] order.
+        let emoji = CharsRef::new("😀".chars().collect());
+        let replacement = CharsRef::new("\u{FFFD}".chars().collect());
+        assert!(emoji < replacement);
     }
 
     #[test]
