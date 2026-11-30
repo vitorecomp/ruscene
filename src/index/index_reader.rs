@@ -395,6 +395,37 @@ impl IndexReader {
         best
     }
 
+    /// The distinct terms of `field` that start with `prefix`, in byte order.
+    ///
+    /// Lucene's `PrefixQuery` expansion: seek the FST to `prefix`, then walk
+    /// forward while the terms still share the prefix.
+    pub fn terms_with_prefix(&self, field: &str, prefix: &str) -> Vec<String> {
+        let mut terms = BTreeSet::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let Some(mut iter) = segment.terms.terms_enum(info.number()) else {
+                continue;
+            };
+            let mut entry = match iter.seek_ceil(prefix) {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            while let Some((term, _)) = entry {
+                if !term.starts_with(prefix) {
+                    break;
+                }
+                terms.insert(term);
+                entry = match iter.next() {
+                    Ok(entry) => entry,
+                    Err(_) => break,
+                };
+            }
+        }
+        terms.into_iter().collect()
+    }
+
     fn segment_for(&self, doc_id: i32) -> Option<&SegmentReader> {
         self.segments
             .iter()

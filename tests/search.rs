@@ -131,6 +131,22 @@ fn term_expanding_queries() {
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 3]);
 
+    // The FST-backed prefix expansion agrees with filtering every term.
+    let all = searcher.reader().terms("body");
+    let expected: Vec<String> = all
+        .iter()
+        .filter(|term| term.starts_with("bro"))
+        .cloned()
+        .collect();
+    assert_eq!(searcher.reader().terms_with_prefix("body", "bro"), expected);
+    assert_eq!(searcher.reader().terms_with_prefix("body", ""), all);
+    assert!(
+        searcher
+            .reader()
+            .terms_with_prefix("body", "zzz")
+            .is_empty()
+    );
+
     let wildcard = WildcardQuery::new("body", "*ox");
     let mut docs = searcher.search(&wildcard, 10).unwrap().doc_ids();
     docs.sort_unstable();

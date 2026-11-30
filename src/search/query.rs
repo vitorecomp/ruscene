@@ -758,12 +758,9 @@ impl PrefixQuery {
 
 impl Query for PrefixQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        let terms: Vec<String> = searcher
+        let terms = searcher
             .reader()
-            .terms(&self.field)
-            .into_iter()
-            .filter(|term| term.starts_with(&self.prefix))
-            .collect();
+            .terms_with_prefix(&self.field, &self.prefix);
         union_term_scores(searcher, &self.field, &terms)
     }
 
