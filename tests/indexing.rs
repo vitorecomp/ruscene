@@ -563,3 +563,38 @@ fn english_analyzer_stems_at_index_time() {
         1
     );
 }
+
+#[test]
+fn synonyms_are_indexed_at_the_same_position() {
+    use ruscene::analysis::{FilteringAnalyzer, StandardAnalyzer, SynonymFilter};
+
+    let analyzer = FilteringAnalyzer::new(
+        Box::new(StandardAnalyzer::new()),
+        Box::new(SynonymFilter::new([("tv", vec!["television"])])),
+    );
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(analyzer)),
+        Box::new(directory.clone()),
+    );
+    let mut document = Document::new();
+    document.add(Field::text("body", "a tv show"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // Both the original and its synonym are indexed.
+    assert_eq!(reader.postings("body", "tv").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "television").unwrap(), vec![0]);
+
+    // Searching the synonym finds the document.
+    let searcher = IndexSearcher::new(reader);
+    assert_eq!(
+        searcher
+            .search(&TermQuery::new("body", "television"), 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+}

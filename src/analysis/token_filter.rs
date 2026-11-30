@@ -5,7 +5,7 @@
 //! vector. Filters that drop tokens (like [`StopFilter`]) leave position gaps
 //! intact so phrase queries still see the original spacing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::tokenizer::Token;
@@ -355,6 +355,73 @@ impl TokenFilter for EdgeNGramTokenFilter {
     }
 }
 
+/// Adds synonyms as extra tokens sharing the matched token's position.
+///
+/// Lucene's `SynonymFilter`: every key is replaced by itself plus its listed
+/// synonyms, all at the same position so phrase queries treat them as
+/// alternatives at that slot.
+#[derive(Clone, Debug, Default)]
+pub struct SynonymFilter {
+    synonyms: BTreeMap<String, Vec<String>>,
+}
+
+impl SynonymFilter {
+    /// Creates a filter that adds each synonym in `pairs` for its key.
+    pub fn new<I, K, V, S>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let synonyms = pairs
+            .into_iter()
+            .map(|(key, values)| {
+                let values: Vec<String> = values.into_iter().map(Into::into).collect();
+                (key.into(), values)
+            })
+            .collect();
+        SynonymFilter { synonyms }
+    }
+
+    /// Adds `synonyms` for `key`, returning the filter for chaining.
+    pub fn with_synonyms<I, S>(mut self, key: impl Into<String>, synonyms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.synonyms
+            .insert(key.into(), synonyms.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
+impl TokenFilter for SynonymFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result = Vec::new();
+        for token in tokens {
+            let extras = self.synonyms.get(&token.term);
+            result.push(token.clone());
+            if let Some(list) = extras {
+                for synonym in list {
+                    if *synonym == token.term {
+                        continue;
+                    }
+                    result.push(Token {
+                        term: synonym.clone(),
+                        ..token.clone()
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +480,17 @@ mod tests {
         let trailing = EdgeNGramTokenFilter::from_end(1, 2).filter(vec![token("abcd", 0)]);
         let terms: Vec<&str> = trailing.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["d", "cd"]);
+    }
+
+    #[test]
+    fn synonym_filter_adds_alternatives_at_the_same_position() {
+        let filter = SynonymFilter::new([("tv", vec!["television", "telly"])]);
+        let tokens = filter.filter(vec![token("tv", 0), token("show", 1)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["tv", "television", "telly", "show"]);
+        // The synonyms share the source token's position and offsets.
+        assert_eq!(tokens[1].position, 0);
+        assert_eq!(tokens[0].start_offset, tokens[1].start_offset);
     }
 
     #[test]
