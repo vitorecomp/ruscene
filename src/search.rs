@@ -12,6 +12,7 @@ pub mod query;
 pub mod query_parser;
 pub mod similarity;
 pub mod sort;
+pub mod spell;
 pub mod top_docs;
 
 pub use explanation::Explanation;
@@ -27,4 +28,5 @@ pub use query::{
 pub use query_parser::QueryParser;
 pub use similarity::{BM25Similarity, Similarity};
 pub use sort::{Sort, SortField};
+pub use spell::DirectSpellChecker;
 pub use top_docs::{ScoreDoc, TopDocs};

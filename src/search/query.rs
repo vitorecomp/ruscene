@@ -683,7 +683,7 @@ fn wildcard_match(pattern: &[char], text: &[char]) -> bool {
 }
 
 /// Whether the Levenshtein distance between `a` and `b` is at most `max_edits`.
-fn within_edits(a: &[char], b: &[char], max_edits: usize) -> bool {
+pub(crate) fn within_edits(a: &[char], b: &[char], max_edits: usize) -> bool {
     if a.len().abs_diff(b.len()) > max_edits {
         return false;
     }
