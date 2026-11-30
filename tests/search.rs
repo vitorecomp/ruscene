@@ -4,7 +4,7 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
-    IntervalQuery, Intervals, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
+    IntervalQuery, Intervals, LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
     NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort,
     SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery,
     TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
@@ -318,6 +318,41 @@ fn facets_count_sorted_doc_values() {
     assert_eq!(counts.count("red"), 3);
     assert_eq!(counts.count("blue"), 1);
     assert_eq!(counts.top(1), vec![("red", 3)]);
+}
+
+#[test]
+fn long_range_facets_count_buckets() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for price in [5, 10, 15, 20, 25] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::numeric("price", price));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let ranges = vec![
+        LongRange::new("cheap", 0, 9),
+        LongRange::new("mid", 10, 19),
+        LongRange::new("pricey", 20, 100),
+    ];
+    let counts = searcher
+        .long_range_facet_counts(&MatchAllDocsQuery, "price", &ranges)
+        .unwrap();
+    assert_eq!(counts.count("cheap"), 1);
+    assert_eq!(counts.count("mid"), 2);
+    assert_eq!(counts.count("pricey"), 2);
+    assert_eq!(counts.values(), 5);
+
+    // Ranges are only counted over the query's hits.
+    let counts = searcher
+        .long_range_facet_counts(&TermQuery::new("body", "nothing"), "price", &ranges)
+        .unwrap();
+    assert_eq!(counts.values(), 0);
+    assert_eq!(counts.count("mid"), 0);
 }
 
 #[test]

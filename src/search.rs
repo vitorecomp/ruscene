@@ -13,6 +13,7 @@ pub mod intervals;
 pub mod more_like_this;
 pub mod query;
 pub mod query_parser;
+pub mod range_facet;
 pub mod similarity;
 pub mod sort;
 pub mod spans;
@@ -33,6 +34,7 @@ pub use query::{
     PrefixQuery, Query, RegexpQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
+pub use range_facet::{LongRange, RangeFacetCounts};
 pub use similarity::{BM25Similarity, Similarity};
 pub use sort::{Sort, SortField};
 pub use spans::{Span, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery};
