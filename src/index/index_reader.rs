@@ -229,6 +229,59 @@ impl IndexReader {
         Ok(entries)
     }
 
+    /// Global document ids, frequencies and positions for `term`, ascending.
+    pub fn postings_detailed(&self, field: &str, term: &str) -> Result<Vec<(i32, i32, Vec<i32>)>> {
+        let mut entries = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            if let Some(postings) = segment.postings.postings(number, term)? {
+                for posting in postings {
+                    entries.push((
+                        segment.doc_base + posting.doc,
+                        posting.freq,
+                        posting.positions,
+                    ));
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|&(doc, _, _)| doc);
+        Ok(entries)
+    }
+
+    /// The number of documents that contain `term` in `field`.
+    pub fn doc_freq(&self, field: &str, term: &str) -> i32 {
+        let mut total = 0;
+        for segment in &self.segments {
+            if let Some(info) = segment.field_infos.field_info(field)
+                && let Some(term_info) = segment.postings.term_info(info.number(), term)
+            {
+                total += term_info.doc_freq;
+            }
+        }
+        total
+    }
+
+    /// The summed field length across all documents, used for average length.
+    ///
+    /// When a field has norms, their byte values are summed; otherwise each
+    /// document is treated as length one.
+    pub fn field_length_sum(&self, field: &str) -> i64 {
+        let mut total = 0;
+        for segment in &self.segments {
+            if let Some(info) = segment.field_infos.field_info(field) {
+                if let Some(bytes) = segment.norms.get(&info.number()) {
+                    total += bytes.iter().map(|&byte| i64::from(byte)).sum::<i64>();
+                } else {
+                    total += i64::from(segment.max_doc());
+                }
+            }
+        }
+        total
+    }
+
     /// The stored norm byte for a document's field, if the field has norms.
     pub fn norms(&self, doc_id: i32, field: &str) -> Option<u8> {
         let segment = self.segment_for(doc_id)?;

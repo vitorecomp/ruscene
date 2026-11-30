@@ -1,0 +1,14 @@
+//! Search: evaluating queries against an index.
+//!
+//! Mirrors Lucene's `org.apache.lucene.search` package. [`IndexSearcher`] runs a
+//! [`Query`] and returns a ranked [`TopDocs`], scored with [`BM25Similarity`].
+
+pub mod index_searcher;
+pub mod query;
+pub mod similarity;
+pub mod top_docs;
+
+pub use index_searcher::IndexSearcher;
+pub use query::{BooleanQuery, MatchAllDocsQuery, Occur, PhraseQuery, Query, TermQuery};
+pub use similarity::BM25Similarity;
+pub use top_docs::{ScoreDoc, TopDocs};

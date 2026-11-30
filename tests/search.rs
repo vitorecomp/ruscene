@@ -1,0 +1,138 @@
+//! End-to-end search tests: index documents, then rank them with queries.
+
+use ruscene::document::{Document, Field};
+use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
+use ruscene::search::{
+    BooleanQuery, IndexSearcher, MatchAllDocsQuery, Occur, PhraseQuery, Query, TermQuery,
+};
+use ruscene::store::RamDirectory;
+
+fn build_searcher() -> IndexSearcher {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let corpus = [
+        ("Doc A", "the quick brown fox jumps"),
+        ("Doc B", "the lazy dog sleeps all day"),
+        ("Doc C", "quick quick quick fox fox"),
+        ("Doc D", "a slow brown bear"),
+    ];
+    for (title, body) in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        document.add(Field::stored("title", title));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap())
+}
+
+#[test]
+fn term_query_matches_and_ranks() {
+    let searcher = build_searcher();
+
+    let query = TermQuery::new("body", "fox");
+    let top = searcher.search(&query, 10).unwrap();
+    assert_eq!(top.total_hits, 2);
+    // Doc C repeats "fox", so it outscores Doc A.
+    assert_eq!(top.doc_ids(), vec![2, 0]);
+    assert!(top.score_docs[0].score > top.score_docs[1].score);
+
+    assert_eq!(
+        searcher
+            .search(&TermQuery::new("body", "absent"), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+}
+
+#[test]
+fn top_n_truncates_but_reports_total() {
+    let searcher = build_searcher();
+    let top = searcher.search(&MatchAllDocsQuery, 2).unwrap();
+    assert_eq!(top.total_hits, 4);
+    assert_eq!(top.len(), 2);
+}
+
+#[test]
+fn phrase_query_requires_adjacency() {
+    let searcher = build_searcher();
+
+    let phrase = PhraseQuery::new("body", vec!["brown".to_string(), "fox".to_string()]);
+    let top = searcher.search(&phrase, 10).unwrap();
+    assert_eq!(top.doc_ids(), vec![0]);
+
+    // "fox brown" never occurs, and the terms are not adjacent in Doc A
+    // ("brown fox" is, but this is the reversed phrase).
+    let reversed = PhraseQuery::new("body", vec!["fox".to_string(), "brown".to_string()]);
+    assert_eq!(searcher.search(&reversed, 10).unwrap().total_hits, 0);
+
+    // Non-adjacent terms do not match as a phrase: "the" and "fox" are three
+    // positions apart in Doc A.
+    let gap = PhraseQuery::new("body", vec!["the".to_string(), "fox".to_string()]);
+    assert_eq!(searcher.search(&gap, 10).unwrap().total_hits, 0);
+}
+
+#[test]
+fn boolean_query_combines_clauses() {
+    let searcher = build_searcher();
+
+    let mut query = BooleanQuery::new();
+    query.add(Occur::Must, Box::new(TermQuery::new("body", "brown")));
+    query.add(Occur::MustNot, Box::new(TermQuery::new("body", "bear")));
+    let top = searcher.search(&query, 10).unwrap();
+    // Doc A has brown without bear; Doc D has both and is excluded.
+    assert_eq!(top.doc_ids(), vec![0]);
+
+    let should = BooleanQuery::new()
+        .with(Occur::Should, Box::new(TermQuery::new("body", "bear")))
+        .with(Occur::Should, Box::new(TermQuery::new("body", "dog")));
+    let mut docs = searcher.search(&should, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![1, 3]);
+
+    // A MUST clause restores a matching doc even if it has no SHOULD term.
+    let with_optional_should = BooleanQuery::new()
+        .with(Occur::Must, Box::new(TermQuery::new("body", "brown")))
+        .with(Occur::Should, Box::new(TermQuery::new("body", "quick")));
+    let mut docs = searcher
+        .search(&with_optional_should, 10)
+        .unwrap()
+        .doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+}
+
+#[test]
+fn stored_fields_and_description() {
+    let searcher = build_searcher();
+    let query = TermQuery::new("body", "fox");
+    assert_eq!(query.describe(), "body:fox");
+
+    let top = searcher.search(&query, 10).unwrap();
+    let best = top.score_docs[0].doc;
+    assert_eq!(searcher.reader().stored_field(best, "title"), Some("Doc C"));
+}
+
+#[test]
+fn queries_are_usable_as_trait_objects() {
+    let searcher = build_searcher();
+    let queries: Vec<Box<dyn Query>> = vec![
+        Box::new(TermQuery::new("body", "quick")),
+        Box::new(MatchAllDocsQuery),
+        Box::new(PhraseQuery::new(
+            "body",
+            vec!["quick".to_string(), "brown".to_string()],
+        )),
+    ];
+    let counts: Vec<i64> = queries
+        .iter()
+        .map(|query| searcher.count(query.as_ref()).unwrap())
+        .collect();
+    // "quick" appears in A and C; MatchAll matches everything; and "quick
+    // brown" is adjacent in A.
+    assert_eq!(counts, vec![2, 4, 1]);
+}

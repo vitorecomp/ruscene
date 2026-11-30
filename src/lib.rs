@@ -9,6 +9,7 @@
 //! - [`document`] – the in-memory document/field model
 //! - [`codecs`] – on-disk file formats and their codec framing
 //! - [`index`] – index writing and reading
+//! - [`search`] – queries, scoring and ranked results
 //!
 //! [Apache Lucene]: https://lucene.apache.org/
 
@@ -17,6 +18,7 @@ pub mod codecs;
 pub mod document;
 pub mod error;
 pub mod index;
+pub mod search;
 pub mod store;
 pub mod util;
 

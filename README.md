@@ -54,6 +54,10 @@ A full indexing round trip lives in `cargo run --example index_roundtrip`:
 documents are analyzed and written to an inverted index by `IndexWriter`, then
 read back through `IndexReader` (stored fields, postings and term lookup).
 
+Queries and ranking are shown in `cargo run --example search`: the same index is
+searched with `TermQuery`, `PhraseQuery` and `BooleanQuery`, with hits ranked by
+`BM25Similarity` through `IndexSearcher`.
+
 ## Lucene integration
 
 To integrategrate both the libs the example is give on the examples folder
