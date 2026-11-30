@@ -280,6 +280,7 @@ impl TokenFilter for NGramTokenFilter {
                         position: token.position,
                         start_offset,
                         end_offset,
+                        ..Token::default()
                     });
                 }
             }
@@ -347,6 +348,7 @@ impl TokenFilter for EdgeNGramTokenFilter {
                     position: token.position,
                     start_offset,
                     end_offset,
+                    ..Token::default()
                 });
             }
         }
@@ -413,6 +415,9 @@ impl TokenFilter for ShingleFilter {
                     position: tokens[start].position,
                     start_offset: tokens[start].start_offset,
                     end_offset: tokens[end - 1].end_offset,
+                    // A shingle spans its constituent tokens' positions.
+                    position_length: (end - start) as i32,
+                    ..Token::default()
                 });
             }
         }
@@ -548,6 +553,7 @@ impl TokenFilter for TrimFilter {
                     position: token.position,
                     start_offset: token.start_offset + leading,
                     end_offset: token.end_offset.saturating_sub(trailing),
+                    ..Token::default()
                 })
             })
             .collect()
@@ -611,6 +617,7 @@ impl TokenFilter for ElisionFilter {
                     position: token.position,
                     start_offset: token.start_offset + removed,
                     end_offset: token.end_offset,
+                    ..Token::default()
                 }
             })
             .collect()
@@ -700,6 +707,9 @@ impl TokenFilter for CommonGramsFilter {
                     position: token.position,
                     start_offset: previous.start_offset,
                     end_offset: token.end_offset,
+                    // The bigram spans the previous and current positions.
+                    position_length: 2,
+                    ..Token::default()
                 });
             }
         }
@@ -938,6 +948,7 @@ impl TokenFilter for FingerprintFilter {
             position: 0,
             start_offset: 0,
             end_offset: 0,
+            ..Token::default()
         }]
     }
 
@@ -1087,6 +1098,7 @@ mod tests {
             position,
             start_offset: 0,
             end_offset: 0,
+            ..Token::default()
         }
     }
 

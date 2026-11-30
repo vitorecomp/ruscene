@@ -51,6 +51,7 @@ fn make_token(text: &str, start: usize, end: usize, position: i32) -> Token {
         position,
         start_offset: start,
         end_offset: end,
+        ..Token::default()
     }
 }
 

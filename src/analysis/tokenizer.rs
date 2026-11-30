@@ -9,7 +9,11 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// One analyzed term, with its position and character offsets.
+use crate::util::BytesRef;
+
+/// One analyzed term, with its position, character offsets, and the optional
+/// attributes Lucene carries alongside the term text (position length, payload,
+/// and token type).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     /// The normalized term text.
@@ -20,6 +24,62 @@ pub struct Token {
     pub start_offset: usize,
     /// Byte offset one past the term's last character.
     pub end_offset: usize,
+    /// How many positions this token spans; `1` except for multi-token graphs
+    /// such as shingles and synonyms (Lucene's `PositionLengthAttribute`).
+    pub position_length: i32,
+    /// An optional single-payload byte sequence (Lucene's `PayloadAttribute`).
+    pub payload: Option<BytesRef>,
+    /// The token's category, e.g. `"word"` or `"num"` (Lucene's
+    /// `TypeAttribute`, defaulting to `"word"`).
+    pub token_type: String,
+}
+
+impl Default for Token {
+    /// A token with no text or position, `position_length` of `1`, no payload,
+    /// and the `"word"` type — the attribute defaults Lucene starts from.
+    fn default() -> Self {
+        Token {
+            term: String::new(),
+            position: 0,
+            start_offset: 0,
+            end_offset: 0,
+            position_length: 1,
+            payload: None,
+            token_type: "word".to_string(),
+        }
+    }
+}
+
+impl Token {
+    /// Creates a token from the required core fields, filling the optional
+    /// attributes with their defaults.
+    pub fn new(term: String, position: i32, start_offset: usize, end_offset: usize) -> Self {
+        Token {
+            term,
+            position,
+            start_offset,
+            end_offset,
+            ..Token::default()
+        }
+    }
+
+    /// Sets the position length (how many positions the token spans).
+    pub fn with_position_length(mut self, position_length: i32) -> Self {
+        self.position_length = position_length;
+        self
+    }
+
+    /// Attaches a payload to the token.
+    pub fn with_payload(mut self, payload: BytesRef) -> Self {
+        self.payload = Some(payload);
+        self
+    }
+
+    /// Sets the token's category.
+    pub fn with_token_type(mut self, token_type: impl Into<String>) -> Self {
+        self.token_type = token_type.into();
+        self
+    }
 }
 
 /// Splits raw text into a first draft of tokens.
@@ -44,12 +104,7 @@ fn none_if_empty(text: &str) -> bool {
 
 /// Builds a token spanning `text[start..end]` with the given term text.
 fn token(term: String, start: usize, end: usize, position: i32) -> Token {
-    Token {
-        term,
-        position,
-        start_offset: start,
-        end_offset: end,
-    }
+    Token::new(term, position, start, end)
 }
 
 /// Splits text on whitespace, preserving case.

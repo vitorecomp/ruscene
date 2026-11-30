@@ -79,6 +79,7 @@ impl Analyzer for KeywordAnalyzer {
             position: 0,
             start_offset: 0,
             end_offset: text.len(),
+            ..Token::default()
         }]
     }
 
@@ -114,6 +115,7 @@ impl Analyzer for WhitespaceAnalyzer {
                         position,
                         start_offset: begin,
                         end_offset: offset,
+                        ..Token::default()
                     });
                     position += 1;
                 }
@@ -127,6 +129,7 @@ impl Analyzer for WhitespaceAnalyzer {
                 position,
                 start_offset: begin,
                 end_offset: text.len(),
+                ..Token::default()
             });
         }
         tokens
@@ -263,6 +266,7 @@ fn simple_token(text: &str, start: usize, end: usize, position: i32) -> Token {
         position,
         start_offset: start,
         end_offset: end,
+        ..Token::default()
     }
 }
 
