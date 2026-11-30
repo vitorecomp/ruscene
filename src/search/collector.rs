@@ -15,6 +15,14 @@ use super::{ScoreDoc, TopDocs};
 pub trait Collector {
     /// Called once per match, in ascending document-id order.
     fn collect(&mut self, doc: i32, score: f32);
+
+    /// Whether collection may stop early.
+    ///
+    /// Checked by the searcher after every [`collect`](Collector::collect); the
+    /// default never terminates.
+    fn is_terminated(&self) -> bool {
+        false
+    }
 }
 
 /// Counts the matches, like Lucene's `TotalHitCountCollector`.
@@ -83,6 +91,125 @@ impl Collector for TopScoreCollector {
     }
 }
 
+/// Records the highest score seen.
+///
+/// Lucene's `MaxScoreCollector`.
+#[derive(Clone, Copy, Debug)]
+pub struct MaxScoreCollector {
+    max: f32,
+    count: i64,
+}
+
+impl Default for MaxScoreCollector {
+    fn default() -> Self {
+        MaxScoreCollector {
+            max: f32::NEG_INFINITY,
+            count: 0,
+        }
+    }
+}
+
+impl MaxScoreCollector {
+    /// Creates an empty collector.
+    pub fn new() -> Self {
+        MaxScoreCollector::default()
+    }
+
+    /// The highest score seen, or `NEG_INFINITY` when nothing matched.
+    pub fn max_score(&self) -> f32 {
+        self.max
+    }
+
+    /// The number of documents collected.
+    pub fn count(&self) -> i64 {
+        self.count
+    }
+}
+
+impl Collector for MaxScoreCollector {
+    fn collect(&mut self, _doc: i32, score: f32) {
+        self.count += 1;
+        if score > self.max {
+            self.max = score;
+        }
+    }
+}
+
+/// Buffers every `(doc, score)` pair for later reuse.
+///
+/// Lucene's `CachingCollector`; handy when one query's hits feed several
+/// post-processing steps.
+#[derive(Clone, Debug, Default)]
+pub struct CachingCollector {
+    hits: Vec<ScoreDoc>,
+}
+
+impl CachingCollector {
+    /// Creates an empty caching collector.
+    pub fn new() -> Self {
+        CachingCollector::default()
+    }
+
+    /// The buffered hits, in collection (ascending document-id) order.
+    pub fn hits(&self) -> &[ScoreDoc] {
+        &self.hits
+    }
+
+    /// The number of buffered hits.
+    pub fn len(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// Whether no document was collected.
+    pub fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+}
+
+impl Collector for CachingCollector {
+    fn collect(&mut self, doc: i32, score: f32) {
+        self.hits.push(ScoreDoc { doc, score });
+    }
+}
+
+/// Stops collecting once a deadline passes, forwarding to an inner collector.
+///
+/// Lucene's `TimeLimitingCollector`, simplified to a hard deadline.
+pub struct TimeLimitingCollector<C: Collector> {
+    inner: C,
+    deadline: std::time::Instant,
+}
+
+impl<C: Collector> TimeLimitingCollector<C> {
+    /// Wraps `inner`, terminating once `budget` has elapsed.
+    pub fn new(inner: C, budget: std::time::Duration) -> Self {
+        TimeLimitingCollector {
+            inner,
+            deadline: std::time::Instant::now() + budget,
+        }
+    }
+
+    /// A reference to the wrapped collector.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+
+    /// Consumes the wrapper, returning the wrapped collector.
+    pub fn into_inner(self) -> C {
+        self.inner
+    }
+}
+
+impl<C: Collector> Collector for TimeLimitingCollector<C> {
+    fn collect(&mut self, doc: i32, score: f32) {
+        self.inner.collect(doc, score);
+    }
+
+    fn is_terminated(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +231,35 @@ mod tests {
         let top = collector.into_top_docs();
         assert_eq!(top.total_hits, 3);
         assert_eq!(top.doc_ids(), vec![1, 2]);
+    }
+
+    #[test]
+    fn max_score_collector_tracks_the_peak() {
+        let mut collector = MaxScoreCollector::new();
+        assert_eq!(collector.max_score(), f32::NEG_INFINITY);
+        collector.collect(0, 1.0);
+        collector.collect(1, 4.0);
+        collector.collect(2, 2.0);
+        assert_eq!(collector.count(), 3);
+        assert_eq!(collector.max_score(), 4.0);
+    }
+
+    #[test]
+    fn caching_collector_buffers_hits() {
+        let mut collector = CachingCollector::new();
+        collector.collect(2, 0.5);
+        collector.collect(5, 1.5);
+        assert_eq!(collector.len(), 2);
+        assert_eq!(collector.hits()[1].doc, 5);
+    }
+
+    #[test]
+    fn time_limiting_collector_terminates_after_a_zero_budget() {
+        let mut collector =
+            TimeLimitingCollector::new(TotalHitCountCollector::new(), std::time::Duration::ZERO);
+        collector.collect(0, 1.0);
+        // A zero budget has already elapsed, so the searcher would stop here.
+        assert!(collector.is_terminated());
+        assert_eq!(collector.into_inner().count(), 1);
     }
 }

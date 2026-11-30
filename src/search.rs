@@ -20,7 +20,10 @@ pub mod spans;
 pub mod spell;
 pub mod top_docs;
 
-pub use collector::{Collector, TopScoreCollector, TotalHitCountCollector};
+pub use collector::{
+    CachingCollector, Collector, MaxScoreCollector, TimeLimitingCollector, TopScoreCollector,
+    TotalHitCountCollector,
+};
 pub use explanation::Explanation;
 pub use facet::FacetCounts;
 pub use function_score::{FunctionScoreQuery, ScoreMode};

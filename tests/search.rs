@@ -1047,3 +1047,29 @@ fn sorted_set_facets_count_distinct_values_per_document() {
     assert_eq!(counts.count("green"), 1);
     assert_eq!(counts.len(), 3);
 }
+
+#[test]
+fn collectors_receive_query_hits() {
+    use ruscene::search::{CachingCollector, MaxScoreCollector, TimeLimitingCollector};
+
+    let searcher = build_searcher();
+
+    let mut max = MaxScoreCollector::new();
+    searcher.collect(&MatchAllDocsQuery, &mut max).unwrap();
+    assert_eq!(max.count(), 4);
+    assert!(max.max_score() > 0.0);
+
+    let mut cache = CachingCollector::new();
+    searcher
+        .collect(&TermQuery::new("body", "fox"), &mut cache)
+        .unwrap();
+    assert_eq!(cache.hits().len(), 2);
+
+    // A zero time budget stops collection after the first hit.
+    let mut limited = TimeLimitingCollector::new(
+        ruscene::search::TotalHitCountCollector::new(),
+        std::time::Duration::ZERO,
+    );
+    searcher.collect(&MatchAllDocsQuery, &mut limited).unwrap();
+    assert_eq!(limited.into_inner().count(), 1);
+}

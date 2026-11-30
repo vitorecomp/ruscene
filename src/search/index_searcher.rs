@@ -97,6 +97,9 @@ impl IndexSearcher {
     pub fn collect(&self, query: &dyn Query, collector: &mut dyn Collector) -> Result<()> {
         for (doc, score) in query.matches(self)? {
             collector.collect(doc, score);
+            if collector.is_terminated() {
+                break;
+            }
         }
         Ok(())
     }
