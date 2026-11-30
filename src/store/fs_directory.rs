@@ -252,10 +252,12 @@ impl IndexInput for FsIndexInput {
     }
 
     fn slice(&self, description: &str, offset: u64, length: u64) -> Result<Box<dyn IndexInput>> {
-        if offset + length > self.length {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| Error::illegal_argument("slice offset overflows".to_string()))?;
+        if end > self.length {
             return Err(Error::illegal_argument(format!(
-                "slice [{offset}, {}) exceeds file length {}",
-                offset + length,
+                "slice [{offset}, {end}) exceeds file length {}",
                 self.length
             )));
         }

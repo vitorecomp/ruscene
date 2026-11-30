@@ -946,3 +946,47 @@ fn writer_create_takes_an_exclusive_lock() {
     let reader = IndexReader::open(Box::new(directory)).unwrap();
     assert_eq!(reader.num_docs(), 2);
 }
+
+#[test]
+fn merged_postings_enum_skips_deleted_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Segment 0 holds docs 0 and 1; segment 1 holds doc 2.
+    for body in ["brown fox", "brown dog"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    let mut document = Document::new();
+    document.add(Field::text("body", "brown bear"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+
+    // Delete doc 1 (the "brown dog" in segment 0) by its unique term.
+    writer.delete_documents("body", "dog");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 2);
+    assert_eq!(reader.num_docs(), 2);
+
+    let expected = reader.postings_detailed("body", "brown").unwrap();
+    assert_eq!(
+        expected.iter().map(|(doc, _, _)| *doc).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+
+    let mut cursor = reader.postings_enum("body", "brown").unwrap().unwrap();
+    let mut streamed = Vec::new();
+    while let Some(doc) = cursor.next_doc().unwrap() {
+        let freq = cursor.freq();
+        let mut positions = Vec::new();
+        while let Some(position) = cursor.next_position().unwrap() {
+            positions.push(position);
+        }
+        streamed.push((doc, freq, positions));
+    }
+    assert_eq!(streamed, expected);
+}

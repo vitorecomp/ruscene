@@ -91,10 +91,12 @@ impl IndexInput for ByteArrayDataInput {
     }
 
     fn slice(&self, _description: &str, offset: u64, length: u64) -> Result<Box<dyn IndexInput>> {
-        if offset + length > self.bytes.len() as u64 {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| Error::illegal_argument("slice offset overflows".to_string()))?;
+        if end > self.bytes.len() as u64 {
             return Err(Error::illegal_argument(format!(
-                "slice [{offset}, {}) exceeds buffer length {}",
-                offset + length,
+                "slice [{offset}, {end}) exceeds buffer length {}",
                 self.bytes.len()
             )));
         }

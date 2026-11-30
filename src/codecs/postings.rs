@@ -86,6 +86,7 @@ pub fn write_all(fields: &[FieldPostings]) -> Result<PostingsFiles> {
 
         let mut terms = BTreeMap::new();
         for (term, postings) in &field.terms {
+            validate_postings(term, postings, field.has_positions)?;
             let offset = section.len() as u64;
             let encoded = encode_term(postings, field.has_positions);
             section.write_bytes(&encoded)?;
@@ -118,6 +119,36 @@ pub fn write_all(fields: &[FieldPostings]) -> Result<PostingsFiles> {
         pst: pst.into_bytes(),
         terms,
     })
+}
+
+/// Validates a term's postings before encoding, so a hand-built `Posting`
+/// cannot silently desync the decoder (which trusts `freq`, doc order and the
+/// delta-encoded positions).
+fn validate_postings(term: &str, postings: &[Posting], has_positions: bool) -> Result<()> {
+    let mut previous_doc = -1i32;
+    for posting in postings {
+        if posting.doc <= previous_doc {
+            return Err(Error::illegal_argument(format!(
+                "postings for {term:?} are not in ascending doc order: {} after {}",
+                posting.doc, previous_doc
+            )));
+        }
+        previous_doc = posting.doc;
+        if posting.freq < 0 {
+            return Err(Error::illegal_argument(format!(
+                "postings for {term:?} have a negative frequency: {}",
+                posting.freq
+            )));
+        }
+        if has_positions && posting.positions.len() != posting.freq as usize {
+            return Err(Error::illegal_argument(format!(
+                "postings for {term:?} have {} positions but a frequency of {}",
+                posting.positions.len(),
+                posting.freq
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Encodes one term's postings.
@@ -460,5 +491,47 @@ mod tests {
         // A negative length is rejected outright.
         info.length = -1;
         assert!(reader.postings_enum(0, info).is_err());
+    }
+
+    #[test]
+    fn malformed_postings_are_rejected_before_encoding() {
+        // Positions must line up with the frequency.
+        let mut field = FieldPostings {
+            field_number: 0,
+            has_positions: true,
+            terms: BTreeMap::new(),
+        };
+        field.terms.insert(
+            "t".to_string(),
+            vec![Posting {
+                doc: 0,
+                freq: 2,
+                positions: vec![1],
+            }],
+        );
+        assert!(write_all(&[field]).is_err());
+
+        // Documents must be in ascending order.
+        let mut field = FieldPostings {
+            field_number: 0,
+            has_positions: false,
+            terms: BTreeMap::new(),
+        };
+        field.terms.insert(
+            "t".to_string(),
+            vec![
+                Posting {
+                    doc: 2,
+                    freq: 1,
+                    positions: Vec::new(),
+                },
+                Posting {
+                    doc: 1,
+                    freq: 1,
+                    positions: Vec::new(),
+                },
+            ],
+        );
+        assert!(write_all(&[field]).is_err());
     }
 }
