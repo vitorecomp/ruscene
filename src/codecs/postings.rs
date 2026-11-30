@@ -187,12 +187,19 @@ impl PostingsReader {
 
     /// Opens a streaming cursor over the postings that `info` points at.
     pub fn postings_enum(&self, field_number: i32, info: TermInfo) -> Result<PostingsEnum> {
-        let mut input = self.input.clone_box();
+        if info.length < 0 {
+            return Err(Error::corrupt(format!(
+                "negative postings length: {}",
+                info.length
+            )));
+        }
         let start = self
             .postings_start
             .checked_add(info.offset)
             .ok_or_else(|| Error::corrupt("postings offset overflows the file position"))?;
-        input.seek(start)?;
+        // Bound every read to the term's recorded bytes, as Lucene does with
+        // the `TermState` slice.
+        let mut input = self.input.slice("postings", start, info.length as u64)?;
 
         let doc_freq = input.read_vint()?;
         if doc_freq < 0 || doc_freq != info.doc_freq {
@@ -433,5 +440,25 @@ mod tests {
         assert_eq!(cursor.freq(), 2);
         assert_eq!(cursor.next_position().unwrap(), Some(1));
         assert_eq!(cursor.next_position().unwrap(), Some(4));
+    }
+
+    #[test]
+    fn a_wrong_length_bounds_the_read() {
+        let written = write_all(&sample()).unwrap();
+        let reader = PostingsReader::open(Box::new(ByteArrayDataInput::new(written.pst))).unwrap();
+        let terms =
+            TermsDictReader::open(written.terms.tim, &written.terms.tmd, &written.terms.tip)
+                .unwrap();
+
+        // A too-short length cuts the record off, so decoding fails cleanly.
+        let mut info = terms.term_info(0, "fox").unwrap();
+        info.length = 1;
+        assert!(reader.postings(0, info).is_err());
+        info.length = 0;
+        assert!(reader.postings(0, info).is_err());
+
+        // A negative length is rejected outright.
+        info.length = -1;
+        assert!(reader.postings_enum(0, info).is_err());
     }
 }
