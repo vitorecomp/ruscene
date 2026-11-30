@@ -431,6 +431,52 @@ fn multi_valued_doc_values_round_trip() {
 }
 
 #[test]
+fn rollback_discards_buffered_changes() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha", None);
+    writer.commit().unwrap();
+
+    add_document(&mut writer, "Two", "beta", None);
+    writer.delete_documents("body", "alpha");
+    assert!(writer.has_pending_changes());
+
+    writer.rollback();
+    assert!(!writer.has_pending_changes());
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 1);
+    assert_eq!(reader.postings("body", "alpha").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![]);
+}
+
+#[test]
+fn reader_reopen_sees_new_commits() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha", None);
+    writer.commit().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory.clone())).unwrap();
+    assert_eq!(reader.num_docs(), 1);
+    let generation = reader.generation();
+
+    add_document(&mut writer, "Two", "beta", None);
+    writer.commit().unwrap();
+
+    let reopened = reader.reopen().unwrap();
+    assert_eq!(reopened.num_docs(), 2);
+    assert!(reopened.generation() > generation);
+    assert!(!reopened.has_deletions());
+    // The original reader stays pinned to its commit.
+    assert_eq!(reader.num_docs(), 1);
+
+    writer.close().unwrap();
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

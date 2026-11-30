@@ -564,4 +564,32 @@ impl IndexReader {
     pub fn close(&self) -> Result<()> {
         self.directory.close()
     }
+
+    /// The generation of the commit this reader is pinned to.
+    pub fn generation(&self) -> i64 {
+        self.segment_infos.generation()
+    }
+
+    /// The index version this reader is pinned to.
+    pub fn version(&self) -> i64 {
+        self.segment_infos.version()
+    }
+
+    /// The commit's random identifier.
+    pub fn index_id(&self) -> &[u8; crate::util::constants::ID_LENGTH] {
+        self.segment_infos.id()
+    }
+
+    /// Whether any document has been deleted.
+    pub fn has_deletions(&self) -> bool {
+        self.num_docs() != self.max_doc()
+    }
+
+    /// Re-opens the index at its latest commit.
+    ///
+    /// Near-real-time readers can poll this to pick up commits made after they
+    /// were opened.
+    pub fn reopen(&self) -> Result<IndexReader> {
+        IndexReader::open(self.directory.clone_box())
+    }
 }

@@ -209,6 +209,17 @@ impl IndexWriter {
         self.directory.close()
     }
 
+    /// Whether there are buffered documents or pending deletions.
+    pub fn has_pending_changes(&self) -> bool {
+        !self.buffer.is_empty() || !self.pending_deletes.is_empty()
+    }
+
+    /// Discards buffered documents and pending deletions without committing.
+    pub fn rollback(&mut self) {
+        self.buffer = SegmentWriter::with_analyzer(self.config.analyzer.clone());
+        self.pending_deletes.clear();
+    }
+
     /// Rewrites a segment's live docs and `.si` after new deletions.
     fn rewrite_with_deletes(&self, old: &SegmentInfo, live: &[bool]) -> Result<SegmentInfo> {
         let mut segment = old.clone();
