@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
     CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
-    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector,
-    TermsDictReader, check_footer, check_index_header, compound_entries_file_name, doc_values,
-    live_docs, norms, stored_fields, term_vectors,
+    POSTINGS_CODEC, POSTINGS_VERSION, PostingsEnum, PostingsReader, TERMS_CODEC, TERMS_VERSION,
+    TermVector, TermsDictReader, check_footer, check_index_header, compound_entries_file_name,
+    doc_values, live_docs, norms, stored_fields, term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -661,6 +661,39 @@ impl IndexReader {
             .map(|column| (column, local))
     }
 
+    /// Streams `term`'s postings across every segment, in ascending global
+    /// document order and skipping deleted documents. Lucene's
+    /// `MultiPostingsEnum` over a reader's leaves.
+    pub fn postings_enum(&self, field: &str, term: &str) -> Result<Option<MergedPostingsEnum<'_>>> {
+        let mut segments = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            let Some(term_info) = segment.terms.term_info(number, term) else {
+                continue;
+            };
+            segments.push(SegmentCursor {
+                cursor: segment.postings.postings_enum(number, term_info)?,
+                doc_base: segment.doc_base,
+                live: &segment.live,
+                current: None,
+            });
+        }
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        let mut merged = MergedPostingsEnum {
+            segments,
+            current: None,
+            doc: None,
+            started: false,
+        };
+        merged.prime()?;
+        Ok(Some(merged))
+    }
+
     /// Releases the directory.
     pub fn close(&self) -> Result<()> {
         self.directory.close()
@@ -692,5 +725,98 @@ impl IndexReader {
     /// were opened.
     pub fn reopen(&self) -> Result<IndexReader> {
         IndexReader::open(self.directory.clone_box())
+    }
+}
+
+/// A streaming cursor merging one term's postings across a reader's segments,
+/// yielding documents in ascending global order and skipping deletions.
+pub struct MergedPostingsEnum<'a> {
+    segments: Vec<SegmentCursor<'a>>,
+    current: Option<usize>,
+    doc: Option<i32>,
+    started: bool,
+}
+
+/// One segment's contribution to a [`MergedPostingsEnum`].
+struct SegmentCursor<'a> {
+    cursor: PostingsEnum,
+    doc_base: i32,
+    live: &'a [bool],
+    /// The segment's next live document as a global id, or `None` at its end.
+    current: Option<i32>,
+}
+
+impl SegmentCursor<'_> {
+    /// Advances this segment to its next live document.
+    fn advance(&mut self) -> Result<()> {
+        while let Some(local) = self.cursor.next_doc()? {
+            if self.live.get(local as usize).copied().unwrap_or(false) {
+                self.current = Some(self.doc_base + local);
+                return Ok(());
+            }
+        }
+        self.current = None;
+        Ok(())
+    }
+}
+
+impl MergedPostingsEnum<'_> {
+    /// Positions every segment on its first live document.
+    fn prime(&mut self) -> Result<()> {
+        for segment in &mut self.segments {
+            segment.advance()?;
+        }
+        Ok(())
+    }
+
+    /// Selects the segment holding the smallest pending document.
+    fn pick_min(&mut self) {
+        let mut best: Option<(usize, i32)> = None;
+        for (index, segment) in self.segments.iter().enumerate() {
+            if let Some(doc) = segment.current
+                && best.is_none_or(|(_, current)| doc < current)
+            {
+                best = Some((index, doc));
+            }
+        }
+        self.current = best.map(|(index, _)| index);
+        self.doc = best.map(|(_, doc)| doc);
+    }
+
+    /// The current global document id, or `None` before the first [`next_doc`]
+    /// and once exhausted.
+    ///
+    /// [`next_doc`]: MergedPostingsEnum::next_doc
+    pub fn doc_id(&self) -> Option<i32> {
+        self.doc
+    }
+
+    /// The current document's term frequency, or `0` when exhausted.
+    pub fn freq(&self) -> i32 {
+        self.current
+            .map_or(0, |index| self.segments[index].cursor.freq())
+    }
+
+    /// Advances to the next document, or `None` at the end.
+    pub fn next_doc(&mut self) -> Result<Option<i32>> {
+        // The segments are primed on their first live document, so the very
+        // first call selects among them rather than advancing past them.
+        if self.started {
+            if let Some(index) = self.current {
+                self.segments[index].advance()?;
+            }
+        } else {
+            self.started = true;
+        }
+        self.pick_min();
+        Ok(self.doc)
+    }
+
+    /// The next position of the current document, or `None` when exhausted.
+    pub fn next_position(&mut self) -> Result<Option<i32>> {
+        match self.current {
+            Some(index) => self.segments[index].cursor.next_position(),
+            None => Ok(None),
+        }
     }
 }

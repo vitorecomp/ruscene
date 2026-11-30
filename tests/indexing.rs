@@ -433,6 +433,46 @@ fn stop_analyzer_drops_stop_words_when_indexing() {
 }
 
 #[test]
+fn merged_postings_enum_matches_the_eager_postings() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for body in ["quick brown fox", "lazy brown dog"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    let mut document = Document::new();
+    document.add(Field::text("body", "brown bear"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 2);
+
+    let expected = reader.postings_detailed("body", "brown").unwrap();
+    assert_eq!(
+        expected.iter().map(|(doc, _, _)| *doc).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    let mut cursor = reader.postings_enum("body", "brown").unwrap().unwrap();
+    let mut streamed = Vec::new();
+    while let Some(doc) = cursor.next_doc().unwrap() {
+        let freq = cursor.freq();
+        let mut positions = Vec::new();
+        while let Some(position) = cursor.next_position().unwrap() {
+            positions.push(position);
+        }
+        streamed.push((doc, freq, positions));
+    }
+    assert_eq!(streamed, expected);
+
+    assert!(reader.postings_enum("body", "missing").unwrap().is_none());
+}
+
+#[test]
 fn multi_valued_doc_values_round_trip() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

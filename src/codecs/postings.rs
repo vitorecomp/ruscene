@@ -258,7 +258,14 @@ impl PostingsEnum {
     }
 
     /// Advances to the next document, or `None` at the end.
+    ///
+    /// Any positions of the current document that were not read are skipped
+    /// first, matching Lucene's `PostingsEnum.nextDoc`.
     pub fn next_doc(&mut self) -> Result<Option<i32>> {
+        while self.positions_remaining > 0 {
+            self.positions_remaining -= 1;
+            let _ = self.input.read_vint()?;
+        }
         if self.remaining == 0 {
             self.doc = None;
             return Ok(None);
@@ -412,5 +419,15 @@ mod tests {
         assert_eq!(cursor.freq(), 1);
         assert_eq!(cursor.next_position().unwrap(), None);
         assert_eq!(cursor.next_doc().unwrap(), None);
+
+        // `next_doc` skips any unread positions of the current document.
+        let mut cursor = reader
+            .postings_enum(0, terms.term_info(0, "fox").unwrap())
+            .unwrap();
+        assert_eq!(cursor.next_doc().unwrap(), Some(0));
+        assert_eq!(cursor.next_doc().unwrap(), Some(2));
+        assert_eq!(cursor.freq(), 2);
+        assert_eq!(cursor.next_position().unwrap(), Some(1));
+        assert_eq!(cursor.next_position().unwrap(), Some(4));
     }
 }
