@@ -14,7 +14,9 @@
 //!
 //! The default operator is `OR`, matching Lucene's default.
 
-use crate::analysis::StandardAnalyzer;
+use std::fmt;
+
+use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::error::{Error, Result};
 
 use super::{
@@ -23,9 +25,25 @@ use super::{
 };
 
 /// Parses query strings into [`Query`] trees.
-#[derive(Clone, Copy, Debug)]
 pub struct QueryParser {
-    analyzer: StandardAnalyzer,
+    analyzer: Box<dyn Analyzer>,
+}
+
+impl fmt::Debug for QueryParser {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("QueryParser")
+            .field("analyzer", &self.analyzer)
+            .finish()
+    }
+}
+
+impl Clone for QueryParser {
+    fn clone(&self) -> Self {
+        QueryParser {
+            analyzer: self.analyzer.clone(),
+        }
+    }
 }
 
 impl Default for QueryParser {
@@ -36,10 +54,13 @@ impl Default for QueryParser {
 
 impl QueryParser {
     /// Creates a parser using the default [`StandardAnalyzer`].
-    pub const fn new() -> Self {
-        QueryParser {
-            analyzer: StandardAnalyzer::new(),
-        }
+    pub fn new() -> Self {
+        QueryParser::with_analyzer(Box::new(StandardAnalyzer::new()))
+    }
+
+    /// Creates a parser that analyzes terms with `analyzer`.
+    pub fn with_analyzer(analyzer: Box<dyn Analyzer>) -> Self {
+        QueryParser { analyzer }
     }
 
     /// Parses `input` against `default_field` for terms without a `field:`
@@ -50,7 +71,7 @@ impl QueryParser {
             lexemes,
             pos: 0,
             field: default_field.to_string(),
-            analyzer: self.analyzer,
+            analyzer: self.analyzer.clone(),
         };
         let clauses = parser.parse_or()?;
         if parser.pos != parser.lexemes.len() {
@@ -64,13 +85,9 @@ impl QueryParser {
         self.parse_with_field("body", input)
     }
 
-    /// Analyzes `text` into the terms an indexed field would contain.
-    pub fn analyze(&self, text: &str) -> Vec<String> {
-        self.analyzer
-            .tokenize(text)
-            .into_iter()
-            .map(|token| token.term)
-            .collect()
+    /// Analyzes `text` of `field` into the terms an index would contain.
+    pub fn analyze(&self, field: &str, text: &str) -> Vec<String> {
+        self.analyzer.terms(field, text)
     }
 }
 
@@ -261,7 +278,7 @@ struct Parser {
     lexemes: Vec<Lexeme>,
     pos: usize,
     field: String,
-    analyzer: StandardAnalyzer,
+    analyzer: Box<dyn Analyzer>,
 }
 
 impl Parser {
@@ -383,8 +400,8 @@ impl Parser {
                 include_upper,
             }) => Ok(Box::new(TermRangeQuery::new(
                 field,
-                self.range_bound(&lower),
-                self.range_bound(&upper),
+                self.range_bound(field, &lower),
+                self.range_bound(field, &upper),
                 include_lower,
                 include_upper,
             ))),
@@ -402,7 +419,7 @@ impl Parser {
         }
 
         if let Some((term, edits)) = split_fuzzy(word) {
-            return Ok(match self.analyzer.terms(&term).into_iter().next() {
+            return Ok(match self.analyzer.terms(field, &term).into_iter().next() {
                 Some(term) => Box::new(FuzzyQuery::new(field, term, edits)),
                 None => empty_query(),
             });
@@ -419,7 +436,7 @@ impl Parser {
             return Ok(Box::new(WildcardQuery::new(field, lowered)));
         }
 
-        let terms = self.analyzer.terms(word);
+        let terms = self.analyzer.terms(field, word);
         match terms.len() {
             0 => Ok(empty_query()),
             1 => Ok(Box::new(TermQuery::new(
@@ -432,7 +449,7 @@ impl Parser {
 
     /// Builds a phrase query from `text`, or an empty query if it has no terms.
     fn phrase_for(&self, field: &str, text: &str) -> Box<dyn Query> {
-        let terms = self.analyzer.terms(text);
+        let terms = self.analyzer.terms(field, text);
         if terms.is_empty() {
             empty_query()
         } else {
@@ -441,13 +458,13 @@ impl Parser {
     }
 
     /// Analyzes a range bound; `*` (or an empty bound) means unbounded.
-    fn range_bound(&self, bound: &str) -> Option<String> {
+    fn range_bound(&self, field: &str, bound: &str) -> Option<String> {
         if bound.is_empty() || bound == "*" {
             return None;
         }
         Some(
             self.analyzer
-                .terms(bound)
+                .terms(field, bound)
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| bound.to_lowercase()),

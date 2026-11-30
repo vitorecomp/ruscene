@@ -40,10 +40,11 @@ pub struct IndexWriter {
 impl IndexWriter {
     /// Creates a writer that stores its index in `directory`.
     pub fn new(config: IndexWriterConfig, directory: Box<dyn Directory>) -> Self {
+        let buffer = SegmentWriter::with_analyzer(config.analyzer.clone());
         IndexWriter {
             config,
             directory,
-            buffer: SegmentWriter::new(),
+            buffer,
             pending_deletes: Vec::new(),
         }
     }

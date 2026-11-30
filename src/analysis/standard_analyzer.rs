@@ -43,14 +43,6 @@ impl StandardAnalyzer {
 
         tokens
     }
-
-    /// Splits `text` and collects just the term strings.
-    pub fn terms(&self, text: &str) -> Vec<String> {
-        self.tokenize(text)
-            .into_iter()
-            .map(|token| token.term)
-            .collect()
-    }
 }
 
 fn make_token(text: &str, start: usize, end: usize, position: i32) -> Token {

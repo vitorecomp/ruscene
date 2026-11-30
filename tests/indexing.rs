@@ -296,3 +296,31 @@ fn corruption_is_detected_when_opening() {
 
     assert!(IndexReader::open(Box::new(directory)).is_err());
 }
+
+#[test]
+fn per_field_analyzer_applies_by_field() {
+    use ruscene::analysis::{KeywordAnalyzer, PerFieldAnalyzerWrapper, StandardAnalyzer};
+
+    let analyzer = PerFieldAnalyzerWrapper::new(Box::new(StandardAnalyzer::new()))
+        .with_field("name", Box::new(KeywordAnalyzer::new()));
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(analyzer)),
+        Box::new(directory.clone()),
+    );
+
+    let mut document = Document::new();
+    document.add(Field::text("name", "Alice Smith"));
+    document.add(Field::text("body", "The Quick Fox"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // The keyword-analyzed field keeps its case and spacing.
+    assert_eq!(reader.postings("name", "Alice Smith").unwrap(), vec![0]);
+    assert_eq!(reader.postings("name", "alice").unwrap(), vec![]);
+    // The standard-analyzed field is lowercased and split.
+    assert_eq!(reader.postings("body", "quick").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "The Quick Fox").unwrap(), vec![]);
+}

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::analysis::StandardAnalyzer;
+use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::codecs::{FieldPostings, Posting};
 use crate::document::{Document, Field, FieldType};
 use crate::error::Result;
@@ -31,7 +31,7 @@ pub struct SegmentData {
 
 /// Buffers documents and builds their inverted index in memory.
 pub struct SegmentWriter {
-    analyzer: StandardAnalyzer,
+    analyzer: Box<dyn Analyzer>,
     numbers: FieldNumbers,
     infos: Vec<FieldInfo>,
     postings: BTreeMap<i32, BTreeMap<String, Vec<Posting>>>,
@@ -49,8 +49,13 @@ impl Default for SegmentWriter {
 impl SegmentWriter {
     /// Creates an empty buffer using the default analyzer.
     pub fn new() -> Self {
+        SegmentWriter::with_analyzer(Box::new(StandardAnalyzer::new()))
+    }
+
+    /// Creates an empty buffer using `analyzer`.
+    pub fn with_analyzer(analyzer: Box<dyn Analyzer>) -> Self {
         SegmentWriter {
-            analyzer: StandardAnalyzer::new(),
+            analyzer,
             numbers: FieldNumbers::new(),
             infos: Vec::new(),
             postings: BTreeMap::new(),
@@ -121,7 +126,7 @@ impl SegmentWriter {
 
         let mut terms: Vec<(String, i32)> = Vec::new();
         if field_type.is_tokenized() {
-            for token in self.analyzer.tokenize(field.value()) {
+            for token in self.analyzer.analyze(field.name(), field.value()) {
                 terms.push((token.term, token.position));
             }
         } else if !field.value().is_empty() {
