@@ -51,14 +51,26 @@ impl IndexSearcher {
 
     /// Runs `query`, returning the best `top_n` documents.
     pub fn search(&self, query: &dyn Query, top_n: usize) -> Result<TopDocs> {
-        let mut hits = query.matches(self)?;
-        let total_hits = hits.len() as i64;
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(top_n);
+        let hits = self.ranked(query)?;
+        Ok(top_docs_from(hits, top_n))
+    }
 
+    /// Runs `query`, returning the best documents ranked strictly after `after`.
+    ///
+    /// Pairs with a previous [`TopDocs`]: pass its last hit to page through the
+    /// result set without re-returning earlier documents.
+    pub fn search_after(
+        &self,
+        query: &dyn Query,
+        after: &ScoreDoc,
+        top_n: usize,
+    ) -> Result<TopDocs> {
+        let hits = self.ranked(query)?;
+        let total_hits = hits.len() as i64;
         let score_docs = hits
             .into_iter()
-            .map(|(doc, score)| ScoreDoc { doc, score })
+            .filter(|hit| ranks_after(hit, after))
+            .take(top_n)
             .collect();
         Ok(TopDocs {
             total_hits,
@@ -81,17 +93,64 @@ impl IndexSearcher {
     /// Scores are still computed, so [`SortField::Score`](super::SortField::Score)
     /// can be mixed with doc values fields.
     pub fn search_sorted(&self, query: &dyn Query, top_n: usize, sort: &Sort) -> Result<TopDocs> {
-        let hits = query.matches(self)?;
+        let hits = self.sorted(query, sort)?;
+        Ok(top_docs_from(hits, top_n))
+    }
+
+    /// Runs `query` under `sort`, returning hits ranked strictly after `after`.
+    pub fn search_sorted_after(
+        &self,
+        query: &dyn Query,
+        after: &ScoreDoc,
+        top_n: usize,
+        sort: &Sort,
+    ) -> Result<TopDocs> {
+        let hits = self.sorted(query, sort)?;
         let total_hits = hits.len() as i64;
-        let mut score_docs: Vec<ScoreDoc> = hits
+        let score_docs = hits
             .into_iter()
-            .map(|(doc, score)| ScoreDoc { doc, score })
+            .filter(|hit| sort.compare(self, hit, after) == std::cmp::Ordering::Greater)
+            .take(top_n)
             .collect();
-        score_docs.sort_by(|a, b| sort.compare(self, a, b));
-        score_docs.truncate(top_n);
         Ok(TopDocs {
             total_hits,
             score_docs,
         })
     }
+
+    /// Every matching document, best first by score.
+    fn ranked(&self, query: &dyn Query) -> Result<Vec<ScoreDoc>> {
+        let mut hits = query.matches(self)?;
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(hits
+            .into_iter()
+            .map(|(doc, score)| ScoreDoc { doc, score })
+            .collect())
+    }
+
+    /// Every matching document, ordered by `sort`.
+    fn sorted(&self, query: &dyn Query, sort: &Sort) -> Result<Vec<ScoreDoc>> {
+        let hits = query.matches(self)?;
+        let mut score_docs: Vec<ScoreDoc> = hits
+            .into_iter()
+            .map(|(doc, score)| ScoreDoc { doc, score })
+            .collect();
+        score_docs.sort_by(|a, b| sort.compare(self, a, b));
+        Ok(score_docs)
+    }
+}
+
+/// Truncates ranked `hits` to `top_n`, keeping the full total.
+fn top_docs_from(hits: Vec<ScoreDoc>, top_n: usize) -> TopDocs {
+    let total_hits = hits.len() as i64;
+    let score_docs = hits.into_iter().take(top_n).collect();
+    TopDocs {
+        total_hits,
+        score_docs,
+    }
+}
+
+/// Whether `hit` ranks strictly after `after` in score order.
+fn ranks_after(hit: &ScoreDoc, after: &ScoreDoc) -> bool {
+    hit.score < after.score || (hit.score == after.score && hit.doc > after.doc)
 }

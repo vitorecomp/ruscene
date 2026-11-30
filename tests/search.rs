@@ -428,3 +428,56 @@ fn phrase_slop_allows_gaps() {
     let adjacent = parser.parse("\"quick jumps\"").unwrap();
     assert_eq!(searcher.count(adjacent.as_ref()).unwrap(), 0);
 }
+
+#[test]
+fn search_after_pages_through_results() {
+    let searcher = build_searcher();
+    let query = MatchAllDocsQuery;
+
+    let first = searcher.search(&query, 2).unwrap();
+    assert_eq!(first.total_hits, 4);
+    assert_eq!(first.len(), 2);
+    assert!(first.max_score().is_some());
+
+    let cursor = *first.score_docs.last().unwrap();
+    let second = searcher.search_after(&query, &cursor, 2).unwrap();
+    // The total is unchanged, but the second page excludes the first.
+    assert_eq!(second.total_hits, 4);
+    for hit in &first.score_docs {
+        assert!(!second.doc_ids().contains(&hit.doc));
+    }
+    assert_eq!(first.len() + second.len(), 4);
+
+    // Past the end is empty.
+    let last = *second.score_docs.last().unwrap();
+    let third = searcher.search_after(&query, &last, 2).unwrap();
+    assert!(third.is_empty());
+}
+
+#[test]
+fn search_sorted_after_pages_by_field() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for price in [30, 10, 20, 40] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::numeric("price", price));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let sort = Sort::by_numeric("price");
+    let first = searcher
+        .search_sorted(&MatchAllDocsQuery, 2, &sort)
+        .unwrap();
+    // Ascending price: 10 (doc 1), 20 (doc 2).
+    assert_eq!(first.doc_ids(), vec![1, 2]);
+
+    let cursor = *first.score_docs.last().unwrap();
+    let second = searcher
+        .search_sorted_after(&MatchAllDocsQuery, &cursor, 2, &sort)
+        .unwrap();
+    assert_eq!(second.doc_ids(), vec![0, 3]);
+}

@@ -33,4 +33,15 @@ impl TopDocs {
     pub fn doc_ids(&self) -> Vec<i32> {
         self.score_docs.iter().map(|hit| hit.doc).collect()
     }
+
+    /// The highest score among the returned hits, if any.
+    ///
+    /// This covers only the documents actually returned, not every hit counted
+    /// by [`total_hits`](TopDocs::total_hits).
+    pub fn max_score(&self) -> Option<f32> {
+        self.score_docs
+            .iter()
+            .map(|hit| hit.score)
+            .max_by(|a, b| a.total_cmp(b))
+    }
 }
