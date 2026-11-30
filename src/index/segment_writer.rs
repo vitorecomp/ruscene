@@ -8,14 +8,23 @@
 use std::collections::BTreeMap;
 
 use crate::analysis::{Analyzer, StandardAnalyzer};
-use crate::codecs::{FieldPostings, Posting, TermVector, TermVectorTerm};
+use crate::codecs::{
+    DocValuesColumn, FieldPostings, Posting, TermVector, TermVectorTerm, sorted_column,
+};
 use crate::document::{Document, Field, FieldType};
-use crate::error::Result;
+use crate::error::{Error, Result};
 
-use super::{FieldInfo, FieldInfos, FieldNumbers, IndexOptions};
+use super::{DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions};
 
 /// Per-document term frequencies and positions, keyed by term text.
 type TermFrequencies = BTreeMap<String, (i32, Vec<i32>)>;
+
+/// In-memory doc values for one field while a segment is being built.
+enum DocValuesBuffer {
+    Numeric(Vec<i64>),
+    Binary(Vec<Vec<u8>>),
+    Sorted(Vec<Option<String>>),
+}
 
 /// The immutable bundle of data extracted from a buffer, ready to be written.
 #[derive(Clone, Debug)]
@@ -30,6 +39,8 @@ pub struct SegmentData {
     pub norms: BTreeMap<i32, Vec<u8>>,
     /// Term vectors per field number, one entry per document.
     pub term_vectors: BTreeMap<i32, Vec<TermVector>>,
+    /// Doc values per field number.
+    pub doc_values: BTreeMap<i32, DocValuesColumn>,
     /// The number of documents buffered.
     pub max_doc: i32,
 }
@@ -43,6 +54,7 @@ pub struct SegmentWriter {
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermFrequencies>>,
+    doc_values: BTreeMap<i32, DocValuesBuffer>,
     doc_count: i32,
 }
 
@@ -68,6 +80,7 @@ impl SegmentWriter {
             stored: Vec::new(),
             norms: BTreeMap::new(),
             term_vectors: BTreeMap::new(),
+            doc_values: BTreeMap::new(),
             doc_count: 0,
         }
     }
@@ -98,6 +111,9 @@ impl SegmentWriter {
 
         if field_type.is_indexed() {
             self.index_field(number, field, field_type)?;
+        }
+        if field_type.doc_values_type() != DocValuesType::None {
+            self.add_doc_values(number, field, field_type.doc_values_type())?;
         }
         if field_type.is_stored() {
             self.stored[self.doc_count as usize]
@@ -188,6 +204,53 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// Records one document's doc value for a field, padding earlier documents.
+    fn add_doc_values(
+        &mut self,
+        number: i32,
+        field: &Field,
+        doc_values_type: DocValuesType,
+    ) -> Result<()> {
+        let doc = self.doc_count as usize;
+        let buffer = self
+            .doc_values
+            .entry(number)
+            .or_insert_with(|| match doc_values_type {
+                DocValuesType::Binary => DocValuesBuffer::Binary(Vec::new()),
+                DocValuesType::Sorted => DocValuesBuffer::Sorted(Vec::new()),
+                _ => DocValuesBuffer::Numeric(Vec::new()),
+            });
+
+        match (buffer, doc_values_type) {
+            (DocValuesBuffer::Numeric(values), DocValuesType::Numeric) => {
+                let parsed = field.value().parse::<i64>().map_err(|_| {
+                    Error::illegal_argument(format!(
+                        "numeric doc values field \"{}\" has non-numeric value \"{}\"",
+                        field.name(),
+                        field.value()
+                    ))
+                })?;
+                values.resize(doc + 1, 0);
+                values[doc] = parsed;
+            }
+            (DocValuesBuffer::Binary(values), DocValuesType::Binary) => {
+                values.resize(doc + 1, Vec::new());
+                values[doc] = field.value().as_bytes().to_vec();
+            }
+            (DocValuesBuffer::Sorted(values), DocValuesType::Sorted) => {
+                values.resize(doc + 1, None);
+                values[doc] = Some(field.value().to_string());
+            }
+            _ => {
+                return Err(Error::illegal_argument(format!(
+                    "inconsistent doc values type for field \"{}\"",
+                    field.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Consumes the buffer, returning its data and resetting the writer.
     pub fn take(&mut self) -> Result<SegmentData> {
         let max_doc = self.doc_count;
@@ -239,6 +302,27 @@ impl SegmentWriter {
             })
             .collect();
 
+        let doc_values: BTreeMap<i32, DocValuesColumn> = std::mem::take(&mut self.doc_values)
+            .into_iter()
+            .map(|(field_number, buffer)| {
+                let column = match buffer {
+                    DocValuesBuffer::Numeric(mut values) => {
+                        values.resize(max_doc as usize, 0);
+                        DocValuesColumn::Numeric(values)
+                    }
+                    DocValuesBuffer::Binary(mut values) => {
+                        values.resize(max_doc as usize, Vec::new());
+                        DocValuesColumn::Binary(values)
+                    }
+                    DocValuesBuffer::Sorted(mut values) => {
+                        values.resize(max_doc as usize, None);
+                        sorted_column(values)
+                    }
+                };
+                (field_number, column)
+            })
+            .collect();
+
         self.numbers = FieldNumbers::new();
         self.doc_count = 0;
 
@@ -248,6 +332,7 @@ impl SegmentWriter {
             stored,
             norms,
             term_vectors,
+            doc_values,
             max_doc,
         })
     }

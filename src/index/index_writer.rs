@@ -11,8 +11,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, live_docs, norms, postings, stored_fields, term_vectors,
-    write_footer, write_index_header,
+    POSTINGS_CODEC, POSTINGS_VERSION, doc_values, live_docs, norms, postings, stored_fields,
+    term_vectors, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::Result;
@@ -293,6 +293,19 @@ impl IndexWriter {
                 |out| term_vectors::write(out, &data.term_vectors),
             )?;
             files.insert(term_vectors_file);
+        }
+
+        if !data.doc_values.is_empty() {
+            let doc_values_file = format!("{name}.dvd");
+            write_index_file(
+                &*self.directory,
+                &doc_values_file,
+                doc_values::DOC_VALUES_CODEC,
+                doc_values::DOC_VALUES_VERSION,
+                &id,
+                |out| doc_values::write(out, &data.doc_values),
+            )?;
+            files.insert(doc_values_file);
         }
 
         let stored_file = format!("{name}.stf");

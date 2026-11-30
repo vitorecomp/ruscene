@@ -1,0 +1,243 @@
+//! The doc values file format.
+//!
+//! Doc values are a columnar, per-document store of a field's value — the
+//! complement of the inverted index, and what Lucene uses for sorting,
+//! faceting and aggregation. This ruscene-native layout stores one column per
+//! field that has doc values. Three encodings are supported:
+//!
+//! * numeric — one `i64` per document
+//! * binary — one byte string per document
+//! * sorted — a term dictionary plus one ordinal per document (`-1` = missing)
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::{Error, Result};
+use crate::store::{DataInput, DataOutput};
+
+/// Codec name written into a doc values file header.
+pub const DOC_VALUES_CODEC: &str = "RusceneDocValues";
+
+/// On-disk version of the doc values layout.
+pub const DOC_VALUES_VERSION: i32 = 1;
+
+/// One field's doc values, one value per document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocValuesColumn {
+    /// A single numeric value per document.
+    Numeric(Vec<i64>),
+    /// A single binary value per document.
+    Binary(Vec<Vec<u8>>),
+    /// A single sorted term per document, stored as a dictionary and ordinals.
+    ///
+    /// An ordinal of `-1` means the document has no value for the field.
+    Sorted {
+        /// Every distinct value, sorted ascending.
+        dictionary: Vec<String>,
+        /// One ordinal per document, or `-1` for a missing value.
+        ordinals: Vec<i32>,
+    },
+}
+
+impl DocValuesColumn {
+    /// The on-disk type id, matching Lucene's `DocValuesType` ordinals.
+    pub fn type_id(&self) -> u8 {
+        match self {
+            DocValuesColumn::Numeric(_) => 1,
+            DocValuesColumn::Binary(_) => 2,
+            DocValuesColumn::Sorted { .. } => 3,
+        }
+    }
+
+    /// The number of documents covered by this column.
+    pub fn doc_count(&self) -> usize {
+        match self {
+            DocValuesColumn::Numeric(values) => values.len(),
+            DocValuesColumn::Binary(values) => values.len(),
+            DocValuesColumn::Sorted { ordinals, .. } => ordinals.len(),
+        }
+    }
+
+    /// Writes the values for this column, after the field number and type id.
+    fn write(&self, out: &mut dyn DataOutput) -> Result<()> {
+        match self {
+            DocValuesColumn::Numeric(values) => {
+                out.write_vint(values.len() as i32)?;
+                for value in values {
+                    out.write_long(*value)?;
+                }
+            }
+            DocValuesColumn::Binary(values) => {
+                out.write_vint(values.len() as i32)?;
+                for value in values {
+                    out.write_vint(value.len() as i32)?;
+                    out.write_bytes(value)?;
+                }
+            }
+            DocValuesColumn::Sorted {
+                dictionary,
+                ordinals,
+            } => {
+                out.write_vint(dictionary.len() as i32)?;
+                for term in dictionary {
+                    out.write_string(term)?;
+                }
+                out.write_vint(ordinals.len() as i32)?;
+                for ordinal in ordinals {
+                    out.write_zint(*ordinal)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the values for a column of the given `type_id`.
+    fn read(type_id: u8, input: &mut dyn DataInput) -> Result<DocValuesColumn> {
+        match type_id {
+            1 => {
+                let count = read_count(input, "numeric doc values")?;
+                let mut values = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    values.push(input.read_long()?);
+                }
+                Ok(DocValuesColumn::Numeric(values))
+            }
+            2 => {
+                let count = read_count(input, "binary doc values")?;
+                let mut values = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let length = read_count(input, "binary doc value length")?;
+                    let mut bytes = vec![0u8; length as usize];
+                    input.read_bytes(&mut bytes)?;
+                    values.push(bytes);
+                }
+                Ok(DocValuesColumn::Binary(values))
+            }
+            3 => {
+                let dict_size = read_count(input, "sorted doc values dictionary")?;
+                let mut dictionary = Vec::with_capacity(dict_size as usize);
+                for _ in 0..dict_size {
+                    dictionary.push(input.read_string()?);
+                }
+                let count = read_count(input, "sorted doc values ordinals")?;
+                let mut ordinals = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    ordinals.push(input.read_zint()?);
+                }
+                Ok(DocValuesColumn::Sorted {
+                    dictionary,
+                    ordinals,
+                })
+            }
+            other => Err(Error::corrupt(format!(
+                "invalid doc values type id: {other}"
+            ))),
+        }
+    }
+}
+
+/// Writes the doc values payload (framing excluded).
+pub fn write(out: &mut dyn DataOutput, columns: &BTreeMap<i32, DocValuesColumn>) -> Result<()> {
+    out.write_vint(columns.len() as i32)?;
+    for (field_number, column) in columns {
+        out.write_vint(*field_number)?;
+        out.write_byte(column.type_id())?;
+        column.write(out)?;
+    }
+    Ok(())
+}
+
+/// Reads a doc values payload written by [`write()`].
+pub fn read(input: &mut dyn DataInput) -> Result<BTreeMap<i32, DocValuesColumn>> {
+    let field_count = input.read_vint()?;
+    if field_count < 0 {
+        return Err(Error::corrupt(format!(
+            "negative doc values field count: {field_count}"
+        )));
+    }
+
+    let mut columns = BTreeMap::new();
+    for _ in 0..field_count {
+        let field_number = input.read_vint()?;
+        let type_id = input.read_byte()?;
+        columns.insert(field_number, DocValuesColumn::read(type_id, input)?);
+    }
+    Ok(columns)
+}
+
+/// Reads a non-negative count, rejecting corrupt input.
+fn read_count(input: &mut dyn DataInput, what: &str) -> Result<i32> {
+    let count = input.read_vint()?;
+    if count < 0 {
+        return Err(Error::corrupt(format!("negative {what} count: {count}")));
+    }
+    Ok(count)
+}
+
+/// Builds a sorted column from one optional value per document.
+pub fn sorted_column(values: Vec<Option<String>>) -> DocValuesColumn {
+    let dictionary: BTreeSet<String> = values.iter().flatten().cloned().collect();
+    let dictionary: Vec<String> = dictionary.into_iter().collect();
+    let ordinals = values
+        .into_iter()
+        .map(|value| match value {
+            Some(value) => dictionary
+                .binary_search(&value)
+                .map(|ordinal| ordinal as i32)
+                .unwrap_or(-1),
+            None => -1,
+        })
+        .collect();
+    DocValuesColumn::Sorted {
+        dictionary,
+        ordinals,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::{ByteArrayDataInput, ByteArrayDataOutput};
+
+    use super::*;
+
+    fn roundtrip(columns: &BTreeMap<i32, DocValuesColumn>) {
+        let mut out = ByteArrayDataOutput::new();
+        write(&mut out, columns).unwrap();
+        let mut input = ByteArrayDataInput::new(out.into_bytes());
+        assert_eq!(&read(&mut input).unwrap(), columns);
+    }
+
+    #[test]
+    fn roundtrips_every_column_type() {
+        let mut columns = BTreeMap::new();
+        columns.insert(0, DocValuesColumn::Numeric(vec![0, -5, i64::MAX, i64::MIN]));
+        columns.insert(
+            1,
+            DocValuesColumn::Binary(vec![vec![], vec![1, 2, 3], vec![255]]),
+        );
+        columns.insert(
+            2,
+            sorted_column(vec![
+                Some("b".to_string()),
+                None,
+                Some("a".to_string()),
+                Some("b".to_string()),
+            ]),
+        );
+        roundtrip(&columns);
+    }
+
+    #[test]
+    fn sorted_column_builds_ordinals() {
+        let column = sorted_column(vec![Some("z".to_string()), Some("a".to_string()), None]);
+        match column {
+            DocValuesColumn::Sorted {
+                dictionary,
+                ordinals,
+            } => {
+                assert_eq!(dictionary, ["a", "z"]);
+                assert_eq!(ordinals, [1, 0, -1]);
+            }
+            _ => panic!("expected sorted column"),
+        }
+    }
+}

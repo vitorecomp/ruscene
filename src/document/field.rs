@@ -6,6 +6,7 @@
 //! [`Field::text`], [`Field::string`] and [`Field::stored`].
 
 use super::field_type::FieldType;
+use crate::index::DocValuesType;
 
 /// A single name/value pair belonging to a [`Document`](super::Document).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,37 @@ impl Field {
     /// Creates a field that is only stored, never indexed.
     pub fn stored(name: impl Into<String>, value: impl Into<String>) -> Self {
         Field::with_type(name, value, FieldType::stored())
+    }
+
+    /// Creates a numeric doc values field.
+    ///
+    /// The value is not indexed or stored; it is available column-wise for
+    /// sorting and aggregation via
+    /// [`IndexReader::numeric_doc_value`](crate::index::IndexReader::numeric_doc_value).
+    pub fn numeric(name: impl Into<String>, value: i64) -> Self {
+        Field::with_type(
+            name,
+            value.to_string(),
+            FieldType::new().set_doc_values_type(DocValuesType::Numeric),
+        )
+    }
+
+    /// Creates a sorted doc values field.
+    pub fn sorted(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(
+            name,
+            value,
+            FieldType::new().set_doc_values_type(DocValuesType::Sorted),
+        )
+    }
+
+    /// Creates a binary doc values field.
+    pub fn binary(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(
+            name,
+            value,
+            FieldType::new().set_doc_values_type(DocValuesType::Binary),
+        )
     }
 
     /// Creates a field with an explicit [`FieldType`].

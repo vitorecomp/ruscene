@@ -7,10 +7,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::codecs::{FieldPostings, Posting, TermVector};
+use crate::codecs::{DocValuesColumn, FieldPostings, Posting, TermVector, sorted_column};
 use crate::error::Result;
 
-use super::{FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData};
+use super::{DocValuesType, FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData};
 
 /// Reads every segment in `reader` and produces the data for one merged segment.
 pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
@@ -43,6 +43,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
     let mut postings = Vec::new();
     let mut norms = BTreeMap::new();
     let mut term_vectors = BTreeMap::new();
+    let mut doc_values = BTreeMap::new();
     for name in &names {
         let info = reader
             .field_info(name)
@@ -103,6 +104,52 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
             }
             term_vectors.insert(number, docs);
         }
+
+        match info.doc_values_type() {
+            DocValuesType::None => {}
+            DocValuesType::Numeric => {
+                let mut values = vec![0i64; merged_max_doc as usize];
+                for doc in 0..max_doc {
+                    let merged = doc_map[doc as usize];
+                    if merged >= 0
+                        && let Some(value) = reader.numeric_doc_value(doc, name)
+                    {
+                        values[merged as usize] = value;
+                    }
+                }
+                doc_values.insert(number, DocValuesColumn::Numeric(values));
+            }
+            DocValuesType::Binary => {
+                let mut values = vec![Vec::new(); merged_max_doc as usize];
+                for doc in 0..max_doc {
+                    let merged = doc_map[doc as usize];
+                    if merged >= 0
+                        && let Some(value) = reader.binary_doc_value(doc, name)
+                    {
+                        values[merged as usize] = value.to_vec();
+                    }
+                }
+                doc_values.insert(number, DocValuesColumn::Binary(values));
+            }
+            DocValuesType::Sorted => {
+                let mut values = vec![None; merged_max_doc as usize];
+                for doc in 0..max_doc {
+                    let merged = doc_map[doc as usize];
+                    if merged >= 0
+                        && let Some(value) = reader.sorted_doc_value(doc, name)
+                    {
+                        values[merged as usize] = Some(value.to_string());
+                    }
+                }
+                doc_values.insert(number, sorted_column(values));
+            }
+            other => {
+                return Err(crate::error::Error::illegal_argument(format!(
+                    "merging doc values of type {} is not supported",
+                    other.id()
+                )));
+            }
+        }
     }
 
     let stored = (0..max_doc)
@@ -121,6 +168,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         stored,
         norms,
         term_vectors,
+        doc_values,
         max_doc: merged_max_doc,
     })
 }

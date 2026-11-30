@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, TermVector, check_footer, check_index_header,
-    live_docs, norms, stored_fields, term_vectors,
+    DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, POSTINGS_CODEC, POSTINGS_VERSION,
+    PostingsReader, TermVector, check_footer, check_index_header, doc_values, live_docs, norms,
+    stored_fields, term_vectors,
 };
 use crate::error::Result;
 use crate::store::{ChecksumIndexInput, Directory, IOContext};
@@ -25,6 +26,7 @@ struct SegmentReader {
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermVector>>,
+    doc_values: BTreeMap<i32, DocValuesColumn>,
     live: Vec<bool>,
     doc_base: i32,
 }
@@ -123,6 +125,29 @@ impl SegmentReader {
             BTreeMap::new()
         };
 
+        let doc_values = if field_infos
+            .as_slice()
+            .iter()
+            .any(|info| info.doc_values_type() != crate::index::DocValuesType::None)
+        {
+            let mut input = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.dvd"), IOContext::DEFAULT)?,
+            );
+            check_index_header(
+                &mut input,
+                DOC_VALUES_CODEC,
+                DOC_VALUES_VERSION,
+                DOC_VALUES_VERSION,
+                id,
+                "",
+            )?;
+            let columns = doc_values::read(&mut input)?;
+            check_footer(&mut input)?;
+            columns
+        } else {
+            BTreeMap::new()
+        };
+
         let live = match info.live_docs_file() {
             Some(file) => {
                 let mut input =
@@ -156,6 +181,7 @@ impl SegmentReader {
             stored,
             norms,
             term_vectors,
+            doc_values,
             live,
             doc_base,
         })
@@ -448,6 +474,57 @@ impl IndexReader {
             .term_vectors
             .get(&number)
             .and_then(|docs| docs.get(local))
+    }
+
+    /// The numeric doc value of a live document's field.
+    pub fn numeric_doc_value(&self, doc_id: i32, field: &str) -> Option<i64> {
+        match self.doc_value_column(doc_id, field)? {
+            (DocValuesColumn::Numeric(values), local) => values.get(local).copied(),
+            _ => None,
+        }
+    }
+
+    /// The binary doc value of a live document's field.
+    pub fn binary_doc_value(&self, doc_id: i32, field: &str) -> Option<&[u8]> {
+        match self.doc_value_column(doc_id, field)? {
+            (DocValuesColumn::Binary(values), local) => values.get(local).map(Vec::as_slice),
+            _ => None,
+        }
+    }
+
+    /// The sorted doc value of a live document's field, if it has one.
+    pub fn sorted_doc_value(&self, doc_id: i32, field: &str) -> Option<&str> {
+        match self.doc_value_column(doc_id, field)? {
+            (
+                DocValuesColumn::Sorted {
+                    dictionary,
+                    ordinals,
+                },
+                local,
+            ) => {
+                let ordinal = *ordinals.get(local)?;
+                if ordinal < 0 {
+                    None
+                } else {
+                    dictionary.get(ordinal as usize).map(String::as_str)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The doc values column of a live document's field, with its local id.
+    fn doc_value_column(&self, doc_id: i32, field: &str) -> Option<(&DocValuesColumn, usize)> {
+        let segment = self.segment_for(doc_id)?;
+        let local = (doc_id - segment.doc_base) as usize;
+        if !segment.is_live(local) {
+            return None;
+        }
+        let number = segment.field_infos.field_info(field)?.number();
+        segment
+            .doc_values
+            .get(&number)
+            .map(|column| (column, local))
     }
 
     /// Releases the directory.

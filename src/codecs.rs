@@ -2,11 +2,13 @@
 //!
 //! Mirrors Lucene's `org.apache.lucene.codecs` package. [`codec_util`] wraps
 //! every codec file in a versioned header and a CRC32 footer; the format modules
-//! ([`postings`], [`stored_fields`], [`norms`], [`term_vectors`]) encode a
-//! segment's inverted index, stored fields, norms and term vectors.
+//! ([`postings`], [`stored_fields`], [`norms`], [`term_vectors`],
+//! [`doc_values`]) encode a segment's inverted index, stored fields, norms, term
+//! vectors and columnar doc values.
 
 pub mod codec;
 pub mod codec_util;
+pub mod doc_values;
 pub mod live_docs;
 pub mod norms;
 pub mod postings;
@@ -19,6 +21,7 @@ pub use codec_util::{
     footer_length, read_footer, read_index_header, retrieve_checksum, write_footer, write_header,
     write_index_header,
 };
+pub use doc_values::{DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column};
 pub use postings::{
     FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsReader, TermInfo,
 };

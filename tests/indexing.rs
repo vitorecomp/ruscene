@@ -325,6 +325,61 @@ fn force_merge_preserves_term_vectors() {
 }
 
 #[test]
+fn doc_values_are_stored_and_read_back() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    first.add(Field::numeric("price", 42));
+    first.add(Field::sorted("color", "red"));
+    first.add(Field::binary("blob", "xyz"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "beta"));
+    second.add(Field::numeric("price", -7));
+    second.add(Field::sorted("color", "blue"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.numeric_doc_value(0, "price"), Some(42));
+    assert_eq!(reader.numeric_doc_value(1, "price"), Some(-7));
+    assert_eq!(reader.sorted_doc_value(0, "color"), Some("red"));
+    assert_eq!(reader.sorted_doc_value(1, "color"), Some("blue"));
+    assert_eq!(reader.binary_doc_value(0, "blob"), Some(&b"xyz"[..]));
+    // The second document has no blob: binary doc values default to empty.
+    assert_eq!(reader.binary_doc_value(1, "blob"), Some(&[][..]));
+
+    // Doc values are not part of the inverted index.
+    assert_eq!(reader.postings("price", "42").unwrap(), vec![]);
+}
+
+#[test]
+fn force_merge_preserves_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    for (title, price) in [("One", 10), ("Two", 20)] {
+        let mut document = Document::new();
+        document.add(Field::text("body", title));
+        document.add(Field::stored("title", title));
+        document.add(Field::numeric("price", price));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+    }
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    assert_eq!(reader.numeric_doc_value(0, "price"), Some(10));
+    assert_eq!(reader.numeric_doc_value(1, "price"), Some(20));
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
