@@ -5,9 +5,12 @@
 //! (for integers) or signed-integer-wise (for floats) order matches the value's
 //! numeric order, so ranges and sorts can be driven by encoded keys.
 //!
-//! These are the crate's own order-preserving encodings: the values round-trip
-//! and compare correctly, while matching Lucene's exact byte layout is deferred
-//! to the byte-compatible codec work.
+//! These encodings reproduce Lucene's: the integer forms match
+//! `intToSortableBytes`/`longToSortableBytes` (sign-bit XOR + big-endian), and
+//! the float transforms match `sortableFloatBits`/`sortableDoubleBits`. The one
+//! deliberate divergence is NaN: Lucene canonicalises every NaN through
+//! `Float/Double.floatToIntBits` so all NaNs share one key, whereas here each
+//! NaN keeps its own sign and payload.
 
 /// Encodes `value` as 4 order-preserving big-endian bytes.
 pub fn int_to_sortable_bytes(value: i32) -> [u8; 4] {
@@ -43,7 +46,8 @@ pub fn sortable_bytes_to_long(bytes: &[u8]) -> i64 {
 
 /// Maps `value` to an `i32` whose signed order matches the `f32` order.
 ///
-/// `-0.0` sorts just below `+0.0`, and `NaN` payloads keep the bit order.
+/// `-0.0` sorts just below `+0.0`. Unlike Lucene (which canonicalises every NaN
+/// through `floatToIntBits`), each NaN here keeps its own sign and payload.
 pub fn float_to_sortable_int(value: f32) -> i32 {
     let bits = value.to_bits();
     let mask = if bits & 0x8000_0000 != 0 {
@@ -124,7 +128,18 @@ mod tests {
 
     #[test]
     fn float_sortable_round_trips_and_orders() {
-        for value in [0.0f32, -0.0, 1.5, -1.5, f32::MIN, f32::MAX, 1e30, -1e30] {
+        for value in [
+            0.0f32,
+            -0.0,
+            1.5,
+            -1.5,
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            1e30,
+            -1e30,
+        ] {
             let encoded = float_to_sortable_int(value);
             let decoded = sortable_int_to_float(encoded);
             assert_eq!(decoded.to_bits(), value.to_bits());
@@ -140,7 +155,15 @@ mod tests {
 
     #[test]
     fn double_sortable_round_trips_and_orders() {
-        for value in [0.0f64, -0.0, 3.25, -3.25, f64::MIN, f64::MAX] {
+        for value in [
+            0.0f64,
+            -0.0,
+            3.25,
+            -3.25,
+            f64::MIN,
+            f64::MAX,
+            f64::from_bits(1),
+        ] {
             let encoded = double_to_sortable_long(value);
             assert_eq!(sortable_long_to_double(encoded).to_bits(), value.to_bits());
         }
@@ -148,5 +171,23 @@ mod tests {
         for pair in values.windows(2) {
             assert!(double_to_sortable_long(pair[0]) < double_to_sortable_long(pair[1]));
         }
+    }
+
+    #[test]
+    fn nan_round_trips_keeps_its_payload() {
+        for bits in [
+            0x7FC0_0000u32,
+            0xFFC0_0000,
+            0x7F80_0001,
+            0xFF80_0001,
+            0x7FFF_FFFF,
+        ] {
+            let value = f32::from_bits(bits);
+            let round_tripped = sortable_int_to_float(float_to_sortable_int(value));
+            assert_eq!(round_tripped.to_bits(), bits);
+        }
+        let value = f64::from_bits(0x7FF8_0000_0000_0000);
+        let round_tripped = sortable_long_to_double(double_to_sortable_long(value));
+        assert_eq!(round_tripped.to_bits(), value.to_bits());
     }
 }
