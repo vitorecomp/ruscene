@@ -57,16 +57,19 @@ pub trait DataInput {
     }
 
     /// Reads a 7-bit variable length `i64`.
+    ///
+    /// Supports the full range, including the 10-byte encoding of negative
+    /// values, matching [`DataOutput::write_vlong`](super::DataOutput::write_vlong).
     fn read_vlong(&mut self) -> Result<i64> {
         let mut value = 0i64;
-        let mut shift = 0;
+        let mut shift = 0u32;
         loop {
             let byte = self.read_byte()?;
             value |= ((byte & 0x7F) as i64) << shift;
             if byte < 0x80 {
                 return Ok(value);
             }
-            if shift >= 56 {
+            if shift >= 63 {
                 return Err(Error::corrupt("invalid vLong encoding"));
             }
             shift += 7;
@@ -135,5 +138,44 @@ pub trait DataInput {
             num_bytes -= chunk as u64;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ByteArrayDataInput, ByteArrayDataOutput, DataOutput};
+    use super::*;
+
+    fn vlong_roundtrip(value: i64) {
+        let mut out = ByteArrayDataOutput::new();
+        out.write_vlong(value).unwrap();
+        let mut input = ByteArrayDataInput::new(out.into_bytes());
+        assert_eq!(input.read_vlong().unwrap(), value);
+    }
+
+    #[test]
+    fn vlong_handles_full_range() {
+        for value in [
+            0i64,
+            1,
+            -1,
+            i64::MIN,
+            i64::MAX,
+            -123456789,
+            1 << 62,
+            -(1 << 62),
+        ] {
+            vlong_roundtrip(value);
+        }
+    }
+
+    #[test]
+    fn vint_handles_full_range() {
+        for value in [0i32, 1, -1, i32::MIN, i32::MAX, -123456789] {
+            let mut out = ByteArrayDataOutput::new();
+            out.write_vint(value).unwrap();
+            let mut input = ByteArrayDataInput::new(out.into_bytes());
+            assert_eq!(input.read_vint().unwrap(), value);
+        }
     }
 }
