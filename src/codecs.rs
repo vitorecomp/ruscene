@@ -8,6 +8,7 @@
 
 pub mod codec;
 pub mod codec_util;
+pub mod compound;
 pub mod doc_values;
 pub mod live_docs;
 pub mod norms;
@@ -20,6 +21,10 @@ pub use codec_util::{
     CODEC_MAGIC, FOOTER_LENGTH, FOOTER_MAGIC, check_footer, check_header, check_index_header,
     footer_length, read_footer, read_index_header, retrieve_checksum, write_footer, write_header,
     write_index_header,
+};
+pub use compound::{
+    COMPOUND_CODEC, COMPOUND_VERSION, CompoundDirectory, compound_data_file_name,
+    compound_entries_file_name, read_compound_entries, write_compound_file,
 };
 pub use doc_values::{
     DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column, sorted_set_column,
