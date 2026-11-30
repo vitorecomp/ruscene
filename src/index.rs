@@ -2,6 +2,7 @@
 //!
 //! Mirrors Lucene's `org.apache.lucene.index` package.
 
+pub mod deletion_policy;
 pub mod field_info;
 pub mod field_infos;
 pub mod index_config;
@@ -12,6 +13,10 @@ pub mod segment_info;
 pub mod segment_infos;
 pub mod segment_writer;
 
+pub use deletion_policy::{
+    IndexDeletionPolicy, KeepLastNCommitsDeletionPolicy, KeepOnlyLastCommitDeletionPolicy,
+    SnapshotDeletionPolicy, list_commits,
+};
 pub use field_info::{DocValuesType, FieldInfo, IndexOptions};
 pub use field_infos::{
     FIELD_INFOS_CODEC, FIELD_INFOS_VERSION, FieldInfos, FieldInfosBuilder, FieldNumbers,
@@ -23,6 +28,6 @@ pub use merge::merge_segments;
 pub use segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION, SegmentInfo};
 pub use segment_infos::{
     SEGMENTS_CODEC, SEGMENTS_VERSION, SegmentInfos, find_all_segments_files,
-    find_latest_segments_file, read_latest, segments_file_name,
+    find_latest_segments_file, read_latest, segments_file_name, sorted_segments_files,
 };
 pub use segment_writer::{SegmentData, SegmentWriter};

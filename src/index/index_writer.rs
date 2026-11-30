@@ -20,6 +20,7 @@ use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexO
 use crate::util::constants::{ID_LENGTH, Version};
 use crate::util::string_helper::random_id;
 
+use super::deletion_policy::{IndexDeletionPolicy, KeepOnlyLastCommitDeletionPolicy};
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::index_config::IndexWriterConfig;
 use super::merge::merge_segments;
@@ -182,7 +183,24 @@ impl IndexWriter {
         if let Some(segment) = new_segment {
             new_infos.add(segment)?;
         }
-        new_infos.write_commit(&*self.directory)
+        new_infos.write_commit(&*self.directory)?;
+
+        // Older commits are now superseded; the default policy drops them.
+        self.prune_commits(&KeepOnlyLastCommitDeletionPolicy)?;
+        Ok(())
+    }
+
+    /// Deletes older commits according to `policy`, returning the names removed.
+    ///
+    /// Mirrors Lucene running its `IndexDeletionPolicy` at commit time; the
+    /// newest commit is never removed unless the policy asks for it.
+    pub fn prune_commits(&self, policy: &dyn IndexDeletionPolicy) -> Result<Vec<String>> {
+        let commits = super::segment_infos::sorted_segments_files(&*self.directory)?;
+        let to_delete = policy.select_for_deletion(&commits);
+        for name in &to_delete {
+            self.directory.delete_file(name)?;
+        }
+        Ok(to_delete)
     }
 
     /// Merges every segment into a single one, discarding the originals.

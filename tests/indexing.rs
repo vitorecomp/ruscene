@@ -742,3 +742,29 @@ fn commit_user_data_round_trips_across_commits_and_merges() {
         Some("2")
     );
 }
+
+#[test]
+fn old_commits_are_pruned_by_the_default_policy() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    for index in 0..3 {
+        add_document(
+            &mut writer,
+            &format!("Doc {index}"),
+            "quick brown fox",
+            None,
+        );
+        writer.commit().unwrap();
+    }
+
+    let files = directory.list_all().unwrap();
+    let commits = files
+        .iter()
+        .filter(|name| name.starts_with("segments_"))
+        .count();
+    assert_eq!(commits, 1);
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 3);
+}

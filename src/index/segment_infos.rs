@@ -62,6 +62,25 @@ pub fn find_all_segments_files(directory: &dyn Directory) -> Result<Vec<String>>
     Ok(names)
 }
 
+/// Every `segments_N` file name in `directory`, oldest generation first.
+///
+/// Directory listings are lexicographic, so `segments_10` would precede
+/// `segments_9`; this sorts by the parsed generation instead.
+pub fn sorted_segments_files(directory: &dyn Directory) -> Result<Vec<String>> {
+    let mut files: Vec<(i64, String)> = find_all_segments_files(directory)?
+        .into_iter()
+        .map(|name| {
+            let generation = name
+                .strip_prefix("segments_")
+                .and_then(|rest| rest.parse::<i64>().ok())
+                .unwrap_or(0);
+            (generation, name)
+        })
+        .collect();
+    files.sort_by_key(|(generation, _)| *generation);
+    Ok(files.into_iter().map(|(_, name)| name).collect())
+}
+
 /// The set of segments that make up a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentInfos {
