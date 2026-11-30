@@ -7,6 +7,7 @@ pub mod array_util;
 pub mod automaton;
 pub mod bit_util;
 pub mod bitset;
+pub mod byte_block_pool;
 pub mod bytes_ref;
 pub mod char_ref;
 pub mod constants;
@@ -24,6 +25,7 @@ pub mod sparse_bitset;
 pub mod string_helper;
 
 pub use automaton::{Automaton, LevenshteinAutomata, RunAutomaton};
+pub use byte_block_pool::{Allocator, ByteBlockPool, DirectAllocator};
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
 pub use char_ref::{CharsRef, CharsRefBuilder};
 pub use constants::Version;
