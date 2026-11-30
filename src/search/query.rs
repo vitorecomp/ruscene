@@ -11,6 +11,7 @@ use std::fmt;
 use crate::error::Result;
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
+use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
 
 use super::{Explanation, IndexSearcher};
 
@@ -1079,11 +1080,13 @@ pub(crate) fn within_edits(a: &[char], b: &[char], max_edits: usize) -> bool {
     previous[b.len()] <= max_edits
 }
 
-/// Matches live documents whose numeric doc values field is within a range.
+/// Matches live documents whose field value falls within a range.
 ///
-/// Numeric doc values are not in the inverted index, so this scans the live
-/// documents and checks each value — fine at this port's scale, and the same
-/// result Lucene's `NumericDocValuesField.newSlowRangeQuery` produces.
+/// For a single-dimension points field this answers through the BKD tree, like
+/// Lucene's `PointRangeQuery`. Otherwise it falls back to scanning the live
+/// documents and checking each numeric doc value — fine at this port's scale,
+/// and the same result Lucene's `NumericDocValuesField.newSlowRangeQuery`
+/// produces. Both paths score every match a constant `1.0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumericRangeQuery {
     field: String,
@@ -1112,9 +1115,106 @@ impl NumericRangeQuery {
     }
 }
 
+/// A single-dimension points field's closed packed-byte search range.
+enum PackedRange {
+    /// The inclusive packed range `[min, max]` to intersect.
+    Range(Vec<u8>, Vec<u8>),
+    /// Bounds that can never be honored, so no point matches.
+    Empty,
+}
+
+/// Translates i64 `[min, max]` bounds into a single-dimension points field's
+/// closed packed-byte range, the encoding Lucene's `PointRangeQuery` builds.
+///
+/// Exclusivity is applied first, with checked arithmetic so a bound that
+/// overflows the i64 range matches nothing instead of panicking. The result is
+/// then clamped to the field width (`4` bytes for an int, `8` for a long)
+/// before the order-preserving encoding. Returns `None` for any other width,
+/// signaling the caller to fall back to the doc-values scan.
+fn packed_range(
+    bytes_per_dim: usize,
+    min: Option<i64>,
+    max: Option<i64>,
+    include_min: bool,
+    include_max: bool,
+) -> Option<PackedRange> {
+    let lower = match (min, include_min) {
+        (None, _) => None,
+        (Some(min), true) => Some(min),
+        (Some(min), false) => match min.checked_add(1) {
+            Some(value) => Some(value),
+            None => return Some(PackedRange::Empty),
+        },
+    };
+    let upper = match (max, include_max) {
+        (None, _) => None,
+        (Some(max), true) => Some(max),
+        (Some(max), false) => match max.checked_sub(1) {
+            Some(value) => Some(value),
+            None => return Some(PackedRange::Empty),
+        },
+    };
+
+    match bytes_per_dim {
+        4 => {
+            let low = lower.unwrap_or(i64::from(i32::MIN));
+            let high = upper.unwrap_or(i64::from(i32::MAX));
+            if low > high {
+                return Some(PackedRange::Empty);
+            }
+            // `clamp` is monotonic, so the ordering test above still holds.
+            let low = low.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let high = high.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            Some(PackedRange::Range(
+                int_to_sortable_bytes(low).to_vec(),
+                int_to_sortable_bytes(high).to_vec(),
+            ))
+        }
+        8 => {
+            let low = lower.unwrap_or(i64::MIN);
+            let high = upper.unwrap_or(i64::MAX);
+            if low > high {
+                return Some(PackedRange::Empty);
+            }
+            Some(PackedRange::Range(
+                long_to_sortable_bytes(low).to_vec(),
+                long_to_sortable_bytes(high).to_vec(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 impl Query for NumericRangeQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
         let reader = searcher.reader();
+
+        // A single-dimension points field answers through the BKD tree.
+        if let Some(config) = reader.points_config(&self.field)
+            && config.num_dims == 1
+            && let Some(range) = packed_range(
+                config.bytes_per_dim,
+                self.min,
+                self.max,
+                self.include_min,
+                self.include_max,
+            )
+        {
+            let (min, max) = match range {
+                PackedRange::Empty => return Ok(Vec::new()),
+                PackedRange::Range(min, max) => (min, max),
+            };
+            let mut results = Vec::new();
+            reader.points_intersect(&self.field, &min, &max, &mut |doc, _| {
+                results.push((doc, 1.0));
+                true
+            });
+            results.sort_unstable_by_key(|&(doc, _)| doc);
+            results.dedup_by_key(|(doc, _)| *doc);
+            return Ok(results);
+        }
+
+        // Fallback: scan every live document's numeric doc value.
         let mut results = Vec::new();
         for (doc, alive) in reader.live_docs().into_iter().enumerate() {
             if !alive {

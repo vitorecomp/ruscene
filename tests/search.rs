@@ -1174,3 +1174,207 @@ fn sort_by_sorted_set_doc_values() {
         .unwrap();
     assert_eq!(docs.doc_ids(), vec![0, 1, 2]);
 }
+
+#[test]
+fn numeric_range_query_uses_the_points_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Long points with negatives, duplicates and the i64 extremes: doc ids are
+    // positional, so doc 5 holds i64::MIN and doc 6 holds i64::MAX.
+    for stamp in [-100i64, 0, 0, 50, 100, i64::MIN, i64::MAX] {
+        let mut document = Document::new();
+        document.add(Field::long_point("stamp", stamp));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // The field is points-backed and single-dimensional: the BKD path answers.
+    let config = searcher.reader().points_config("stamp").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (1, 8));
+
+    let docs = |query: &NumericRangeQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // Inclusive both ends: every value from -100 through 100.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), true, true)),
+        vec![0, 1, 2, 3, 4]
+    );
+    // Exclusive both ends: the two zeros and 50.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), false, false)),
+        vec![1, 2, 3]
+    );
+    // Exclusive min only.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), false, true)),
+        vec![1, 2, 3, 4]
+    );
+    // Exclusive max only.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), true, false)),
+        vec![0, 1, 2, 3]
+    );
+    // Unbounded min.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", None, Some(0), true, true)),
+        vec![0, 1, 2, 5]
+    );
+    // Unbounded max.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(0), None, true, true)),
+        vec![1, 2, 3, 4, 6]
+    );
+    // Unbounded on both ends matches every document.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", None, None, true, true)),
+        vec![0, 1, 2, 3, 4, 5, 6]
+    );
+    // The i64 extremes are reachable.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(i64::MIN), Some(i64::MIN), true, true)),
+        vec![5]
+    );
+    assert_eq!(
+        docs(&NumericRangeQuery::new("stamp", Some(i64::MAX), Some(i64::MAX), true, true)),
+        vec![6]
+    );
+    // An exclusive bound at an extreme overflows: nothing matches.
+    assert!(
+        docs(&NumericRangeQuery::new("stamp", Some(i64::MAX), None, false, true)).is_empty()
+    );
+    assert!(
+        docs(&NumericRangeQuery::new("stamp", None, Some(i64::MIN), true, false)).is_empty()
+    );
+}
+
+#[test]
+fn int_point_range_clamps_to_the_field_width() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Negative, zero, positive and both i32 extremes.
+    for age in [-5i32, 0, 7, i32::MIN, i32::MAX] {
+        let mut document = Document::new();
+        document.add(Field::int_point("age", age));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    assert_eq!(
+        searcher.reader().points_config("age").unwrap().bytes_per_dim,
+        4
+    );
+
+    let docs = |query: &NumericRangeQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // The i32 extremes are reachable.
+    assert_eq!(
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(i64::from(i32::MIN)),
+            Some(i64::from(i32::MIN)),
+            true,
+            true,
+        )),
+        vec![3]
+    );
+    assert_eq!(
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(i64::from(i32::MAX)),
+            Some(i64::from(i32::MAX)),
+            true,
+            true,
+        )),
+        vec![4]
+    );
+
+    // Bounds wider than i32 clamp to the field width: every document matches.
+    assert_eq!(
+        docs(&NumericRangeQuery::new("age", Some(i64::MIN), Some(i64::MAX), true, true)),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(-3_000_000_000),
+            Some(3_000_000_000),
+            true,
+            true,
+        )),
+        vec![0, 1, 2, 3, 4]
+    );
+
+    // A range wholly outside the i32 range matches nothing.
+    assert!(
+        docs(&NumericRangeQuery::new("age", Some(3_000_000_000), None, true, true)).is_empty()
+    );
+    assert!(
+        docs(&NumericRangeQuery::new("age", None, Some(-3_000_000_000), true, true)).is_empty()
+    );
+
+    // A range that only partly overlaps after clamping keeps the in-range docs.
+    assert_eq!(
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(-3_000_000_000),
+            Some(0),
+            true,
+            true,
+        )),
+        vec![0, 1, 3]
+    );
+}
+
+#[test]
+fn numeric_range_query_falls_back_to_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // `Field::numeric` carries doc values but no points index, so this field
+    // exercises the scan fallback. Doc 1 and doc 2 share the value 10.
+    for price in [5i64, 10, 10, 15, 20] {
+        let mut document = Document::new();
+        document.add(Field::numeric("price", price));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    assert!(searcher.reader().points_config("price").is_none());
+
+    let docs = |query: &NumericRangeQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    assert_eq!(
+        docs(&NumericRangeQuery::new("price", Some(10), Some(20), true, true)),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        docs(&NumericRangeQuery::new("price", Some(10), Some(20), false, false)),
+        vec![3]
+    );
+    assert_eq!(
+        docs(&NumericRangeQuery::new("price", None, Some(10), true, true)),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        docs(&NumericRangeQuery::new("price", Some(15), None, true, true)),
+        vec![3, 4]
+    );
+}
