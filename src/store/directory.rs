@@ -28,6 +28,9 @@ pub(crate) fn next_temp_name(prefix: &str, suffix: &str) -> String {
 /// [`RamDirectory`]: super::RamDirectory
 /// [`FsDirectory`]: super::FsDirectory
 pub trait Directory: fmt::Debug + Send + Sync {
+    /// Duplicates this handle, sharing the same underlying files.
+    fn clone_box(&self) -> Box<dyn Directory>;
+
     /// Creates a new, empty file for writing, truncating any existing one.
     fn create_output(&self, name: &str, context: IOContext) -> Result<Box<dyn IndexOutput>>;
 
@@ -66,5 +69,11 @@ pub trait Directory: fmt::Debug + Send + Sync {
     /// Releases any resources held by the directory.
     fn close(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+impl Clone for Box<dyn Directory> {
+    fn clone(&self) -> Self {
+        self.clone_box()
     }
 }

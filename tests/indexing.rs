@@ -105,6 +105,70 @@ fn empty_index_has_a_commit_and_no_documents() {
 }
 
 #[test]
+fn force_merge_collapses_segments_preserving_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    writer.commit().unwrap();
+    add_document(&mut writer, "Two", "beta gamma", None);
+    writer.commit().unwrap();
+    add_document(&mut writer, "Three", "gamma delta", None);
+    writer.commit().unwrap();
+
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory.clone())).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    assert_eq!(reader.num_docs(), 3);
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![0, 1]);
+    assert_eq!(reader.postings("body", "delta").unwrap(), vec![2]);
+    assert_eq!(reader.stored_field(2, "title"), Some("Three"));
+    assert_eq!(reader.norms(0, "body"), Some(2));
+
+    // Only the merged segment and its commit remain.
+    let files = directory.list_all().unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .filter(|name| name.starts_with("segments_"))
+            .count(),
+        1
+    );
+    assert!(files.iter().all(|name| !name.starts_with("_0.")
+        && !name.starts_with("_1.")
+        && !name.starts_with("_2.")));
+}
+
+#[test]
+fn force_merge_remaps_field_numbers_by_name() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    // Segment one numbers `body` as 0.
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    writer.add_document(first).unwrap();
+    writer.commit().unwrap();
+
+    // Segment two numbers `tag` as 0 and `body` as 1.
+    let mut second = Document::new();
+    second.add(Field::string("tag", "rust"));
+    second.add(Field::text("body", "beta"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    assert_eq!(reader.postings("body", "alpha").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![1]);
+    assert_eq!(reader.postings("tag", "rust").unwrap(), vec![1]);
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

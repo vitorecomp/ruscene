@@ -39,6 +39,12 @@ impl FsDirectory {
 }
 
 impl Directory for FsDirectory {
+    fn clone_box(&self) -> Box<dyn Directory> {
+        Box::new(FsDirectory {
+            path: self.path.clone(),
+        })
+    }
+
     fn create_output(&self, name: &str, _context: IOContext) -> Result<Box<dyn IndexOutput>> {
         let file = OpenOptions::new()
             .write(true)

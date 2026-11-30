@@ -49,6 +49,19 @@ pub fn read_latest(directory: &dyn Directory) -> Result<Option<SegmentInfos>> {
     }
 }
 
+/// Every `segments_N` file name in `directory`.
+pub fn find_all_segments_files(directory: &dyn Directory) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for name in directory.list_all()? {
+        if let Some(rest) = name.strip_prefix("segments_")
+            && rest.parse::<i64>().is_ok()
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 /// The set of segments that make up a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentInfos {

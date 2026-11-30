@@ -7,6 +7,7 @@ pub mod field_infos;
 pub mod index_config;
 pub mod index_reader;
 pub mod index_writer;
+pub mod merge;
 pub mod segment_info;
 pub mod segment_infos;
 pub mod segment_writer;
@@ -18,9 +19,10 @@ pub use field_infos::{
 pub use index_config::IndexWriterConfig;
 pub use index_reader::IndexReader;
 pub use index_writer::IndexWriter;
+pub use merge::merge_segments;
 pub use segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION, SegmentInfo};
 pub use segment_infos::{
-    SEGMENTS_CODEC, SEGMENTS_VERSION, SegmentInfos, find_latest_segments_file, read_latest,
-    segments_file_name,
+    SEGMENTS_CODEC, SEGMENTS_VERSION, SegmentInfos, find_all_segments_files,
+    find_latest_segments_file, read_latest, segments_file_name,
 };
 pub use segment_writer::{SegmentData, SegmentWriter};

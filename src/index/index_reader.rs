@@ -4,7 +4,7 @@
 //! infos, stored fields, norms and postings term dictionary, and exposes
 //! document- and term-level lookups over a global document id space.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, check_footer, check_index_header, norms,
@@ -15,7 +15,7 @@ use crate::store::{ChecksumIndexInput, Directory, IOContext};
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
-use super::{FieldInfos, SegmentInfo, SegmentInfos};
+use super::{FieldInfo, FieldInfos, SegmentInfo, SegmentInfos};
 
 /// One open segment, with its metadata and decoded file structures.
 struct SegmentReader {
@@ -166,6 +166,37 @@ impl IndexReader {
     /// The field infos of the first segment, if any.
     pub fn field_infos(&self) -> Option<&FieldInfos> {
         self.segments.first().map(|segment| &segment.field_infos)
+    }
+
+    /// Looks up a field's info in the first segment that defines it.
+    pub fn field_info(&self, name: &str) -> Option<&FieldInfo> {
+        self.segments
+            .iter()
+            .find_map(|segment| segment.field_infos.field_info(name))
+    }
+
+    /// Every field name present in the index, sorted.
+    pub fn field_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for segment in &self.segments {
+            for info in segment.field_infos.as_slice() {
+                names.insert(info.name().to_string());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Every distinct term indexed for `field`, sorted.
+    pub fn terms(&self, field: &str) -> Vec<String> {
+        let mut terms = BTreeSet::new();
+        for segment in &self.segments {
+            if let Some(info) = segment.field_infos.field_info(field)
+                && let Some(dictionary) = segment.postings.terms(info.number())
+            {
+                terms.extend(dictionary.keys().cloned());
+            }
+        }
+        terms.into_iter().collect()
     }
 
     fn segment_for(&self, doc_id: i32) -> Option<&SegmentReader> {

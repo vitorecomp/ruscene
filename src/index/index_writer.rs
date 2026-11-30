@@ -4,6 +4,7 @@
 //! new segment: its field infos (`.fnm`), postings (`.pst`), norms (`.nrm`),
 //! stored fields (`.stf`) and segment info (`.si`) are written, and a fresh
 //! `segments_N` commit point lists every live segment.
+//! [`IndexWriter::force_merge`] rewrites the whole index as a single segment.
 
 use std::collections::BTreeSet;
 
@@ -11,6 +12,7 @@ use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, norms, postings, stored_fields, write_footer,
     write_index_header,
 };
+use crate::document::Document;
 use crate::error::Result;
 use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexOutput};
 use crate::util::constants::{ID_LENGTH, Version};
@@ -18,10 +20,10 @@ use crate::util::string_helper::random_id;
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::index_config::IndexWriterConfig;
+use super::merge::merge_segments;
 use super::segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION};
 use super::segment_infos::{SegmentInfos, read_latest};
-use super::{SegmentInfo, SegmentWriter};
-use crate::document::Document;
+use super::{IndexReader, SegmentData, SegmentInfo, SegmentWriter};
 
 /// Adds documents to an index and makes them searchable on commit.
 pub struct IndexWriter {
@@ -69,10 +71,72 @@ impl IndexWriter {
         let mut infos = read_latest(&*self.directory)?.unwrap_or_default();
         let counter = infos.counter();
         let name = format!("_{counter}");
-        let id: [u8; ID_LENGTH] = random_id();
 
         let data = self.buffer.take()?;
-        let mut segment = SegmentInfo::new(name.clone(), data.max_doc, id);
+        let segment = self.write_segment(&name, &data)?;
+
+        infos.add(segment)?;
+        infos.set_counter(counter + 1);
+        infos.set_generation(infos.generation() + 1);
+        infos.set_version(infos.version() + 1);
+        infos.set_id(random_id());
+        infos.write_commit(&*self.directory)
+    }
+
+    /// Merges every segment into a single one, discarding the originals.
+    ///
+    /// Buffered documents are committed first. If the index already has at most
+    /// one segment this is a no-op.
+    pub fn force_merge(&mut self) -> Result<()> {
+        self.commit()?;
+
+        let previous = read_latest(&*self.directory)?.unwrap_or_default();
+        if previous.size() <= 1 {
+            return Ok(());
+        }
+
+        let reader = IndexReader::open(self.directory.clone_box())?;
+        let data = merge_segments(&reader)?;
+
+        let old_files: Vec<String> = previous
+            .segments()
+            .iter()
+            .flat_map(|segment| segment.files().iter().cloned())
+            .collect();
+        let old_commits = super::segment_infos::find_all_segments_files(&*self.directory)?;
+
+        let counter = previous.counter();
+        let name = format!("_{counter}");
+        let segment = self.write_segment(&name, &data)?;
+
+        let mut infos = SegmentInfos::new();
+        infos.set_version(previous.version() + 1);
+        infos.set_counter(counter + 1);
+        infos.set_generation(previous.generation() + 1);
+        infos.set_id(random_id());
+        infos.add(segment)?;
+        infos.write_commit(&*self.directory)?;
+
+        // Only now that the new commit is durable may the old files go away.
+        for file in old_files {
+            self.directory.delete_file(&file)?;
+        }
+        for file in old_commits {
+            self.directory.delete_file(&file)?;
+        }
+        Ok(())
+    }
+
+    /// Commits outstanding changes and releases the directory.
+    pub fn close(&mut self) -> Result<()> {
+        self.commit()?;
+        self.directory.close()
+    }
+
+    /// Writes one segment's files and returns its info.
+    fn write_segment(&self, name: &str, data: &SegmentData) -> Result<SegmentInfo> {
+        let id: [u8; ID_LENGTH] = random_id();
+        let mut segment = SegmentInfo::new(name.to_string(), data.max_doc, id);
         segment.set_version(Version::LATEST);
 
         let mut files = BTreeSet::new();
@@ -133,18 +197,7 @@ impl IndexWriter {
             |out| segment.write(out),
         )?;
 
-        infos.add(segment)?;
-        infos.set_counter(counter + 1);
-        infos.set_generation(infos.generation() + 1);
-        infos.set_version(infos.version() + 1);
-        infos.set_id(random_id());
-        infos.write_commit(&*self.directory)
-    }
-
-    /// Commits outstanding changes and releases the directory.
-    pub fn close(&mut self) -> Result<()> {
-        self.commit()?;
-        self.directory.close()
+        Ok(segment)
     }
 }
 

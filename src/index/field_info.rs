@@ -157,6 +157,14 @@ impl FieldInfo {
         self.number
     }
 
+    /// Returns a copy of this info carrying a different field number.
+    ///
+    /// Used when merging segments, where the same field may have been numbered
+    /// differently in each input segment.
+    pub fn with_number(self, number: i32) -> FieldInfo {
+        FieldInfo { number, ..self }
+    }
+
     /// The indexing level of detail.
     pub fn index_options(&self) -> IndexOptions {
         self.index_options

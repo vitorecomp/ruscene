@@ -37,6 +37,10 @@ impl RamDirectory {
 }
 
 impl Directory for RamDirectory {
+    fn clone_box(&self) -> Box<dyn Directory> {
+        Box::new(self.clone())
+    }
+
     fn create_output(&self, name: &str, _context: IOContext) -> Result<Box<dyn IndexOutput>> {
         self.files
             .write()
