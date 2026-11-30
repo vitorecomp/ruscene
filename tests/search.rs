@@ -373,6 +373,43 @@ fn explain_unpacks_term_scoring() {
 }
 
 #[test]
+fn explain_unpacks_wrapper_queries() {
+    let searcher = build_searcher();
+
+    // Boost multiplies the inner score.
+    let inner = searcher.explain(&TermQuery::new("body", "fox"), 2).unwrap();
+    let boosted = BoostQuery::new(Box::new(TermQuery::new("body", "fox")), 3.0);
+    let boost_explain = searcher.explain(&boosted, 2).unwrap();
+    assert!(boost_explain.has_details());
+    assert!((boost_explain.value() - inner.value() * 3.0).abs() < 1e-6);
+    assert!(!searcher.explain(&boosted, 1).unwrap().is_match());
+
+    // Constant score reports the fixed boost for a match, zero for a miss.
+    let constant = ConstantScoreQuery::new(Box::new(TermQuery::new("body", "fox"))).with_boost(2.5);
+    assert_eq!(searcher.explain(&constant, 0).unwrap().value(), 2.5);
+    assert!(!searcher.explain(&constant, 1).unwrap().is_match());
+
+    // Disjunction max picks the best clause and lists them as details.
+    let dismax = DisjunctionMaxQuery::new(vec![
+        Box::new(TermQuery::new("body", "fox")),
+        Box::new(TermQuery::new("body", "brown")),
+    ]);
+    let dismax_explain = searcher.explain(&dismax, 0).unwrap();
+    assert!(dismax_explain.is_match());
+    assert!(dismax_explain.has_details());
+    assert!(!searcher.explain(&dismax, 1).unwrap().is_match());
+
+    // Boolean sums the matching clauses and fails when a must does not match.
+    let boolean = BooleanQuery::new()
+        .with(Occur::Must, Box::new(TermQuery::new("body", "fox")))
+        .with(Occur::Must, Box::new(TermQuery::new("body", "quick")));
+    let boolean_explain = searcher.explain(&boolean, 0).unwrap();
+    assert!(boolean_explain.is_match());
+    assert!(boolean_explain.to_string().contains("sum of:"));
+    assert!(!searcher.explain(&boolean, 1).unwrap().is_match());
+}
+
+#[test]
 fn numeric_range_query_filters_by_value() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

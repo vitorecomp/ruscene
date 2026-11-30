@@ -554,6 +554,36 @@ impl Query for BooleanQuery {
             .flat_map(|(_, query)| query.extract_terms())
             .collect()
     }
+
+    fn explain(&self, searcher: &IndexSearcher, doc: i32) -> Result<Explanation> {
+        let mut details = Vec::with_capacity(self.clauses.len());
+        let mut must_failed = false;
+        let mut must_not_matched = false;
+        for (occur, query) in &self.clauses {
+            let explanation = query.explain(searcher, doc)?;
+            match occur {
+                Occur::Must if !explanation.is_match() => must_failed = true,
+                Occur::MustNot if explanation.is_match() => must_not_matched = true,
+                _ => {}
+            }
+            details.push(explanation);
+        }
+
+        if must_failed || must_not_matched {
+            return Ok(Explanation::with_details(
+                0.0,
+                "failure to match boolean query",
+                details,
+            ));
+        }
+
+        let value = details
+            .iter()
+            .filter(|explanation| explanation.is_match())
+            .map(Explanation::value)
+            .sum();
+        Ok(Explanation::with_details(value, "sum of:", details))
+    }
 }
 
 /// Matches every document with a constant score of `1.0`.
@@ -990,6 +1020,22 @@ impl Query for ConstantScoreQuery {
     fn extract_terms(&self) -> Vec<(String, String)> {
         self.inner.extract_terms()
     }
+
+    fn explain(&self, searcher: &IndexSearcher, doc: i32) -> Result<Explanation> {
+        let inner = self.inner.explain(searcher, doc)?;
+        if !inner.is_match() {
+            return Ok(Explanation::with_details(
+                0.0,
+                "no match on required clause of constant score query",
+                vec![inner],
+            ));
+        }
+        Ok(Explanation::with_details(
+            self.boost,
+            format!("ConstantScore({})^ {}", self.inner.describe(), self.boost),
+            vec![inner],
+        ))
+    }
 }
 
 /// Wraps a query, multiplying every match's score by `boost`.
@@ -1024,6 +1070,15 @@ impl Query for BoostQuery {
 
     fn extract_terms(&self) -> Vec<(String, String)> {
         self.inner.extract_terms()
+    }
+
+    fn explain(&self, searcher: &IndexSearcher, doc: i32) -> Result<Explanation> {
+        let inner = self.inner.explain(searcher, doc)?;
+        Ok(Explanation::with_details(
+            inner.value() * self.boost,
+            format!("boost {} * {}", self.boost, inner.description()),
+            vec![inner],
+        ))
     }
 }
 
@@ -1088,6 +1143,31 @@ impl Query for DisjunctionMaxQuery {
             .iter()
             .flat_map(|query| query.extract_terms())
             .collect()
+    }
+
+    fn explain(&self, searcher: &IndexSearcher, doc: i32) -> Result<Explanation> {
+        let mut details = Vec::with_capacity(self.queries.len());
+        let mut best = 0.0f32;
+        let mut sum = 0.0f32;
+        for query in &self.queries {
+            let explanation = query.explain(searcher, doc)?;
+            best = best.max(explanation.value());
+            sum += explanation.value();
+            details.push(explanation);
+        }
+        if best == 0.0 {
+            return Ok(Explanation::with_details(
+                0.0,
+                "no matching clause",
+                details,
+            ));
+        }
+        let value = best + self.tie_breaker * (sum - best);
+        Ok(Explanation::with_details(
+            value,
+            format!("max of: (tie break {})", self.tie_breaker),
+            details,
+        ))
     }
 }
 
