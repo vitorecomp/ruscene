@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn wrong_magic_is_corrupt() {
         let mut out = ByteArrayDataOutput::new();
-        out.write_int(0x1234_5678).unwrap();
+        out.write_be_int(0x1234_5678).unwrap();
         assert!(matches!(
             check_header(
                 &mut ByteArrayDataInput::new(out.into_bytes()),

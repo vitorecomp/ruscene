@@ -4,10 +4,12 @@
 //! Supported syntax: literal code points, `.` (any one code point), `@` (any
 //! string), character classes `[...]`/`[^...]` with ranges and escapes,
 //! grouping `(...)`, alternation `|`, and the quantifiers `*`, `+`, `?`. A
-//! backslash escapes the following character. Not yet supported: `{n,m}`
-//! repetitions, `&` intersection, `~` complement, `#` (empty language), and
-//! Perl-style classes. This is distinct from [`crate::util::regex::Regex`],
-//! the crate's plain string matcher.
+//! backslash escapes the following character. A `]` immediately after `[` (or
+//! `[^`) is a literal member, so `[]a]` is the class `{']', 'a'}`; a `-` just
+//! before `]` is a literal hyphen. An empty class such as `[]` is rejected, as
+//! in Lucene. Not yet supported: `{n,m}` repetitions, `&` intersection, `~`
+//! complement, `#` (empty language), and Perl-style classes. This is distinct
+//! from [`crate::util::regex::Regex`], the crate's plain string matcher.
 
 use crate::error::{Error, Result};
 use crate::util::automaton::operations;
@@ -15,6 +17,9 @@ use crate::util::automaton::{Automaton, MAX_CODE_POINT};
 
 /// The largest repetition count the compiler expands.
 const MAX_REPEAT: u32 = 1000;
+
+/// The maximum `(` nesting depth, bounding parser recursion.
+const MAX_DEPTH: usize = 512;
 
 /// A parsed regular-expression node.
 #[derive(Clone, Debug)]
@@ -208,6 +213,7 @@ fn complement_ranges(ranges: &[(i32, i32)]) -> Vec<(i32, i32)> {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -215,6 +221,7 @@ impl Parser {
         Parser {
             chars: pattern.chars().collect(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -302,7 +309,14 @@ impl Parser {
         match self.next() {
             None => Err(Error::illegal_argument("unexpected end of regex")),
             Some('(') => {
+                if self.depth >= MAX_DEPTH {
+                    return Err(Error::illegal_argument(format!(
+                        "regex nesting exceeds {MAX_DEPTH}"
+                    )));
+                }
+                self.depth += 1;
                 let node = self.parse_union()?;
+                self.depth -= 1;
                 if self.next() != Some(')') {
                     return Err(Error::illegal_argument("missing ')' in regex"));
                 }
@@ -322,7 +336,7 @@ impl Parser {
         }
     }
 
-    /// `class := '[' '^'? (range | char)* ']'`
+    /// `class := '[' '^'? member+ ']'`, where the first member may be `]`.
     fn parse_class(&mut self) -> Result<Node> {
         let negated = if self.peek() == Some('^') {
             self.next();
@@ -331,13 +345,18 @@ impl Parser {
             false
         };
         let mut ranges = Vec::new();
+        // The first member is taken literally even when it is `]` (so `[]a]` is
+        // the class `{']', 'a'}`), matching Lucene and POSIX; a class therefore
+        // cannot be empty, and `[]` is an unterminated-class error.
+        let mut first_member = true;
         loop {
             let Some(first) = self.next() else {
                 return Err(Error::illegal_argument("unterminated character class"));
             };
-            if first == ']' {
+            if first == ']' && !first_member {
                 break;
             }
+            first_member = false;
             let low = self.class_char(first)?;
             if self.peek() == Some('-') && self.peek_at(1).is_some() && self.peek_at(1) != Some(']')
             {
@@ -429,9 +448,16 @@ mod tests {
         assert!(accepts("[^a-c]", "d"));
         assert!(!accepts("[^a-c]", "b"));
         assert!(accepts("[a-cx]", "x"));
-        assert!(!accepts("[]", ""));
-        assert!(!accepts("[^]", ""));
-        assert!(accepts("[^]", "q"));
+        // A leading `]` is a literal member: `[]a]` is the class {']', 'a'}.
+        assert!(accepts("[]a]", "]"));
+        assert!(accepts("[]a]", "a"));
+        assert!(!accepts("[]a]", "b"));
+        // `[^]]` is any single character other than `]`.
+        assert!(accepts("[^]]", "a"));
+        assert!(!accepts("[^]]", "]"));
+        // A `-` just before `]` is a literal hyphen.
+        assert!(accepts("[a-]", "-"));
+        assert!(!accepts("[a-]", "b"));
     }
 
     #[test]
@@ -451,7 +477,15 @@ mod tests {
     fn malformed_patterns_error() {
         assert!(compile("(ab").is_err());
         assert!(compile("[abc").is_err());
+        assert!(compile("[]").is_err());
+        assert!(compile("[^]").is_err());
         assert!(compile("*a").is_err());
         assert!(compile("a)").is_err());
+    }
+
+    #[test]
+    fn deeply_nested_patterns_error_instead_of_overflowing() {
+        let pattern = "(".repeat(MAX_DEPTH + 10);
+        assert!(compile(&pattern).is_err());
     }
 }
