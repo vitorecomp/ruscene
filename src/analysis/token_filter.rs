@@ -959,7 +959,7 @@ const HALFWIDTH_KATAKANA: [char; 57] = [
 ];
 
 /// Kana that gain a dakuten when followed by a voiced sound mark.
-const VOICED_KANA: [(char, char); 25] = [
+const VOICED_KANA: [(char, char); 26] = [
     ('\u{30A6}', '\u{30F4}'),
     ('\u{30AB}', '\u{30AC}'),
     ('\u{30AD}', '\u{30AE}'),
@@ -985,6 +985,7 @@ const VOICED_KANA: [(char, char); 25] = [
     ('\u{30F0}', '\u{30F8}'),
     ('\u{30F1}', '\u{30F9}'),
     ('\u{30F2}', '\u{30FA}'),
+    ('\u{30FD}', '\u{30FE}'),
 ];
 
 /// Kana that gain a handakuten when followed by a semi-voiced sound mark.
@@ -1020,7 +1021,6 @@ fn width_normalize(text: &str) -> String {
                 // Fullwidth ASCII variants collapse back to ASCII.
                 output.push(char::from_u32(ch as u32 - 0xFEE0).expect("ASCII range"));
             }
-            '\u{3000}' => output.push(' '),
             '\u{FF65}'..='\u{FF9D}' => {
                 output.push(HALFWIDTH_KATAKANA[ch as usize - 0xFF65]);
             }
@@ -1046,9 +1046,8 @@ fn width_normalize(text: &str) -> String {
 
 /// Normalizes halfwidth and fullwidth forms, Lucene's `CJKWidthFilter`.
 ///
-/// Fullwidth ASCII (`U+FF01..=U+FF5E`) becomes halfwidth, the ideographic space
-/// (`U+3000`) becomes a regular space, and halfwidth katakana
-/// (`U+FF65..=U+FF9F`) becomes fullwidth. A halfwidth voiced sound mark combines
+/// Fullwidth ASCII (`U+FF01..=U+FF5E`) becomes halfwidth, and halfwidth
+/// katakana (`U+FF65..=U+FF9F`) becomes fullwidth. A halfwidth voiced sound mark combines
 /// with the kana before it (`ｶﾞ` -> `ガ`); when it cannot combine it falls back
 /// to the standalone combining mark (`U+3099`/`U+309A`). Offsets still index the
 /// original text, so they are preserved even when the term shrinks.
@@ -1310,9 +1309,10 @@ mod tests {
     fn cjk_width_filter_normalizes_widths() {
         let filter = CJKWidthFilter::new();
 
-        // Fullwidth ASCII and the ideographic space become ASCII.
+        // Fullwidth ASCII becomes ASCII; the ideographic space is left alone
+        // (Lucene's CJKWidthFilter does not touch U+3000).
         let tokens = filter.filter(vec![token("\u{FF21}\u{FF22}\u{3000}\u{FF23}", 0)]);
-        assert_eq!(tokens[0].term, "AB C");
+        assert_eq!(tokens[0].term, "AB\u{3000}C");
 
         // Standalone halfwidth katakana becomes fullwidth.
         let tokens = filter.filter(vec![token("\u{FF76}\u{FF77}", 0)]);
@@ -1332,6 +1332,10 @@ mod tests {
         assert_eq!(tokens[0].term, "\u{30AC}");
         let tokens = filter.filter(vec![token("\u{FF8C}\u{FF9F}", 0)]);
         assert_eq!(tokens[0].term, "\u{30D7}");
+
+        // ヽ (U+30FD) + a voiced mark becomes ヾ (U+30FE), matching Lucene's table.
+        let tokens = filter.filter(vec![token("\u{30FD}\u{FF9E}", 0)]);
+        assert_eq!(tokens[0].term, "\u{30FE}");
 
         // A mark with nothing to combine with falls back to the standalone mark.
         let tokens = filter.filter(vec![token("\u{FF9E}", 0)]);
