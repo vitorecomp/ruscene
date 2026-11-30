@@ -3,6 +3,7 @@
 //! Mirrors Lucene's `org.apache.lucene.analysis` package.
 
 pub mod analyzer;
+pub mod char_filter;
 pub mod porter_stemmer;
 pub mod standard_analyzer;
 pub mod token_filter;
@@ -12,6 +13,7 @@ pub use analyzer::{
     Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper,
     SimpleAnalyzer, StopAnalyzer, WhitespaceAnalyzer,
 };
+pub use char_filter::{CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter};
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{

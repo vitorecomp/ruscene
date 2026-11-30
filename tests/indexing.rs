@@ -600,6 +600,32 @@ fn synonyms_are_indexed_at_the_same_position() {
 }
 
 #[test]
+fn char_filtering_analyzer_strips_markup() {
+    use ruscene::analysis::{CharFilteringAnalyzer, HTMLStripCharFilter, StandardAnalyzer};
+
+    let analyzer = CharFilteringAnalyzer::new(
+        Box::new(StandardAnalyzer::new()),
+        vec![Box::new(HTMLStripCharFilter::new())],
+    );
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(analyzer)),
+        Box::new(directory.clone()),
+    );
+    let mut document = Document::new();
+    document.add(Field::text("body", "<p>Hello <b>World</b></p>"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.postings("body", "hello").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "world").unwrap(), vec![0]);
+    // Tag names never become terms.
+    assert_eq!(reader.postings("body", "b").unwrap(), vec![]);
+}
+
+#[test]
 fn compound_files_are_read_transparently() {
     use ruscene::codecs::{compound_entries_file_name, write_compound_file};
     use ruscene::index::read_latest;
