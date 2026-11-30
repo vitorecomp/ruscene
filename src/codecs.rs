@@ -13,6 +13,7 @@ pub mod compound;
 pub mod doc_values;
 pub mod live_docs;
 pub mod norms;
+pub mod points;
 pub mod postings;
 pub mod stored_fields;
 pub mod term_vectors;
@@ -31,6 +32,7 @@ pub use compound::{
 pub use doc_values::{
     DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column, sorted_set_column,
 };
+pub use points::{FieldPoints, POINTS_CODEC, POINTS_VERSION, PointsFiles, PointsReader};
 pub use postings::{
     FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsEnum, PostingsFiles,
     PostingsReader, TermInfo,

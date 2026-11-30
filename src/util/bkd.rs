@@ -60,7 +60,7 @@ impl BKDConfig {
     }
 
     /// Validates the configuration.
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.num_dims == 0 || self.num_dims > MAX_DIMS {
             return Err(Error::illegal_argument(format!(
                 "num_dims must be in 1..={MAX_DIMS}, got {}",
@@ -314,6 +314,23 @@ pub struct BKDReader {
 }
 
 impl BKDReader {
+    /// Wraps an already-serialized tree (the own-native layout) whose root is
+    /// the first byte.
+    pub(crate) fn from_bytes(
+        data: Vec<u8>,
+        config: BKDConfig,
+        point_count: usize,
+        doc_count: usize,
+    ) -> Self {
+        BKDReader {
+            data,
+            root: 0,
+            config,
+            point_count,
+            doc_count,
+        }
+    }
+
     /// The configuration the tree was built with.
     pub fn config(&self) -> BKDConfig {
         self.config
@@ -369,9 +386,19 @@ impl BKDReader {
         max: &[u8],
         visitor: &mut impl FnMut(i32, &[u8]) -> bool,
     ) -> bool {
+        // Guard against a truncated or malformed tree rather than panicking.
+        if offset >= self.data.len() {
+            return true;
+        }
         let bpd = self.config.bytes_per_dim;
         if self.data[offset] == 0 {
+            if offset + 18 + bpd > self.data.len() {
+                return true;
+            }
             let dim = self.data[offset + 1] as usize;
+            if dim >= self.config.num_dims {
+                return true;
+            }
             let left = u64::from_le_bytes(self.data[offset + 2..offset + 10].try_into().unwrap());
             let right = u64::from_le_bytes(self.data[offset + 10..offset + 18].try_into().unwrap());
             let split = &self.data[offset + 18..offset + 18 + bpd];
@@ -386,11 +413,18 @@ impl BKDReader {
                     && self.visit(right as usize, min, max, visitor)
             }
         } else {
+            if offset + 5 > self.data.len() {
+                return true;
+            }
             let count =
                 u32::from_le_bytes(self.data[offset + 1..offset + 5].try_into().unwrap()) as usize;
             let bpp = self.config.bytes_per_point();
             let mut pos = offset + 5;
+            let tree_end = self.data.len();
             for _ in 0..count {
+                if pos + bpp + 4 > tree_end {
+                    return true;
+                }
                 let value = &self.data[pos..pos + bpp];
                 pos += bpp;
                 let doc = i32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap());
