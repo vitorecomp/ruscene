@@ -27,6 +27,29 @@ is tested
 
 This a simple code example
 
+```rust
+use ruscene::store::{DataInput, DataOutput, Directory, IOContext, RamDirectory};
+use ruscene::Result;
+
+fn main() -> Result<()> {
+    let directory = RamDirectory::new();
+
+    {
+        let mut output = directory.create_output("demo.bin", IOContext::DEFAULT)?;
+        output.write_int(0x0102_0304)?;
+        output.write_string("Ruscene")?;
+        output.close()?;
+    }
+
+    let mut input = directory.open_input("demo.bin", IOContext::DEFAULT)?;
+    println!("magic {:#010x}, name {:?}", input.read_int()?, input.read_string()?);
+    Ok(())
+}
+```
+
+A runnable version lives in `cargo run --example store_roundtrip`, which also
+shows the `util::packed` bit-packing and the checksum framing working together.
+
 ## Lucene integration
 
 To integrategrate both the libs the example is give on the examples folder

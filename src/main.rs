@@ -1,33 +1,31 @@
-use ruscene::analyzer::standard_analyzer::StandardAnalyzer;
-use ruscene::document::document::Document;
-use ruscene::document::text_field::TextField;
-use ruscene::index_directory;
-use ruscene::indexer::index_config::IndexWriterConfig;
-use ruscene::indexer::index_writer::IndexWriter;
+//! A small tour of the storage layer.
+//!
+//! Run with `cargo run`. Indexing itself is not implemented yet, so this demo
+//! exercises the part of the crate that is ready: a [`Directory`] plus the
+//! Lucene-compatible [`DataInput`]/[`DataOutput`] encodings.
 
+use ruscene::Result;
+use ruscene::store::{Directory, IOContext, RamDirectory};
 
-fn main() {
+fn main() -> Result<()> {
+    let directory = RamDirectory::new();
 
-    // Create the index directory
-    let indexDirectory = index_directory::Directory{path: String::from("index")};
+    {
+        let mut output = directory.create_output("demo.bin", IOContext::DEFAULT)?;
+        output.write_int(0x0102_0304)?;
+        output.write_string("Ruscene")?;
+        output.close()?;
+    }
 
-    // Create the analyzer and index writer configuration
-    let analyzer = StandardAnalyzer{};
-    let index_config = IndexWriterConfig{analyzer};
+    let mut input = directory.open_input("demo.bin", IOContext::DEFAULT)?;
+    let magic = input.read_int()?;
+    let name = input.read_string()?;
 
-    // Create the index writer
-    let indexWriter = IndexWriter{config: index_config, directory: indexDirectory};
+    println!(
+        "read {name:?} with magic {magic:#010x} from a {} byte file",
+        directory.file_length("demo.bin")?
+    );
+    println!("files in directory: {:?}", directory.list_all()?);
 
-    // Create a document to be indexed
-    let mut document = Document::new();
-    document.add(TextField{title:String::from("content"), content:String::from("This is the content of the document")});
-
-    // Add the document to the index
-    indexWriter.addDocument(document);
-
-    // Commit the changes and close the index writer
-    indexWriter.commit();
-    indexWriter.close();
-
-    println!("Document indexed successfully.");
+    Ok(())
 }

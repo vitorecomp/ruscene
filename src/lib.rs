@@ -1,20 +1,21 @@
-pub mod index_directory {
-    pub struct Directory {
-        pub path: String,
-    }
-}
+//! Ruscene is a Rust implementation of [Apache Lucene].
+//!
+//! The crate is organised to mirror Lucene's package layout so that the Rust
+//! and Java sources can be read side by side:
+//!
+//! - [`util`]  – low level value types and numeric primitives
+//! - [`store`] – the [`store::Directory`] abstraction and its IO primitives
+//! - [`analysis`] – tokenizers and analyzers
+//! - [`document`] – the in-memory document/field model
+//! - [`index`] – index writing and reading
+//!
+//! [Apache Lucene]: https://lucene.apache.org/
 
+pub mod analysis;
+pub mod document;
+pub mod error;
+pub mod index;
+pub mod store;
+pub mod util;
 
-pub mod analyzer {
-    pub mod standard_analyzer;
-}
-
-pub mod indexer {
-    pub mod index_config;
-    pub mod index_writer;
-}
-
-pub mod document {
-    pub mod document;
-    pub mod text_field;
-}
+pub use error::{Error, Result};

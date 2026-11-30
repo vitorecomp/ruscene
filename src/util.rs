@@ -1,0 +1,16 @@
+//! Low level value types and numeric primitives used across the crate.
+//!
+//! Mirrors Lucene's `org.apache.lucene.util` package. Only the pieces needed by
+//! the storage layer are implemented so far; the rest (FSTs, automata, ...)
+//! arrive with the codec work.
+
+pub mod array_util;
+pub mod bitset;
+pub mod bytes_ref;
+pub mod constants;
+pub mod crc32;
+pub mod math_util;
+pub mod packed;
+
+pub use bytes_ref::{BytesRef, BytesRefBuilder};
+pub use constants::Version;
