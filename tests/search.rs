@@ -504,4 +504,11 @@ fn regexp_query_matches_terms_against_the_whole_term() {
 
     // An invalid pattern is rejected.
     assert!(RegexpQuery::new("body", "[ab").is_err());
+
+    // The query parser accepts the `/regex/` syntax too.
+    let parser = QueryParser::new();
+    let parsed = parser.parse("/b.own/").unwrap();
+    let mut docs = searcher.search(parsed.as_ref(), 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
 }

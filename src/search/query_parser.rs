@@ -8,6 +8,7 @@
 //! * `"a phrase"` and `field:"a phrase"` — positional phrase queries
 //! * `pre*`, `*mid*`, `t?rm` — prefix and wildcard queries
 //! * `term~` and `term~2` — fuzzy queries (default edit distance 2)
+//! * `/a.*z/` and `field:/a.*z/` — regular expression queries
 //! * `[a TO z]`, `{a TO z]` — term range queries
 //! * `+term` (must), `-term` (must not), `NOT term`
 //! * `AND`, `OR` and parentheses for grouping
@@ -21,7 +22,7 @@ use crate::error::{Error, Result};
 
 use super::{
     BooleanQuery, FuzzyQuery, MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery,
-    Query, TermQuery, TermRangeQuery, WildcardQuery,
+    Query, RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 
 /// Parses query strings into [`Query`] trees.
@@ -110,6 +111,8 @@ enum Lexeme {
         include_lower: bool,
         include_upper: bool,
     },
+    /// The body of a `/regular expression/`.
+    Regex(String),
     /// `(`
     LParen,
     /// `)`
@@ -175,6 +178,11 @@ fn lex(input: &str) -> Result<Vec<Lexeme>> {
             '[' | '{' => {
                 let (range, next) = read_range(&chars, i)?;
                 lexemes.push(range);
+                i = next;
+            }
+            '/' => {
+                let (pattern, next) = read_regex(&chars, i + 1)?;
+                lexemes.push(Lexeme::Regex(pattern));
                 i = next;
             }
             _ => {
@@ -252,13 +260,34 @@ fn read_range(chars: &[char], start: usize) -> Result<(Lexeme, usize)> {
     ))
 }
 
+/// Reads the body of a `/regex/` starting after the opening slash.
+fn read_regex(chars: &[char], start: usize) -> Result<(String, usize)> {
+    let mut pattern = String::new();
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if i + 1 < chars.len() => {
+                pattern.push('\\');
+                pattern.push(chars[i + 1]);
+                i += 2;
+            }
+            '/' => return Ok((pattern, i + 1)),
+            other => {
+                pattern.push(other);
+                i += 1;
+            }
+        }
+    }
+    Err(Error::illegal_argument("unterminated regexp in query"))
+}
+
 /// Reads an unquoted word up to the next delimiter, honouring `\` escapes.
 fn read_word(chars: &[char], start: usize) -> (String, usize) {
     let mut word = String::new();
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
-        if c.is_whitespace() || matches!(c, '(' | ')' | '"' | '[' | ']' | '{' | '}') {
+        if c.is_whitespace() || matches!(c, '(' | ')' | '"' | '[' | ']' | '{' | '}' | '/') {
             break;
         }
         if c == '\\' && i + 1 < chars.len() {
@@ -319,6 +348,7 @@ impl Parser {
                 Lexeme::Word(_)
                     | Lexeme::Phrase { .. }
                     | Lexeme::Range { .. }
+                    | Lexeme::Regex(_)
                     | Lexeme::LParen
                     | Lexeme::Plus
                     | Lexeme::Minus
@@ -421,6 +451,7 @@ impl Parser {
                 include_upper,
             ))),
             Some(Lexeme::Word(word)) => self.parse_item(field, &word),
+            Some(Lexeme::Regex(pattern)) => Ok(Box::new(RegexpQuery::new(field, pattern)?)),
             other => Err(Error::illegal_argument(format!(
                 "unexpected token in query: {other:?}"
             ))),
@@ -579,6 +610,27 @@ mod tests {
         assert_eq!(
             lex("well-known").unwrap(),
             vec![Lexeme::Word("well-known".to_string())]
+        );
+    }
+
+    #[test]
+    fn lexes_regexps_with_fields() {
+        assert_eq!(
+            lex("body:/qu.ck/").unwrap(),
+            vec![
+                Lexeme::Word("body:".to_string()),
+                Lexeme::Regex("qu.ck".to_string()),
+            ]
+        );
+        assert_eq!(
+            lex("/(fox|dog)/").unwrap(),
+            vec![Lexeme::Regex("(fox|dog)".to_string())]
+        );
+        assert!(lex("/unterminated").is_err());
+        // Escaped slashes survive into the pattern.
+        assert_eq!(
+            lex(r"/a\/b/").unwrap(),
+            vec![Lexeme::Regex(r"a\/b".to_string())]
         );
     }
 
