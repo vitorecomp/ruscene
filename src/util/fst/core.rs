@@ -14,11 +14,13 @@ use super::Outputs;
 
 /// One arc of a compiled FST: a label, the node it points at, and the output
 /// contributed by taking it.
+///
+/// Exposed to the crate so sibling modules (the enumerator) can walk the DAG.
 #[derive(Clone, Debug)]
-struct FstArc<O> {
-    label: i32,
-    target: usize,
-    output: O,
+pub(crate) struct FstArc<O> {
+    pub(crate) label: i32,
+    pub(crate) target: usize,
+    pub(crate) output: O,
 }
 
 /// One node of a compiled FST.
@@ -80,6 +82,31 @@ impl<O: Clone> Fst<O> {
     /// The total number of arcs.
     pub fn arc_count(&self) -> usize {
         self.nodes.iter().map(|node| node.arcs.len()).sum()
+    }
+
+    /// The outputs algebra this FST was built with.
+    pub(crate) fn outputs(&self) -> &Arc<dyn Outputs<O>> {
+        &self.outputs
+    }
+
+    /// The index of the root node.
+    pub(crate) fn root_index(&self) -> usize {
+        self.root
+    }
+
+    /// The arcs leaving `node`, in ascending label order.
+    pub(crate) fn node_arcs(&self, node: usize) -> &[FstArc<O>] {
+        &self.nodes[node].arcs
+    }
+
+    /// Whether `node` is a final (key-terminating) node.
+    pub(crate) fn node_is_terminal(&self, node: usize) -> bool {
+        self.nodes[node].is_terminal
+    }
+
+    /// The final output stored on `node`.
+    pub(crate) fn node_final_output(&self, node: usize) -> &O {
+        &self.nodes[node].final_output
     }
 
     /// Serializes the FST.
