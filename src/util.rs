@@ -1,10 +1,11 @@
 //! Low level value types and numeric primitives used across the crate.
 //!
 //! Mirrors Lucene's `org.apache.lucene.util` package. Only the pieces needed by
-//! the storage layer are implemented so far; the rest (FSTs, automata, ...)
-//! arrive with the codec work.
+//! the storage layer are implemented so far; the rest (FSTs, ...) arrive with
+//! the codec work.
 
 pub mod array_util;
+pub mod automaton;
 pub mod bitset;
 pub mod bytes_ref;
 pub mod constants;
@@ -15,6 +16,7 @@ pub mod priority_queue;
 pub mod regex;
 pub mod string_helper;
 
+pub use automaton::LevenshteinAutomata;
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
 pub use constants::Version;
 pub use priority_queue::BoundedPriorityQueue;
