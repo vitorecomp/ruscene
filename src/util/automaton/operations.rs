@@ -88,9 +88,13 @@ impl Automaton {
     ///
     /// # Panics
     ///
-    /// Panics when `min > max`.
+    /// Panics when `min > max` or when `dest` does not name an existing state.
     pub fn add_transition(&mut self, source: i32, dest: i32, min: i32, max: i32) {
         assert!(min <= max, "transition min must not exceed max");
+        assert!(
+            usize::try_from(dest).is_ok_and(|dest| dest < self.states.len()),
+            "transition dest out of range"
+        );
         self.states[source as usize]
             .transitions
             .push(Transition { min, max, dest });
@@ -106,7 +110,7 @@ impl Automaton {
         for transition in transitions.iter().copied() {
             if let Some(last) = merged.last_mut()
                 && transition.dest == last.dest
-                && transition.min <= last.max + 1
+                && transition.min <= last.max.saturating_add(1)
             {
                 last.max = last.max.max(transition.max);
                 continue;
@@ -500,12 +504,28 @@ pub fn optional(automaton: &Automaton) -> Result<Automaton> {
 ///
 /// Propagates the [`determinize`] state-cap error.
 pub fn repeat(automaton: &Automaton) -> Result<Automaton> {
-    let mut result = automaton.clone();
+    // A fresh accepting start state is the star's initial state; the original
+    // states keep their accept flags (in particular the original start is NOT
+    // forced accepting), and each accepting state loops back into the original
+    // start's successors.
+    let mut result = Automaton::new();
+    for _ in 0..automaton.num_states() {
+        result.create_state();
+    }
     result.set_accept(0, true);
+    for transition in automaton.transitions(0) {
+        result.add_transition(0, 1 + transition.dest, transition.min, transition.max);
+    }
+    copy_into(&mut result, automaton, 1);
     for state in 0..automaton.num_states() as i32 {
         if automaton.is_accept(state) {
             for transition in automaton.transitions(0) {
-                result.add_transition(state, transition.dest, transition.min, transition.max);
+                result.add_transition(
+                    1 + state,
+                    1 + transition.dest,
+                    transition.min,
+                    transition.max,
+                );
             }
         }
     }
@@ -709,5 +729,48 @@ mod tests {
     fn determinize_state_cap_is_enforced() {
         let automaton = literal(b'a' as i32, b'a' as i32);
         assert!(determinize(&automaton, 1).is_err());
+    }
+
+    #[test]
+    fn repeat_requires_completed_iterations() {
+        // Base = one non-accepting state with a self-loop: L = empty, so L*
+        // accepts only the empty string. Regression for the forced-accept bug.
+        let mut base = Automaton::new();
+        base.add_transition(0, 0, 0, 0);
+        base.finish_state(0);
+        assert!(is_empty(&base));
+        let star = repeat(&base).unwrap();
+        assert!(accepts(&star, &[]));
+        assert!(!accepts(&star, &[0]));
+    }
+
+    #[test]
+    fn repeat_of_single_char_is_star() {
+        let mut base = Automaton::new();
+        let end = base.create_state();
+        base.add_transition(0, end, b'a' as i32, b'a' as i32);
+        base.set_accept(end, true);
+        base.finish_state(0);
+        let star = repeat(&base).unwrap();
+        assert!(accepts(&star, &[]));
+        assert!(accepts(&star, &[97]));
+        assert!(accepts(&star, &[97, 97, 97]));
+        assert!(!accepts(&star, &[98]));
+    }
+
+    #[test]
+    fn finish_state_handles_max_label_without_overflow() {
+        let mut automaton = Automaton::new();
+        automaton.add_transition(0, 0, 0, i32::MAX);
+        automaton.add_transition(0, 0, i32::MAX, i32::MAX);
+        automaton.finish_state(0);
+        assert_eq!(automaton.transitions(0).len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "transition dest out of range")]
+    fn add_transition_rejects_unknown_dest() {
+        let mut automaton = Automaton::new();
+        automaton.add_transition(0, 7, 0, 0);
     }
 }
