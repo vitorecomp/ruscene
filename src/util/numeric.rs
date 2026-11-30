@@ -1,0 +1,152 @@
+//! Sortable numeric encodings, a port of the ordering-relevant subset of
+//! Lucene's `org.apache.lucene.util.NumericUtils`.
+//!
+//! Each integer/float value maps to a fixed-width encoding whose byte-wise
+//! (for integers) or signed-integer-wise (for floats) order matches the value's
+//! numeric order, so ranges and sorts can be driven by encoded keys.
+//!
+//! These are the crate's own order-preserving encodings: the values round-trip
+//! and compare correctly, while matching Lucene's exact byte layout is deferred
+//! to the byte-compatible codec work.
+
+/// Encodes `value` as 4 order-preserving big-endian bytes.
+pub fn int_to_sortable_bytes(value: i32) -> [u8; 4] {
+    ((value ^ i32::MIN) as u32).to_be_bytes()
+}
+
+/// Reverses [`int_to_sortable_bytes`] over the first four bytes of `bytes`.
+///
+/// # Panics
+///
+/// Panics when `bytes` is shorter than four bytes.
+pub fn sortable_bytes_to_int(bytes: &[u8]) -> i32 {
+    let mut buffer = [0u8; 4];
+    buffer.copy_from_slice(&bytes[..4]);
+    (u32::from_be_bytes(buffer) as i32) ^ i32::MIN
+}
+
+/// Encodes `value` as 8 order-preserving big-endian bytes.
+pub fn long_to_sortable_bytes(value: i64) -> [u8; 8] {
+    ((value ^ i64::MIN) as u64).to_be_bytes()
+}
+
+/// Reverses [`long_to_sortable_bytes`] over the first eight bytes of `bytes`.
+///
+/// # Panics
+///
+/// Panics when `bytes` is shorter than eight bytes.
+pub fn sortable_bytes_to_long(bytes: &[u8]) -> i64 {
+    let mut buffer = [0u8; 8];
+    buffer.copy_from_slice(&bytes[..8]);
+    (u64::from_be_bytes(buffer) as i64) ^ i64::MIN
+}
+
+/// Maps `value` to an `i32` whose signed order matches the `f32` order.
+///
+/// `-0.0` sorts just below `+0.0`, and `NaN` payloads keep the bit order.
+pub fn float_to_sortable_int(value: f32) -> i32 {
+    let bits = value.to_bits();
+    let mask = if bits & 0x8000_0000 != 0 {
+        u32::MAX
+    } else {
+        0x8000_0000
+    };
+    ((bits ^ mask) ^ 0x8000_0000) as i32
+}
+
+/// Reverses [`float_to_sortable_int`].
+pub fn sortable_int_to_float(value: i32) -> f32 {
+    let sortable = (value as u32) ^ 0x8000_0000;
+    let bits = if sortable & 0x8000_0000 != 0 {
+        sortable ^ 0x8000_0000
+    } else {
+        !sortable
+    };
+    f32::from_bits(bits)
+}
+
+/// Maps `value` to an `i64` whose signed order matches the `f64` order.
+pub fn double_to_sortable_long(value: f64) -> i64 {
+    let bits = value.to_bits();
+    let mask = if bits & 0x8000_0000_0000_0000 != 0 {
+        u64::MAX
+    } else {
+        0x8000_0000_0000_0000
+    };
+    ((bits ^ mask) ^ 0x8000_0000_0000_0000) as i64
+}
+
+/// Reverses [`double_to_sortable_long`].
+pub fn sortable_long_to_double(value: i64) -> f64 {
+    let sortable = (value as u64) ^ 0x8000_0000_0000_0000;
+    let bits = if sortable & 0x8000_0000_0000_0000 != 0 {
+        sortable ^ 0x8000_0000_0000_0000
+    } else {
+        !sortable
+    };
+    f64::from_bits(bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int_sortable_round_trips() {
+        for value in [0i32, 1, -1, 42, -42, i32::MIN, i32::MAX] {
+            assert_eq!(sortable_bytes_to_int(&int_to_sortable_bytes(value)), value);
+        }
+    }
+
+    #[test]
+    fn int_sortable_order_matches_value_order() {
+        let values = [i32::MIN, -1000, -1, 0, 1, 1000, i32::MAX];
+        for pair in values.windows(2) {
+            let left = int_to_sortable_bytes(pair[0]);
+            let right = int_to_sortable_bytes(pair[1]);
+            assert!(left < right, "{pair:?} not ordered");
+        }
+    }
+
+    #[test]
+    fn long_sortable_round_trips_and_orders() {
+        for value in [0i64, -1, 7, i64::MIN, i64::MAX] {
+            assert_eq!(
+                sortable_bytes_to_long(&long_to_sortable_bytes(value)),
+                value
+            );
+        }
+        let values = [i64::MIN, -5, 0, 5, i64::MAX];
+        for pair in values.windows(2) {
+            assert!(long_to_sortable_bytes(pair[0]) < long_to_sortable_bytes(pair[1]));
+        }
+    }
+
+    #[test]
+    fn float_sortable_round_trips_and_orders() {
+        for value in [0.0f32, -0.0, 1.5, -1.5, f32::MIN, f32::MAX, 1e30, -1e30] {
+            let encoded = float_to_sortable_int(value);
+            let decoded = sortable_int_to_float(encoded);
+            assert_eq!(decoded.to_bits(), value.to_bits());
+        }
+        let values = [f32::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f32::INFINITY];
+        for pair in values.windows(2) {
+            assert!(
+                float_to_sortable_int(pair[0]) < float_to_sortable_int(pair[1]),
+                "{pair:?} not ordered"
+            );
+        }
+    }
+
+    #[test]
+    fn double_sortable_round_trips_and_orders() {
+        for value in [0.0f64, -0.0, 3.25, -3.25, f64::MIN, f64::MAX] {
+            let encoded = double_to_sortable_long(value);
+            assert_eq!(sortable_long_to_double(encoded).to_bits(), value.to_bits());
+        }
+        let values = [f64::NEG_INFINITY, -2.0, -0.0, 0.0, 2.0, f64::INFINITY];
+        for pair in values.windows(2) {
+            assert!(double_to_sortable_long(pair[0]) < double_to_sortable_long(pair[1]));
+        }
+    }
+}

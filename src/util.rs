@@ -14,6 +14,7 @@ pub mod constants;
 pub mod crc32;
 pub mod int_ref;
 pub mod math_util;
+pub mod numeric;
 pub mod packed;
 pub mod priority_queue;
 pub mod regex;
