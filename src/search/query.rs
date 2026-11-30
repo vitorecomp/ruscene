@@ -1157,14 +1157,22 @@ fn packed_range(
 
     match bytes_per_dim {
         4 => {
-            let low = lower.unwrap_or(i64::from(i32::MIN));
-            let high = upper.unwrap_or(i64::from(i32::MAX));
+            // Clamp the lower bound up and the upper bound down: a bound
+            // wholly outside the int width must not collapse toward the
+            // opposite extreme, so a range entirely above or below i32 yields
+            // an empty interval instead of a bogus one-ended range. Only a
+            // `None` bound defaults to the field's own extreme.
+            let low = lower
+                .unwrap_or(i64::from(i32::MIN))
+                .max(i64::from(i32::MIN));
+            let high = upper
+                .unwrap_or(i64::from(i32::MAX))
+                .min(i64::from(i32::MAX));
             if low > high {
                 return Some(PackedRange::Empty);
             }
-            // `clamp` is monotonic, so the ordering test above still holds.
-            let low = low.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            let high = high.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let low = low as i32;
+            let high = high as i32;
             Some(PackedRange::Range(
                 int_to_sortable_bytes(low).to_vec(),
                 int_to_sortable_bytes(high).to_vec(),

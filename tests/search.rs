@@ -1203,22 +1203,46 @@ fn numeric_range_query_uses_the_points_index() {
 
     // Inclusive both ends: every value from -100 through 100.
     assert_eq!(
-        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), true, true)),
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(-100),
+            Some(100),
+            true,
+            true
+        )),
         vec![0, 1, 2, 3, 4]
     );
     // Exclusive both ends: the two zeros and 50.
     assert_eq!(
-        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), false, false)),
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(-100),
+            Some(100),
+            false,
+            false
+        )),
         vec![1, 2, 3]
     );
     // Exclusive min only.
     assert_eq!(
-        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), false, true)),
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(-100),
+            Some(100),
+            false,
+            true
+        )),
         vec![1, 2, 3, 4]
     );
     // Exclusive max only.
     assert_eq!(
-        docs(&NumericRangeQuery::new("stamp", Some(-100), Some(100), true, false)),
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(-100),
+            Some(100),
+            true,
+            false
+        )),
         vec![0, 1, 2, 3]
     );
     // Unbounded min.
@@ -1238,19 +1262,45 @@ fn numeric_range_query_uses_the_points_index() {
     );
     // The i64 extremes are reachable.
     assert_eq!(
-        docs(&NumericRangeQuery::new("stamp", Some(i64::MIN), Some(i64::MIN), true, true)),
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(i64::MIN),
+            Some(i64::MIN),
+            true,
+            true
+        )),
         vec![5]
     );
     assert_eq!(
-        docs(&NumericRangeQuery::new("stamp", Some(i64::MAX), Some(i64::MAX), true, true)),
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(i64::MAX),
+            Some(i64::MAX),
+            true,
+            true
+        )),
         vec![6]
     );
     // An exclusive bound at an extreme overflows: nothing matches.
     assert!(
-        docs(&NumericRangeQuery::new("stamp", Some(i64::MAX), None, false, true)).is_empty()
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            Some(i64::MAX),
+            None,
+            false,
+            true
+        ))
+        .is_empty()
     );
     assert!(
-        docs(&NumericRangeQuery::new("stamp", None, Some(i64::MIN), true, false)).is_empty()
+        docs(&NumericRangeQuery::new(
+            "stamp",
+            None,
+            Some(i64::MIN),
+            true,
+            false
+        ))
+        .is_empty()
     );
 }
 
@@ -1269,7 +1319,11 @@ fn int_point_range_clamps_to_the_field_width() {
 
     let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
     assert_eq!(
-        searcher.reader().points_config("age").unwrap().bytes_per_dim,
+        searcher
+            .reader()
+            .points_config("age")
+            .unwrap()
+            .bytes_per_dim,
         4
     );
 
@@ -1303,7 +1357,13 @@ fn int_point_range_clamps_to_the_field_width() {
 
     // Bounds wider than i32 clamp to the field width: every document matches.
     assert_eq!(
-        docs(&NumericRangeQuery::new("age", Some(i64::MIN), Some(i64::MAX), true, true)),
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(i64::MIN),
+            Some(i64::MAX),
+            true,
+            true
+        )),
         vec![0, 1, 2, 3, 4]
     );
     assert_eq!(
@@ -1319,10 +1379,49 @@ fn int_point_range_clamps_to_the_field_width() {
 
     // A range wholly outside the i32 range matches nothing.
     assert!(
-        docs(&NumericRangeQuery::new("age", Some(3_000_000_000), None, true, true)).is_empty()
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(3_000_000_000),
+            None,
+            true,
+            true
+        ))
+        .is_empty()
     );
     assert!(
-        docs(&NumericRangeQuery::new("age", None, Some(-3_000_000_000), true, true)).is_empty()
+        docs(&NumericRangeQuery::new(
+            "age",
+            None,
+            Some(-3_000_000_000),
+            true,
+            true
+        ))
+        .is_empty()
+    );
+
+    // A range with BOTH bounds wholly above i32 must not collapse onto the
+    // upper extreme (which would falsely match i32::MAX): it is empty.
+    assert!(
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(3_000_000_000),
+            Some(4_000_000_000),
+            true,
+            true
+        ))
+        .is_empty()
+    );
+    // Symmetric: both bounds wholly below i32 must not collapse onto the lower
+    // extreme (which would falsely match i32::MIN): it is empty.
+    assert!(
+        docs(&NumericRangeQuery::new(
+            "age",
+            Some(-4_000_000_000),
+            Some(-3_000_000_000),
+            true,
+            true
+        ))
+        .is_empty()
     );
 
     // A range that only partly overlaps after clamping keeps the in-range docs.
@@ -1362,11 +1461,23 @@ fn numeric_range_query_falls_back_to_doc_values() {
     };
 
     assert_eq!(
-        docs(&NumericRangeQuery::new("price", Some(10), Some(20), true, true)),
+        docs(&NumericRangeQuery::new(
+            "price",
+            Some(10),
+            Some(20),
+            true,
+            true
+        )),
         vec![1, 2, 3, 4]
     );
     assert_eq!(
-        docs(&NumericRangeQuery::new("price", Some(10), Some(20), false, false)),
+        docs(&NumericRangeQuery::new(
+            "price",
+            Some(10),
+            Some(20),
+            false,
+            false
+        )),
         vec![3]
     );
     assert_eq!(
