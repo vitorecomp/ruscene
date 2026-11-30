@@ -18,6 +18,7 @@ pub mod numeric;
 pub mod packed;
 pub mod priority_queue;
 pub mod regex;
+pub mod sparse_bitset;
 pub mod string_helper;
 
 pub use automaton::{Automaton, LevenshteinAutomata, RunAutomaton};
@@ -27,3 +28,4 @@ pub use constants::Version;
 pub use int_ref::{IntsRef, IntsRefBuilder};
 pub use priority_queue::BoundedPriorityQueue;
 pub use regex::Regex;
+pub use sparse_bitset::SparseFixedBitSet;
