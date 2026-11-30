@@ -129,6 +129,10 @@ impl<O: Clone> Fst<O> {
     }
 
     /// Deserializes an FST written by [`write_to`](Fst::write_to).
+    ///
+    /// Arc targets and ordering are validated; a malformed stream is rejected
+    /// rather than trusted. The stream must describe an acyclic graph (the
+    /// writer's invariant) — a hand-crafted cycle would make enumeration loop.
     pub fn read_from(input: &mut dyn DataInput, outputs: Arc<dyn Outputs<O>>) -> Result<Self> {
         let num_nodes = input.read_vint()?;
         if num_nodes < 0 {
@@ -160,6 +164,17 @@ impl<O: Clone> Fst<O> {
                 if target < 0 || target >= num_nodes {
                     return Err(Error::corrupt(format!(
                         "FST arc target out of range: {target}"
+                    )));
+                }
+                // Enumeration relies on arcs being in strictly ascending label
+                // order (the writer's invariant); a duplicate or descending
+                // label would silently break `FstEnum` ordering.
+                if arcs
+                    .last()
+                    .is_some_and(|prev: &FstArc<O>| prev.label >= label)
+                {
+                    return Err(Error::corrupt(format!(
+                        "FST arcs out of order at label {label}"
                     )));
                 }
                 arcs.push(FstArc {

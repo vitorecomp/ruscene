@@ -59,8 +59,9 @@ impl<'a, O: Clone> FstEnum<'a, O> {
     /// Returns the next key and its output, or `None` once the cursor is past
     /// the last key.
     ///
-    /// Only the leaves (`is_terminal` nodes) are yielded, so every key appears
-    /// exactly once, in ascending label order.
+    /// Only terminal (`is_terminal`) nodes are yielded, so every key appears
+    /// exactly once, in ascending label order. A terminal node that also has
+    /// children yields both its own key and its extensions.
     ///
     /// Named `next` after Lucene's `FSTEnum.next`; it cannot implement
     /// [`Iterator`], which yields `Option` without a [`Result`].
@@ -112,15 +113,140 @@ impl<'a, O: Clone> FstEnum<'a, O> {
     /// it (with its output), or `None` when no such key exists.
     ///
     /// The cursor ends positioned just after the returned key, so a following
-    /// [`next`](Self::next) yields the key after it.
+    /// [`next`](Self::next) yields the key after it. The descent is guided by
+    /// `target` rather than scanning every key, so the cost is proportional to
+    /// the target length plus the block matched, like Lucene's
+    /// `BytesRefFstEnum.seekCeil`.
     pub fn seek_ceil(&mut self, target: &IntsRef) -> Result<Option<(IntsRef, O)>> {
         self.reset();
-        while let Some((key, output)) = self.next()? {
-            if key.as_slice() >= target.as_slice() {
-                return Ok(Some((key, output)));
+        let target = target.as_slice();
+        let mut matched = 0usize;
+        while matched < target.len() {
+            let node = self.top_node();
+            match self.exact_arc(node, target[matched]) {
+                Some(index) => {
+                    self.push_child(node, index);
+                    matched += 1;
+                }
+                None => {
+                    // No arc equals the target label: the smallest arc after it
+                    // leads to the ceiling, if this node has one.
+                    if self.descend_first_greater(node, target[matched]) {
+                        return self.emit_min();
+                    }
+                    // Otherwise look for a greater sibling higher up the path.
+                    if self.backtrack_greater(target, &mut matched) {
+                        return self.emit_min();
+                    }
+                    return Ok(None);
+                }
             }
         }
-        Ok(None)
+        // The whole target matched as a prefix of the current node.
+        let node = self.top_node();
+        if self.fst.node_is_terminal(node) {
+            self.emit_current()
+        } else {
+            self.next()
+        }
+    }
+
+    /// The node of the top frame (the root frame is always present).
+    fn top_node(&self) -> usize {
+        self.stack.last().expect("the root frame is present").node
+    }
+
+    /// Pushes the child reached by `node`'s `index`-th arc, advancing the
+    /// parent's arc cursor past it.
+    fn push_child(&mut self, node: usize, index: usize) {
+        let fst = self.fst;
+        let arc = fst.node_arcs(node)[index].clone();
+        let frame = self.stack.last_mut().expect("the root frame is present");
+        let acc = fst.outputs().add(&frame.acc, &arc.output);
+        frame.arc_idx = index + 1;
+        self.path.push(arc.label);
+        self.stack.push(Frame {
+            node: arc.target,
+            arc_idx: 0,
+            yielded: false,
+            acc,
+        });
+    }
+
+    /// The index of `node`'s arc whose label equals `label`, if any.
+    fn exact_arc(&self, node: usize, label: i32) -> Option<usize> {
+        self.fst
+            .node_arcs(node)
+            .iter()
+            .position(|arc| arc.label == label)
+    }
+
+    /// Descends from `node` through its first arc with a label greater than
+    /// `label`, returning whether such an arc exists.
+    fn descend_first_greater(&mut self, node: usize, label: i32) -> bool {
+        match self
+            .fst
+            .node_arcs(node)
+            .iter()
+            .position(|arc| arc.label > label)
+        {
+            Some(index) => {
+                self.push_child(node, index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Walks up the path until a greater sibling of the target label can be
+    /// taken, decreasing `matched` to the new path length. Returns whether such
+    /// a sibling was found.
+    fn backtrack_greater(&mut self, target: &[i32], matched: &mut usize) -> bool {
+        while *matched > 0 {
+            let was_non_root = self.stack.len() > 1;
+            self.stack.pop();
+            if was_non_root {
+                self.path.pop();
+            }
+            *matched -= 1;
+            let node = self.top_node();
+            if self.descend_first_greater(node, target[*matched]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Descends taking the smallest arc until a terminal node is reached.
+    fn descend_min(&mut self) {
+        loop {
+            let node = self.top_node();
+            if self.fst.node_is_terminal(node) {
+                return;
+            }
+            let arc_count = self.fst.node_arcs(node).len();
+            debug_assert!(arc_count > 0, "a non-terminal FST node must have an arc");
+            if arc_count == 0 {
+                return;
+            }
+            self.push_child(node, 0);
+        }
+    }
+
+    /// Emits the current node's key and output, as [`next`](Self::next) would.
+    fn emit_current(&mut self) -> Result<Option<(IntsRef, O)>> {
+        let fst = self.fst;
+        let node = self.top_node();
+        let frame = self.stack.last_mut().expect("the root frame is present");
+        frame.yielded = true;
+        let output = fst.outputs().add(&frame.acc, fst.node_final_output(node));
+        Ok(Some((IntsRef::new(self.path.clone()), output)))
+    }
+
+    /// Emits the smallest key in the current subtree.
+    fn emit_min(&mut self) -> Result<Option<(IntsRef, O)>> {
+        self.descend_min();
+        self.emit_current()
     }
 }
 
@@ -220,6 +346,50 @@ mod tests {
         // The empty target finds the very first key.
         let (k, _) = iter.seek_ceil(&key(b"")).unwrap().unwrap();
         assert_eq!(k.as_slice(), &[b'a' as i32]);
+    }
+
+    #[test]
+    fn seek_ceil_matches_a_full_scan_oracle() {
+        // A key set exercising shared prefixes, terminal-with-children, and
+        // keys that are prefixes of each other.
+        let fst = byte_fst(&[
+            ("a", ""),
+            ("ab", ""),
+            ("abc", ""),
+            ("abd", ""),
+            ("b", ""),
+            ("ba", ""),
+            ("z", ""),
+        ]);
+        let mut serializer = FstEnum::new(&fst);
+        let mut oracle: Vec<Vec<i32>> = Vec::new();
+        while let Some((k, _)) = serializer.next().unwrap() {
+            oracle.push(k.as_slice().to_vec());
+        }
+
+        // Probe labels 0..=0x7f plus the empty key and a few multi-byte tails.
+        let mut probes: Vec<Vec<i32>> = vec![Vec::new()];
+        for byte in 0i32..=0x7f {
+            probes.push(vec![byte]);
+        }
+        for probe in [
+            "a", "ab", "abc", "abe", "az", "b", "bab", "zz", "aa", "abcc",
+        ] {
+            probes.push(probe.bytes().map(i32::from).collect());
+        }
+
+        let mut iter = FstEnum::new(&fst);
+        for probe in &probes {
+            let expected = oracle
+                .iter()
+                .find(|key| key.as_slice() >= probe.as_slice())
+                .cloned();
+            let actual = iter
+                .seek_ceil(&IntsRef::new(probe.clone()))
+                .unwrap()
+                .map(|(key, _)| key.as_slice().to_vec());
+            assert_eq!(actual, expected, "probe {probe:?}");
+        }
     }
 
     #[test]
