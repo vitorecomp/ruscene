@@ -893,6 +893,20 @@ impl Query for RegexpQuery {
 /// [`crate::util::automaton`] directly or from a pattern with
 /// [`crate::util::regexp::compile`]. This is the general form of the
 /// term-expanding queries ([`PrefixQuery`], [`RegexpQuery`], …).
+///
+/// The automaton must be deterministic (every state's transitions sorted and
+/// disjoint, as produced by [`crate::util::automaton::operations`] and
+/// `regexp::compile`); [`RunAutomaton`] debug-asserts this precondition.
+///
+/// Scoring does **not** match Lucene: Lucene's `AutomatonQuery` is a
+/// `MultiTermQuery` rewritten to a constant score, whereas here a match scores
+/// as the sum of the BM25 scores of the accepted terms, like the other
+/// term-expanding queries in this module. The set of matched documents is
+/// identical; only the scores and ranking differ.
+///
+/// An automaton whose initial state is accepting (e.g. `regexp::compile("a*")`)
+/// accepts the empty string; if the field's analyzer indexes an empty term, that
+/// term matches, as it does in Lucene.
 #[derive(Clone, Debug)]
 pub struct AutomatonQuery {
     field: String,

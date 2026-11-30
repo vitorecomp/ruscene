@@ -95,6 +95,9 @@ fn compile_node(node: &Node) -> Result<Automaton> {
 
 /// Compiles a repetition of `node`.
 fn compile_repeat(node: &Node, min: u32, max: Option<u32>) -> Result<Automaton> {
+    // `{n,m}` is not parsed yet, so `min`/`max` are always in `{0,1}` /
+    // `{None,Some(1)}` here and this bound is unreachable today; it guards the
+    // expansion once `{n,m}` support lands.
     if min > MAX_REPEAT || max.is_some_and(|bound| bound > MAX_REPEAT) {
         return Err(Error::illegal_argument(format!(
             "repetition bound exceeds {MAX_REPEAT}"

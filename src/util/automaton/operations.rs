@@ -125,6 +125,22 @@ impl Automaton {
         &self.states[state as usize].transitions
     }
 
+    /// Whether every state's transitions are sorted and disjoint.
+    ///
+    /// [`RunAutomaton`] (and therefore the search
+    /// [`AutomatonQuery`](crate::search::AutomatonQuery)) requires a
+    /// deterministic automaton. Everything produced by [`finish_state`](Self::finish_state)
+    /// satisfies this, as do all the operations in this module and
+    /// `regexp::compile`; this reports whether a hand-built automaton does.
+    pub fn is_deterministic(&self) -> bool {
+        self.states.iter().all(|state| {
+            state
+                .transitions
+                .windows(2)
+                .all(|pair| pair[0].max < pair[1].min)
+        })
+    }
+
     /// The destination reached from `state` on `label`, or `None` when dead.
     pub fn step(&self, state: i32, label: i32) -> Option<i32> {
         let transitions = self.transitions(state);
@@ -293,8 +309,12 @@ pub fn is_total(automaton: &Automaton) -> bool {
 }
 
 /// Adds a single dead state so every state has transitions covering the whole
-/// alphabet. The input must be deterministic.
+/// alphabet. The input must be deterministic (debug-asserted).
 pub fn totalize(automaton: &Automaton) -> Automaton {
+    debug_assert!(
+        automaton.is_deterministic(),
+        "totalize requires a deterministic automaton"
+    );
     let mut result = automaton.clone();
     let dead = result.create_state();
     for state in 0..result.num_states() as i32 {
@@ -552,7 +572,14 @@ pub struct RunAutomaton {
 
 impl RunAutomaton {
     /// Wraps a deterministic automaton for repeated matching.
+    ///
+    /// The automaton must be deterministic; a nondeterministic one makes
+    /// [`run`](RunAutomaton::run) silently wrong. This is debug-asserted.
     pub fn new(automaton: Automaton) -> Self {
+        debug_assert!(
+            automaton.is_deterministic(),
+            "RunAutomaton requires a deterministic automaton"
+        );
         RunAutomaton { automaton }
     }
 
