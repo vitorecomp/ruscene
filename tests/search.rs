@@ -7,7 +7,7 @@ use ruscene::search::{
     IntervalQuery, Intervals, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
     NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort,
     SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery,
-    TermRangeQuery, WildcardQuery,
+    TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -486,6 +486,46 @@ fn interval_or_and_not() {
     let mut docs = searcher.search(&kept, 10).unwrap().doc_ids();
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 3]);
+}
+
+#[test]
+fn collector_receives_matches_in_document_order() {
+    use ruscene::search::Collector;
+
+    let searcher = build_searcher();
+
+    let mut counter = TotalHitCountCollector::new();
+    searcher
+        .collect(&TermQuery::new("body", "fox"), &mut counter)
+        .unwrap();
+    assert_eq!(counter.count(), 2);
+
+    // A custom collector sees documents in ascending id order.
+    #[derive(Default)]
+    struct Recorder {
+        docs: Vec<i32>,
+    }
+    impl Collector for Recorder {
+        fn collect(&mut self, doc: i32, _score: f32) {
+            self.docs.push(doc);
+        }
+    }
+    let mut recorder = Recorder::default();
+    searcher.collect(&MatchAllDocsQuery, &mut recorder).unwrap();
+    assert_eq!(recorder.docs, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn top_score_collector_matches_search() {
+    let searcher = build_searcher();
+    let query = TermQuery::new("body", "fox");
+
+    let mut collector = TopScoreCollector::new(1);
+    searcher.collect(&query, &mut collector).unwrap();
+    let collected = collector.into_top_docs();
+    let searched = searcher.search(&query, 1).unwrap();
+    assert_eq!(collected.total_hits, searched.total_hits);
+    assert_eq!(collected.doc_ids(), searched.doc_ids());
 }
 
 #[test]

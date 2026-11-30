@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::index::IndexReader;
 
-use super::{BM25Similarity, Explanation, Query, ScoreDoc, Similarity, Sort, TopDocs};
+use super::{BM25Similarity, Collector, Explanation, Query, ScoreDoc, Similarity, Sort, TopDocs};
 
 /// Searches an [`IndexReader`] and ranks the results.
 pub struct IndexSearcher {
@@ -89,6 +89,16 @@ impl IndexSearcher {
     /// Runs `query` and returns only the total number of matches.
     pub fn count(&self, query: &dyn Query) -> Result<i64> {
         Ok(query.matches(self)?.len() as i64)
+    }
+
+    /// Feeds every match of `query` to `collector`, in ascending document order.
+    ///
+    /// The eager counterpart of Lucene's `IndexSearcher.search(Query, Collector)`.
+    pub fn collect(&self, query: &dyn Query, collector: &mut dyn Collector) -> Result<()> {
+        for (doc, score) in query.matches(self)? {
+            collector.collect(doc, score);
+        }
+        Ok(())
     }
 
     /// Explains how `doc` scores against `query`.
