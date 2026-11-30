@@ -4,6 +4,7 @@
 //! [`Query`] and returns a ranked [`TopDocs`], scored with [`BM25Similarity`].
 
 pub mod collector;
+pub mod doc_id_set;
 pub mod explanation;
 pub mod facet;
 pub mod function_score;
@@ -24,6 +25,7 @@ pub use collector::{
     CachingCollector, Collector, MaxScoreCollector, TimeLimitingCollector, TopScoreCollector,
     TotalHitCountCollector,
 };
+pub use doc_id_set::{BitDocIdSet, BitSetIterator, DocIdSet, DocIdSetIterator, NO_MORE_DOCS};
 pub use explanation::Explanation;
 pub use facet::FacetCounts;
 pub use function_score::{FunctionScoreQuery, ScoreMode};
