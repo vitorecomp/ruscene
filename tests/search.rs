@@ -5,7 +5,8 @@ use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
     MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, TermQuery, TermRangeQuery, WildcardQuery,
+    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery,
+    SpanTermQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -407,6 +408,95 @@ fn explain_unpacks_wrapper_queries() {
     assert!(boolean_explain.is_match());
     assert!(boolean_explain.to_string().contains("sum of:"));
     assert!(!searcher.explain(&boolean, 1).unwrap().is_match());
+}
+
+#[test]
+fn span_term_query_matches_positions() {
+    let searcher = build_searcher();
+    let query = SpanTermQuery::new("body", "fox");
+    let top = searcher.search(&query, 10).unwrap();
+    let mut docs = top.doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+    // Doc C repeats "fox", so it outscores Doc A.
+    assert!(top.score_docs[0].score > top.score_docs[1].score);
+}
+
+#[test]
+fn span_near_query_enforces_gaps() {
+    let searcher = build_searcher();
+    let clauses = || {
+        vec![
+            Box::new(SpanTermQuery::new("body", "quick")) as Box<dyn ruscene::search::SpanQuery>,
+            Box::new(SpanTermQuery::new("body", "fox")),
+        ]
+    };
+
+    // Adjacent "quick fox" only occurs in Doc C.
+    let adjacent = SpanNearQuery::new(clauses());
+    assert_eq!(searcher.count(&adjacent).unwrap(), 1);
+    assert_eq!(searcher.search(&adjacent, 10).unwrap().doc_ids(), vec![2]);
+
+    // A gap of one also reaches Doc A ("quick brown fox").
+    let loose = SpanNearQuery::new(clauses()).with_slop(1);
+    let mut docs = searcher.search(&loose, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // Reversing the clause order matches nothing in order, but an unordered
+    // near query finds the same documents.
+    let reversed = SpanNearQuery::new(vec![
+        Box::new(SpanTermQuery::new("body", "fox")) as Box<dyn ruscene::search::SpanQuery>,
+        Box::new(SpanTermQuery::new("body", "quick")),
+    ])
+    .with_slop(1);
+    assert_eq!(searcher.count(&reversed).unwrap(), 0);
+
+    let unordered = SpanNearQuery::new(clauses())
+        .with_slop(1)
+        .with_in_order(false);
+    let mut docs = searcher.search(&unordered, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+}
+
+#[test]
+fn span_or_and_not_compose() {
+    let searcher = build_searcher();
+
+    let either = SpanOrQuery::new(vec![
+        Box::new(SpanTermQuery::new("body", "fox")) as Box<dyn ruscene::search::SpanQuery>,
+        Box::new(SpanTermQuery::new("body", "bear")),
+    ]);
+    let mut docs = searcher.search(&either, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2, 3]);
+
+    // An include span covering "quick brown": only Doc A.
+    let quick_brown = || {
+        SpanNearQuery::new(vec![
+            Box::new(SpanTermQuery::new("body", "quick")) as Box<dyn ruscene::search::SpanQuery>,
+            Box::new(SpanTermQuery::new("body", "brown")),
+        ])
+    };
+    assert_eq!(searcher.count(&quick_brown()).unwrap(), 1);
+
+    // Excluding "brown", which overlaps the include span, removes it.
+    let without_brown = SpanNotQuery::new(
+        Box::new(quick_brown()),
+        Box::new(SpanTermQuery::new("body", "brown")),
+    );
+    assert_eq!(searcher.count(&without_brown).unwrap(), 0);
+
+    // Excluding "fox" (adjacent, not overlapping) leaves Doc A in.
+    let without_fox = SpanNotQuery::new(
+        Box::new(quick_brown()),
+        Box::new(SpanTermQuery::new("body", "fox")),
+    );
+    assert_eq!(
+        searcher.search(&without_fox, 10).unwrap().doc_ids(),
+        vec![0]
+    );
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub mod query;
 pub mod query_parser;
 pub mod similarity;
 pub mod sort;
+pub mod spans;
 pub mod spell;
 pub mod top_docs;
 
@@ -28,5 +29,6 @@ pub use query::{
 pub use query_parser::QueryParser;
 pub use similarity::{BM25Similarity, Similarity};
 pub use sort::{Sort, SortField};
+pub use spans::{Span, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery};
 pub use spell::DirectSpellChecker;
 pub use top_docs::{ScoreDoc, TopDocs};
