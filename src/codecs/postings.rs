@@ -188,7 +188,11 @@ impl PostingsReader {
     /// Opens a streaming cursor over the postings that `info` points at.
     pub fn postings_enum(&self, field_number: i32, info: TermInfo) -> Result<PostingsEnum> {
         let mut input = self.input.clone_box();
-        input.seek(self.postings_start + info.offset)?;
+        let start = self
+            .postings_start
+            .checked_add(info.offset)
+            .ok_or_else(|| Error::corrupt("postings offset overflows the file position"))?;
+        input.seek(start)?;
 
         let doc_freq = input.read_vint()?;
         if doc_freq < 0 || doc_freq != info.doc_freq {
