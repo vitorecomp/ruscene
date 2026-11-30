@@ -140,8 +140,25 @@ impl IndexInput for ChecksumIndexInput {
         self.inner.file_pointer()
     }
 
+    /// Seeks forward by reading (and hashing) the skipped bytes.
+    ///
+    /// Backward seeks are rejected, matching Lucene's `ChecksumIndexInput`,
+    /// because they would silently corrupt the running digest.
     fn seek(&mut self, position: u64) -> Result<()> {
-        self.inner.seek(position)
+        let current = self.inner.file_pointer();
+        if position < current {
+            return Err(Error::illegal_argument(format!(
+                "ChecksumIndexInput cannot seek backwards (pos={position} filePointer={current})"
+            )));
+        }
+        let mut remaining = position - current;
+        let mut buffer = [0u8; 1024];
+        while remaining > 0 {
+            let step = remaining.min(buffer.len() as u64) as usize;
+            self.read_bytes(&mut buffer[..step])?;
+            remaining -= step as u64;
+        }
+        Ok(())
     }
 
     fn length(&self) -> u64 {

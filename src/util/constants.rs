@@ -10,6 +10,11 @@ pub const MAX_ARRAY_LENGTH: usize = (1usize << 31) - 2 - 8;
 /// Matches `ByteBlockPool.BYTE_BLOCK_SIZE`.
 pub const BYTE_BLOCK_SIZE: usize = 1 << 15;
 
+/// Length in bytes of a Lucene object identifier.
+///
+/// Matches `org.apache.lucene.util.StringHelper.ID_LENGTH`.
+pub const ID_LENGTH: usize = 16;
+
 /// An encoded Lucene version.
 ///
 /// Lucene packs a version into an `int` as `major << 24 | minor << 16 | bug << 8`

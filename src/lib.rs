@@ -7,11 +7,13 @@
 //! - [`store`] – the [`store::Directory`] abstraction and its IO primitives
 //! - [`analysis`] – tokenizers and analyzers
 //! - [`document`] – the in-memory document/field model
+//! - [`codecs`] – on-disk file formats and their codec framing
 //! - [`index`] – index writing and reading
 //!
 //! [Apache Lucene]: https://lucene.apache.org/
 
 pub mod analysis;
+pub mod codecs;
 pub mod document;
 pub mod error;
 pub mod index;
