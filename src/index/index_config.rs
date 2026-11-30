@@ -8,10 +8,25 @@ use crate::analysis::{Analyzer, StandardAnalyzer};
 
 use super::merge_policy::{MergePolicy, NoMergePolicy};
 
+/// How an [`IndexWriter`](super::IndexWriter) treats an existing index.
+///
+/// Mirrors Lucene's `IndexWriterConfig.OpenMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Unconditionally create a new index, deleting any existing one.
+    Create,
+    /// Open an existing index; fail when the directory has no index.
+    Append,
+    /// Open an existing index, or create one when the directory has none.
+    #[default]
+    CreateOrAppend,
+}
+
 /// Holds every setting that shapes how an index is written.
 ///
 /// The set of knobs grows alongside the indexing implementation; at the moment
-/// the analyzer, compound-file packing and merge policy are configurable.
+/// the analyzer, compound-file packing, merge policy and open mode are
+/// configurable.
 pub struct IndexWriterConfig {
     /// The analyzer applied to tokenized fields.
     pub analyzer: Box<dyn Analyzer>,
@@ -19,6 +34,8 @@ pub struct IndexWriterConfig {
     pub use_compound_file: bool,
     /// Decides whether the writer merges after a commit.
     pub merge_policy: Box<dyn MergePolicy>,
+    /// How an existing index is treated when the writer is created.
+    pub open_mode: OpenMode,
 }
 
 impl fmt::Debug for IndexWriterConfig {
@@ -28,6 +45,7 @@ impl fmt::Debug for IndexWriterConfig {
             .field("analyzer", &self.analyzer)
             .field("use_compound_file", &self.use_compound_file)
             .field("merge_policy", &self.merge_policy)
+            .field("open_mode", &self.open_mode)
             .finish()
     }
 }
@@ -39,6 +57,7 @@ impl IndexWriterConfig {
             analyzer: Box::new(analyzer),
             use_compound_file: false,
             merge_policy: Box::new(NoMergePolicy),
+            open_mode: OpenMode::CreateOrAppend,
         }
     }
 
@@ -48,6 +67,7 @@ impl IndexWriterConfig {
             analyzer,
             use_compound_file: false,
             merge_policy: Box::new(NoMergePolicy),
+            open_mode: OpenMode::CreateOrAppend,
         }
     }
 
@@ -75,6 +95,17 @@ impl IndexWriterConfig {
     /// Sets the merge policy, for chaining.
     pub fn with_merge_policy(mut self, merge_policy: impl MergePolicy + 'static) -> Self {
         self.merge_policy = Box::new(merge_policy);
+        self
+    }
+
+    /// Sets how an existing index is treated when the writer is created.
+    pub fn set_open_mode(&mut self, open_mode: OpenMode) {
+        self.open_mode = open_mode;
+    }
+
+    /// Sets the open mode, for chaining.
+    pub fn with_open_mode(mut self, open_mode: OpenMode) -> Self {
+        self.open_mode = open_mode;
         self
     }
 }

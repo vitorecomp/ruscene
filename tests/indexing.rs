@@ -2,7 +2,7 @@
 //! them back with an `IndexReader`.
 
 use ruscene::document::{Document, Field};
-use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
+use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, OpenMode};
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
 use ruscene::store::{Directory, IOContext, RamDirectory};
 
@@ -470,6 +470,51 @@ fn merged_postings_enum_matches_the_eager_postings() {
     assert_eq!(streamed, expected);
 
     assert!(reader.postings_enum("body", "missing").unwrap().is_none());
+}
+
+#[test]
+fn open_mode_create_replaces_an_existing_index() {
+    let directory = RamDirectory::new();
+    {
+        let mut writer =
+            IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+        let mut document = Document::new();
+        document.add(Field::text("body", "hello world"));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+        writer.close().unwrap();
+    }
+    {
+        let mut writer = IndexWriter::create(
+            IndexWriterConfig::default().with_open_mode(OpenMode::Create),
+            Box::new(directory.clone()),
+        )
+        .unwrap();
+        // Commit the empty index the writer now holds.
+        writer.commit().unwrap();
+        writer.close().unwrap();
+    }
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 0);
+    assert!(reader.terms("body").is_empty());
+}
+
+#[test]
+fn open_mode_append_requires_an_existing_index() {
+    let directory = RamDirectory::new();
+    let result = IndexWriter::create(
+        IndexWriterConfig::default().with_open_mode(OpenMode::Append),
+        Box::new(directory.clone()),
+    );
+    assert!(result.is_err());
+
+    // The failed create must have released the write lock.
+    let writer = IndexWriter::create(
+        IndexWriterConfig::default().with_open_mode(OpenMode::CreateOrAppend),
+        Box::new(directory.clone()),
+    );
+    assert!(writer.is_ok());
 }
 
 #[test]

@@ -22,7 +22,7 @@ pub use field_info::{DocValuesType, FieldInfo, IndexOptions};
 pub use field_infos::{
     FIELD_INFOS_CODEC, FIELD_INFOS_VERSION, FieldInfos, FieldInfosBuilder, FieldNumbers,
 };
-pub use index_config::IndexWriterConfig;
+pub use index_config::{IndexWriterConfig, OpenMode};
 pub use index_reader::IndexReader;
 pub use index_writer::{IndexWriter, WRITE_LOCK_NAME};
 pub use merge::merge_segments;

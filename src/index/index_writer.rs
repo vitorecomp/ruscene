@@ -15,14 +15,14 @@ use crate::codecs::{
     postings, stored_fields, term_vectors, write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexOutput, Lock};
 use crate::util::constants::{ID_LENGTH, Version};
 use crate::util::string_helper::random_id;
 
 use super::deletion_policy::{IndexDeletionPolicy, KeepOnlyLastCommitDeletionPolicy};
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
-use super::index_config::IndexWriterConfig;
+use super::index_config::{IndexWriterConfig, OpenMode};
 use super::merge::merge_segments;
 use super::merge_policy::MergePolicy;
 use super::segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION};
@@ -74,6 +74,19 @@ impl IndexWriter {
     /// dropping the writer.
     pub fn create(config: IndexWriterConfig, directory: Box<dyn Directory>) -> Result<IndexWriter> {
         let lock = directory.obtain_lock(WRITE_LOCK_NAME)?;
+
+        // `OpenMode` is resolved under the write lock, as Lucene does.
+        let exists = read_latest(&*directory)?.is_some();
+        match config.open_mode {
+            OpenMode::Create if exists => delete_index_files(&*directory)?,
+            OpenMode::Append if !exists => {
+                return Err(Error::illegal_argument(
+                    "OpenMode::Append requires an existing index".to_string(),
+                ));
+            }
+            OpenMode::Create | OpenMode::Append | OpenMode::CreateOrAppend => {}
+        }
+
         let mut writer = IndexWriter::new(config, directory);
         writer.lock = Some(lock);
         Ok(writer)
@@ -596,6 +609,17 @@ fn live_docs_for_data(data: &SegmentData, deletes: &[(String, String)]) -> Optio
 }
 
 /// Writes `body` behind a codec header and CRC footer into `name`.
+/// Deletes every index file, keeping the write lock, for `OpenMode::Create`.
+fn delete_index_files(directory: &dyn Directory) -> Result<()> {
+    for name in directory.list_all()? {
+        let is_index_file = name.starts_with('_') || name.starts_with("segments_");
+        if is_index_file && name != WRITE_LOCK_NAME {
+            directory.delete_file(&name)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_index_file(
     directory: &dyn Directory,
     name: &str,
