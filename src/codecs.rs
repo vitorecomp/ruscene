@@ -32,8 +32,8 @@ pub use doc_values::{
     DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column, sorted_set_column,
 };
 pub use postings::{
-    FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsFiles, PostingsReader,
-    TermInfo,
+    FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsEnum, PostingsFiles,
+    PostingsReader, TermInfo,
 };
 pub use term_vectors::{TERM_VECTORS_CODEC, TERM_VECTORS_VERSION, TermVector, TermVectorTerm};
 pub use terms_dict::{
