@@ -702,3 +702,43 @@ fn writer_can_pack_segments_into_compound_files() {
         1
     );
 }
+
+#[test]
+fn commit_user_data_round_trips_across_commits_and_merges() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    writer.put_commit_data("author", "vitor");
+    writer.put_commit_data("version", "1");
+    add_document(&mut writer, "Doc A", "the quick brown fox", None);
+    writer.commit().unwrap();
+
+    // Data survives reading and a later commit.
+    writer.put_commit_data("version", "2");
+    add_document(&mut writer, "Doc B", "the lazy dog", None);
+    writer.commit().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory.clone())).unwrap();
+    assert_eq!(
+        reader.user_data().get("author").map(String::as_str),
+        Some("vitor")
+    );
+    assert_eq!(
+        reader.user_data().get("version").map(String::as_str),
+        Some("2")
+    );
+    drop(reader);
+
+    // A force-merge keeps the user data attached to the new commit.
+    writer.force_merge().unwrap();
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 2);
+    assert_eq!(
+        reader.user_data().get("author").map(String::as_str),
+        Some("vitor")
+    );
+    assert_eq!(
+        reader.user_data().get("version").map(String::as_str),
+        Some("2")
+    );
+}

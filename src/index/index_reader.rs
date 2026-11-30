@@ -243,6 +243,11 @@ impl IndexReader {
         &self.segment_infos
     }
 
+    /// The user data attached to the commit this reader opened.
+    pub fn user_data(&self) -> &BTreeMap<String, String> {
+        self.segment_infos.user_data()
+    }
+
     /// The number of segments.
     pub fn num_segments(&self) -> usize {
         self.segments.len()

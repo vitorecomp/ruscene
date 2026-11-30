@@ -8,7 +8,7 @@
 //! docs (`.liv`) bitmap, and [`force_merge`](IndexWriter::force_merge) rewrites
 //! the whole index as a single segment.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, doc_values, live_docs, norms, postings, stored_fields,
@@ -35,6 +35,7 @@ pub struct IndexWriter {
     pub directory: Box<dyn Directory>,
     buffer: SegmentWriter,
     pending_deletes: Vec<(String, String)>,
+    commit_data: BTreeMap<String, String>,
 }
 
 impl IndexWriter {
@@ -46,7 +47,27 @@ impl IndexWriter {
             directory,
             buffer,
             pending_deletes: Vec::new(),
+            commit_data: BTreeMap::new(),
         }
+    }
+
+    /// Sets the user data written into the next commit.
+    ///
+    /// Mirrors Lucene's `IndexWriter.setLiveCommitData`: the entries are stored
+    /// in `segments_N` and can be read back through
+    /// [`IndexReader::user_data`](super::IndexReader::user_data).
+    pub fn set_commit_data(&mut self, data: BTreeMap<String, String>) {
+        self.commit_data = data;
+    }
+
+    /// Adds or replaces one user data entry for the next commit.
+    pub fn put_commit_data(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.commit_data.insert(key.into(), value.into());
+    }
+
+    /// The user data queued for the next commit.
+    pub fn commit_data(&self) -> &BTreeMap<String, String> {
+        &self.commit_data
     }
 
     /// Buffers a document for indexing.
@@ -87,6 +108,9 @@ impl IndexWriter {
             if read_latest(&*self.directory)?.is_none() {
                 let mut infos = SegmentInfos::new();
                 infos.set_id(random_id());
+                for (key, value) in &self.commit_data {
+                    infos.put_user_data(key.clone(), value.clone());
+                }
                 infos.write_commit(&*self.directory)?;
             }
             return Ok(());
@@ -151,6 +175,7 @@ impl IndexWriter {
         new_infos.set_counter(counter + 1);
         new_infos.set_generation(infos.generation() + 1);
         new_infos.set_id(random_id());
+        carry_over_user_data(&mut new_infos, &infos, &self.commit_data);
         for segment in committed_segments {
             new_infos.add(segment)?;
         }
@@ -190,6 +215,7 @@ impl IndexWriter {
         infos.set_counter(counter + 1);
         infos.set_generation(previous.generation() + 1);
         infos.set_id(random_id());
+        carry_over_user_data(&mut infos, &previous, &self.commit_data);
         infos.add(segment)?;
         infos.write_commit(&*self.directory)?;
 
@@ -371,6 +397,20 @@ impl IndexWriter {
             id,
             |out| live_docs::write(out, live),
         )
+    }
+}
+
+/// Copies committed user data onto a new commit, then overlays `updates`.
+fn carry_over_user_data(
+    target: &mut SegmentInfos,
+    existing: &SegmentInfos,
+    updates: &BTreeMap<String, String>,
+) {
+    for (key, value) in existing.user_data() {
+        target.put_user_data(key.clone(), value.clone());
+    }
+    for (key, value) in updates {
+        target.put_user_data(key.clone(), value.clone());
     }
 }
 
