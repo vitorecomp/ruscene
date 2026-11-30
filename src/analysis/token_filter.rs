@@ -708,6 +708,134 @@ impl TokenFilter for CommonGramsFilter {
     }
 }
 
+/// Uppercases every token's term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UpperCaseFilter;
+
+impl UpperCaseFilter {
+    /// Creates an uppercasing filter.
+    pub const fn new() -> Self {
+        UpperCaseFilter
+    }
+}
+
+impl TokenFilter for UpperCaseFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = token.term.to_uppercase();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Shortens terms longer than `max` characters.
+///
+/// Lucene's `TruncateTokenFilter`.
+#[derive(Clone, Copy, Debug)]
+pub struct TruncateTokenFilter {
+    max: usize,
+}
+
+impl TruncateTokenFilter {
+    /// Creates a filter truncating every term to at most `max` characters.
+    pub const fn new(max: usize) -> Self {
+        TruncateTokenFilter { max }
+    }
+}
+
+impl TokenFilter for TruncateTokenFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if token.term.chars().count() > self.max {
+                token.term = token.term.chars().take(self.max).collect();
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Keeps only tokens whose term appears in a word list.
+///
+/// Lucene's `KeepWordFilter`.
+#[derive(Clone, Debug, Default)]
+pub struct KeepWordFilter {
+    words: BTreeSet<String>,
+}
+
+impl KeepWordFilter {
+    /// Creates a filter keeping only the words in `words`.
+    pub fn new<I, S>(words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        KeepWordFilter {
+            words: words.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether `word` is kept by this filter.
+    pub fn contains(&self, word: &str) -> bool {
+        self.words.contains(word)
+    }
+}
+
+impl TokenFilter for KeepWordFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        tokens
+            .into_iter()
+            .filter(|token| self.words.contains(&token.term))
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Joins tokens split across a trailing hyphen.
+///
+/// Lucene's `HyphenatedWordsFilter`: when a token ends with `-` it is joined to
+/// the next token, so `"well-"` followed by `"known"` becomes `"wellknown"`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HyphenatedWordsFilter;
+
+impl HyphenatedWordsFilter {
+    /// Creates a hyphen-joining filter.
+    pub const fn new() -> Self {
+        HyphenatedWordsFilter
+    }
+}
+
+impl TokenFilter for HyphenatedWordsFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result: Vec<Token> = Vec::new();
+        for token in tokens {
+            match result.last_mut() {
+                Some(previous) if previous.term.ends_with('-') => {
+                    previous.term.pop();
+                    previous.term.push_str(&token.term);
+                    previous.end_offset = token.end_offset;
+                }
+                _ => result.push(token),
+            }
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,5 +993,40 @@ mod tests {
         assert_eq!(tokens[2].position, 1);
         assert!(filter.is_common("the"));
         assert!(!filter.is_common("quick"));
+    }
+
+    #[test]
+    fn upper_case_filter_uppercases_terms() {
+        let tokens = UpperCaseFilter::new().filter(vec![token("fox", 0), token("dog", 1)]);
+        assert_eq!(tokens[0].term, "FOX");
+        assert_eq!(tokens[1].term, "DOG");
+    }
+
+    #[test]
+    fn truncate_filter_shortens_long_terms() {
+        let tokens = TruncateTokenFilter::new(3).filter(vec![token("lucene", 0), token("fox", 1)]);
+        assert_eq!(tokens[0].term, "luc");
+        assert_eq!(tokens[1].term, "fox");
+    }
+
+    #[test]
+    fn keep_word_filter_drops_unlisted_terms() {
+        let filter = KeepWordFilter::new(["fox", "dog"]);
+        let tokens = filter.filter(vec![token("fox", 0), token("cat", 1), token("dog", 2)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["fox", "dog"]);
+        assert!(filter.contains("fox"));
+        assert!(!filter.contains("cat"));
+    }
+
+    #[test]
+    fn hyphenated_words_filter_joins_split_words() {
+        let tokens = HyphenatedWordsFilter::new().filter(vec![
+            token("well-", 0),
+            token("known", 1),
+            token("term", 2),
+        ]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["wellknown", "term"]);
     }
 }
