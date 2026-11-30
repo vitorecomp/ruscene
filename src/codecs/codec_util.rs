@@ -12,10 +12,11 @@
 //! Footer       --> Magic, AlgorithmID, Checksum
 //! ```
 //!
-//! All fixed width integers are big-endian, matching Lucene's explicit
-//! `writeBEInt`/`writeBELong` (the rest of Lucene's primitive IO is
-//! little-endian, but in this port [`DataOutput::write_int`] is already
-//! big-endian, so we call it directly).
+//! Fixed width integers here are big-endian, matching Lucene's explicit
+//! `CodecUtil.writeBEInt`/`writeBELong`; the rest of Lucene's primitive IO is
+//! little-endian, so this module uses [`DataOutput::write_be_int`] and
+//! [`DataOutput::write_be_long`] (and their read counterparts) rather than the
+//! little-endian [`DataOutput::write_int`]/[`DataOutput::write_long`].
 
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, DataOutput, IndexInput, IndexOutput};
@@ -41,9 +42,9 @@ const MAX_SUFFIX_LENGTH: usize = 256;
 /// `codec` must be simple ASCII and shorter than 128 characters.
 pub fn write_header(out: &mut dyn DataOutput, codec: &str, version: i32) -> Result<()> {
     validate_simple_ascii(codec, MAX_CODEC_NAME_LENGTH, "codec")?;
-    out.write_int(CODEC_MAGIC)?;
+    out.write_be_int(CODEC_MAGIC)?;
     out.write_string(codec)?;
-    out.write_int(version)
+    out.write_be_int(version)
 }
 
 /// Writes a codec header for an index file, adding the object id and suffix.
@@ -90,7 +91,7 @@ pub fn check_header(
     min_version: i32,
     max_version: i32,
 ) -> Result<i32> {
-    let actual = input.read_int()?;
+    let actual = input.read_be_int()?;
     if actual != CODEC_MAGIC {
         return Err(Error::corrupt(format!(
             "codec header mismatch: actual header={actual} vs expected header={CODEC_MAGIC}"
@@ -114,7 +115,7 @@ pub fn check_header_no_magic(
         )));
     }
 
-    let actual_version = input.read_int()?;
+    let actual_version = input.read_be_int()?;
     if actual_version < min_version {
         return Err(Error::corrupt(format!(
             "index format too old: actual version={actual_version} (needs {min_version}..={max_version})"
@@ -190,8 +191,8 @@ pub fn id_to_string(id: &[u8]) -> String {
 
 /// Writes a codec footer (`FOOTER_MAGIC`, algorithm `0`, then the CRC32).
 pub fn write_footer(out: &mut dyn IndexOutput) -> Result<()> {
-    out.write_int(FOOTER_MAGIC)?;
-    out.write_int(0)?;
+    out.write_be_int(FOOTER_MAGIC)?;
+    out.write_be_int(0)?;
     write_crc(out)
 }
 
@@ -206,12 +207,12 @@ pub fn write_crc(out: &mut dyn IndexOutput) -> Result<()> {
     if (value & 0xFFFF_FFFF_0000_0000) != 0 {
         return Err(Error::Other(format!("illegal CRC-32 checksum: {value}")));
     }
-    out.write_long(value as i64)
+    out.write_be_long(value as i64)
 }
 
 /// Reads a CRC32 written by [`write_crc`].
 pub fn read_crc(input: &mut dyn IndexInput) -> Result<u64> {
-    let value = input.read_long()? as u64;
+    let value = input.read_be_long()? as u64;
     if (value & 0xFFFF_FFFF_0000_0000) != 0 {
         return Err(Error::corrupt(format!("illegal CRC-32 checksum: {value}")));
     }
@@ -295,14 +296,14 @@ pub fn read_footer(input: &mut dyn IndexInput) -> Result<Vec<u8>> {
 /// bytes.
 pub fn read_index_header(input: &mut dyn IndexInput) -> Result<Vec<u8>> {
     input.seek(0)?;
-    let actual = input.read_int()?;
+    let actual = input.read_be_int()?;
     if actual != CODEC_MAGIC {
         return Err(Error::corrupt(format!(
             "codec header mismatch: actual header={actual} vs expected header={CODEC_MAGIC}"
         )));
     }
     let codec = input.read_string()?;
-    input.read_int()?;
+    input.read_be_int()?;
     input.seek(input.file_pointer() + ID_LENGTH as u64)?;
     let suffix_length = input.read_byte()? as u64;
     let length = header_length(&codec) + ID_LENGTH as u64 + 1 + suffix_length;
@@ -347,14 +348,14 @@ fn validate_footer(input: &mut dyn IndexInput) -> Result<()> {
         )));
     }
 
-    let magic = input.read_int()?;
+    let magic = input.read_be_int()?;
     if magic != FOOTER_MAGIC {
         return Err(Error::corrupt(format!(
             "codec footer mismatch (file truncated?): actual footer={magic} vs expected footer={FOOTER_MAGIC}"
         )));
     }
 
-    let algorithm_id = input.read_int()?;
+    let algorithm_id = input.read_be_int()?;
     if algorithm_id != 0 {
         return Err(Error::corrupt(format!(
             "codec footer mismatch: unknown algorithmID: {algorithm_id}"

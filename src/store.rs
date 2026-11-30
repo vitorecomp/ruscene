@@ -2,8 +2,9 @@
 //!
 //! Mirrors Lucene's `org.apache.lucene.store` package: a [`Directory`] is a flat
 //! namespace of named byte streams, and [`IndexInput`]/[`IndexOutput`] read and
-//! write those streams using Lucene's wire encodings (big-endian fixed width
-//! integers, 7-bit variable length integers and zig-zag encoded signed values).
+//! write those streams using Lucene's wire encodings (little-endian fixed width
+//! integers, 7-bit variable length integers and zig-zag encoded signed values;
+//! codec headers and footers are the exception, written big-endian).
 
 pub mod byte_array_data;
 pub mod checksum;

@@ -1,4 +1,8 @@
 //! The [`DataOutput`] trait: writes Lucene's primitive wire encodings.
+//!
+//! Fixed width integers are little-endian, matching Lucene's `DataOutput`.
+//! Codec headers and footers are the exception: they use the explicit
+//! big-endian [`DataOutput::write_be_int`] and [`DataOutput::write_be_long`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,18 +20,31 @@ pub trait DataOutput {
     /// Writes all bytes in `bytes`.
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()>;
 
-    /// Writes a big-endian `i16`.
+    /// Writes a little-endian `i16`, matching Lucene's `DataOutput.writeShort`.
     fn write_short(&mut self, value: i16) -> Result<()> {
-        self.write_bytes(&value.to_be_bytes())
+        self.write_bytes(&value.to_le_bytes())
     }
 
-    /// Writes a big-endian `i32`.
+    /// Writes a little-endian `i32`, matching Lucene's `DataOutput.writeInt`.
     fn write_int(&mut self, value: i32) -> Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    /// Writes a little-endian `i64`, matching Lucene's `DataOutput.writeLong`.
+    fn write_long(&mut self, value: i64) -> Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    /// Writes a big-endian `i32`, matching Lucene's `CodecUtil.writeBEInt`.
+    ///
+    /// Only codec headers and footers are big-endian; the rest of Lucene's
+    /// primitive IO is little-endian.
+    fn write_be_int(&mut self, value: i32) -> Result<()> {
         self.write_bytes(&value.to_be_bytes())
     }
 
-    /// Writes a big-endian `i64`.
-    fn write_long(&mut self, value: i64) -> Result<()> {
+    /// Writes a big-endian `i64`, matching Lucene's `CodecUtil.writeBELong`.
+    fn write_be_long(&mut self, value: i64) -> Result<()> {
         self.write_bytes(&value.to_be_bytes())
     }
 

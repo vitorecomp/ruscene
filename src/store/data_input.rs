@@ -1,4 +1,8 @@
 //! The [`DataInput`] trait: reads Lucene's primitive wire encodings.
+//!
+//! Fixed width integers are little-endian, matching Lucene's `DataInput`.
+//! Codec headers and footers are the exception: they read the explicit
+//! big-endian [`DataInput::read_be_int`] and [`DataInput::read_be_long`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,22 +21,36 @@ pub trait DataInput {
     /// Reads exactly `buf.len()` bytes into `buf`.
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<()>;
 
-    /// Reads a big-endian `i16`.
+    /// Reads a little-endian `i16`, matching Lucene's `DataInput.readShort`.
     fn read_short(&mut self) -> Result<i16> {
-        let hi = self.read_byte()?;
-        let lo = self.read_byte()?;
-        Ok(i16::from_be_bytes([hi, lo]))
+        let mut buf = [0u8; 2];
+        self.read_bytes(&mut buf)?;
+        Ok(i16::from_le_bytes(buf))
     }
 
-    /// Reads a big-endian `i32`.
+    /// Reads a little-endian `i32`, matching Lucene's `DataInput.readInt`.
     fn read_int(&mut self) -> Result<i32> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(&mut buf)?;
+        Ok(i32::from_le_bytes(buf))
+    }
+
+    /// Reads a little-endian `i64`, matching Lucene's `DataInput.readLong`.
+    fn read_long(&mut self) -> Result<i64> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(&mut buf)?;
+        Ok(i64::from_le_bytes(buf))
+    }
+
+    /// Reads a big-endian `i32`, matching Lucene's `CodecUtil.readBEInt`.
+    fn read_be_int(&mut self) -> Result<i32> {
         let mut buf = [0u8; 4];
         self.read_bytes(&mut buf)?;
         Ok(i32::from_be_bytes(buf))
     }
 
-    /// Reads a big-endian `i64`.
-    fn read_long(&mut self) -> Result<i64> {
+    /// Reads a big-endian `i64`, matching Lucene's `CodecUtil.readBELong`.
+    fn read_be_long(&mut self) -> Result<i64> {
         let mut buf = [0u8; 8];
         self.read_bytes(&mut buf)?;
         Ok(i64::from_be_bytes(buf))
@@ -177,5 +195,26 @@ mod tests {
             let mut input = ByteArrayDataInput::new(out.into_bytes());
             assert_eq!(input.read_vint().unwrap(), value);
         }
+    }
+
+    #[test]
+    fn fixed_width_ints_are_little_endian_and_be_helpers_are_big_endian() {
+        let mut out = ByteArrayDataOutput::new();
+        out.write_int(0x0102_0304).unwrap();
+        out.write_be_int(0x0102_0304).unwrap();
+        out.write_long(0x0102_0304_0506_0708).unwrap();
+        assert_eq!(
+            out.as_slice(),
+            &[
+                0x04, 0x03, 0x02, 0x01, // LE int
+                0x01, 0x02, 0x03, 0x04, // BE int
+                0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // LE long
+            ]
+        );
+
+        let mut input = ByteArrayDataInput::new(out.into_bytes());
+        assert_eq!(input.read_int().unwrap(), 0x0102_0304);
+        assert_eq!(input.read_be_int().unwrap(), 0x0102_0304);
+        assert_eq!(input.read_long().unwrap(), 0x0102_0304_0506_0708);
     }
 }

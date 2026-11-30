@@ -5,7 +5,7 @@
 //! [`ChecksumIndexOutput::write_checksum`], and a reader verifies it with
 //! [`ChecksumIndexInput::verify_checksum`].
 //!
-//! The digest is a plain big-endian `i32` so that it is byte-for-byte
+//! The digest is a plain little-endian `i32` so that it is byte-for-byte
 //! compatible with Lucene's `writeInt((int) digest.getValue())`.
 
 use crate::error::{Error, Result};
@@ -33,7 +33,7 @@ impl ChecksumIndexOutput {
         self.hasher.clone().finalize()
     }
 
-    /// Writes the current checksum as a big-endian `i32`.
+    /// Writes the current checksum as a little-endian `i32`.
     ///
     /// The checksum bytes are written directly to the delegate and are *not*
     /// folded into the digest, matching Lucene.
