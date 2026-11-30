@@ -4,7 +4,7 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, FuzzyQuery, IndexSearcher, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery,
-    Query, TermQuery, TermRangeQuery, WildcardQuery,
+    Query, QueryParser, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -171,4 +171,77 @@ fn queries_are_usable_as_trait_objects() {
     // "quick" appears in A and C; MatchAll matches everything; and "quick
     // brown" is adjacent in A.
     assert_eq!(counts, vec![2, 4, 1]);
+}
+
+#[test]
+fn query_parser_analyzes_terms_and_phrases() {
+    let searcher = build_searcher();
+    let parser = QueryParser::new();
+
+    // Bare terms are lowercased and default to `body`.
+    let query = parser.parse("QUICK fox").unwrap();
+    let mut docs = searcher.search(query.as_ref(), 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // Quoted phrases become adjacent phrase queries.
+    let phrase = parser.parse("\"brown fox\"").unwrap();
+    assert_eq!(phrase.describe(), "body:\"brown fox\"");
+    assert_eq!(
+        searcher.search(phrase.as_ref(), 10).unwrap().doc_ids(),
+        vec![0]
+    );
+
+    // `field:term` selects the field explicitly.
+    let by_title = parser.parse("title:lazy").unwrap();
+    assert_eq!(
+        searcher.search(by_title.as_ref(), 10).unwrap().total_hits,
+        0
+    );
+    let by_body = parser.parse("body:lazy").unwrap();
+    assert_eq!(
+        searcher.search(by_body.as_ref(), 10).unwrap().doc_ids(),
+        vec![1]
+    );
+}
+
+#[test]
+fn query_parser_supports_boolean_and_multiterm_syntax() {
+    let searcher = build_searcher();
+    let parser = QueryParser::new();
+
+    // `+` requires a term; `-` excludes one.
+    let required = parser.parse("+fox -jumps").unwrap();
+    assert_eq!(
+        searcher.search(required.as_ref(), 10).unwrap().doc_ids(),
+        vec![2]
+    );
+
+    // `AND` makes both sides required.
+    let and = parser.parse("brown AND bear").unwrap();
+    assert_eq!(
+        searcher.search(and.as_ref(), 10).unwrap().doc_ids(),
+        vec![3]
+    );
+
+    // Parentheses group clauses.
+    let grouped = parser.parse("brown AND (bear OR fox)").unwrap();
+    let mut docs = searcher.search(grouped.as_ref(), 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+
+    // Prefix, wildcard, fuzzy and range syntax.
+    let prefix = parser.parse("bro*").unwrap();
+    assert_eq!(searcher.search(prefix.as_ref(), 10).unwrap().total_hits, 2);
+    let wildcard = parser.parse("br?wn").unwrap();
+    assert_eq!(
+        searcher.search(wildcard.as_ref(), 10).unwrap().total_hits,
+        2
+    );
+    let fuzzy = parser.parse("quik~1").unwrap();
+    assert_eq!(searcher.search(fuzzy.as_ref(), 10).unwrap().total_hits, 2);
+    let range = parser.parse("[fox TO jumps]").unwrap();
+    let mut docs = searcher.search(range.as_ref(), 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
 }

@@ -5,6 +5,7 @@
 
 pub mod index_searcher;
 pub mod query;
+pub mod query_parser;
 pub mod similarity;
 pub mod top_docs;
 
@@ -13,5 +14,6 @@ pub use query::{
     BooleanQuery, FuzzyQuery, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, TermQuery,
     TermRangeQuery, WildcardQuery,
 };
+pub use query_parser::QueryParser;
 pub use similarity::BM25Similarity;
 pub use top_docs::{ScoreDoc, TopDocs};
