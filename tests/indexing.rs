@@ -768,3 +768,41 @@ fn old_commits_are_pruned_by_the_default_policy() {
     let reader = IndexReader::open(Box::new(directory)).unwrap();
     assert_eq!(reader.num_docs(), 3);
 }
+
+#[test]
+fn merge_policy_triggers_automatic_merges_on_commit() {
+    use ruscene::index::TieredMergePolicy;
+
+    let directory = RamDirectory::new();
+    let config = IndexWriterConfig::default().with_merge_policy(TieredMergePolicy::new(2));
+    let mut writer = IndexWriter::new(config, Box::new(directory.clone()));
+
+    // The first two commits leave two segments; the third tips the budget.
+    add_document(&mut writer, "Doc 0", "quick brown fox", None);
+    writer.commit().unwrap();
+    assert_eq!(
+        IndexReader::open(Box::new(directory.clone()))
+            .unwrap()
+            .num_segments(),
+        1
+    );
+
+    add_document(&mut writer, "Doc 1", "lazy dog", None);
+    writer.commit().unwrap();
+    assert_eq!(
+        IndexReader::open(Box::new(directory.clone()))
+            .unwrap()
+            .num_segments(),
+        2
+    );
+
+    add_document(&mut writer, "Doc 2", "slow brown bear", None);
+    writer.commit().unwrap();
+
+    // The policy merged everything into a single segment without losing docs.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    assert_eq!(reader.num_docs(), 3);
+    assert_eq!(reader.postings("body", "fox").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "brown").unwrap(), vec![0, 2]);
+}

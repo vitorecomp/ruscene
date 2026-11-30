@@ -9,6 +9,7 @@ pub mod index_config;
 pub mod index_reader;
 pub mod index_writer;
 pub mod merge;
+pub mod merge_policy;
 pub mod segment_info;
 pub mod segment_infos;
 pub mod segment_writer;
@@ -25,6 +26,7 @@ pub use index_config::IndexWriterConfig;
 pub use index_reader::IndexReader;
 pub use index_writer::IndexWriter;
 pub use merge::merge_segments;
+pub use merge_policy::{LogMergePolicy, MergePolicy, NoMergePolicy, TieredMergePolicy};
 pub use segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION, SegmentInfo};
 pub use segment_infos::{
     SEGMENTS_CODEC, SEGMENTS_VERSION, SegmentInfos, find_all_segments_files,

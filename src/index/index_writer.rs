@@ -24,6 +24,7 @@ use super::deletion_policy::{IndexDeletionPolicy, KeepOnlyLastCommitDeletionPoli
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::index_config::IndexWriterConfig;
 use super::merge::merge_segments;
+use super::merge_policy::MergePolicy;
 use super::segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION};
 use super::segment_infos::{SegmentInfos, read_latest};
 use super::{IndexReader, SegmentData, SegmentInfo, SegmentWriter};
@@ -37,19 +38,29 @@ pub struct IndexWriter {
     buffer: SegmentWriter,
     pending_deletes: Vec<(String, String)>,
     commit_data: BTreeMap<String, String>,
+    merge_policy: Box<dyn MergePolicy>,
+    merging: bool,
 }
 
 impl IndexWriter {
     /// Creates a writer that stores its index in `directory`.
     pub fn new(config: IndexWriterConfig, directory: Box<dyn Directory>) -> Self {
         let buffer = SegmentWriter::with_analyzer(config.analyzer.clone());
+        let merge_policy = config.merge_policy.clone();
         IndexWriter {
             config,
             directory,
             buffer,
             pending_deletes: Vec::new(),
             commit_data: BTreeMap::new(),
+            merge_policy,
+            merging: false,
         }
+    }
+
+    /// Replaces the merge policy consulted after each commit.
+    pub fn set_merge_policy(&mut self, merge_policy: impl MergePolicy + 'static) {
+        self.merge_policy = Box::new(merge_policy);
     }
 
     /// Sets the user data written into the next commit.
@@ -187,7 +198,26 @@ impl IndexWriter {
 
         // Older commits are now superseded; the default policy drops them.
         self.prune_commits(&KeepOnlyLastCommitDeletionPolicy)?;
+
+        // Let the merge policy decide whether to rewrite the segments now.
+        if !self.merging {
+            self.maybe_merge()?;
+        }
         Ok(())
+    }
+
+    /// Asks the merge policy whether a merge is due, and performs it if so.
+    ///
+    /// Returns whether a merge happened. Because this port's only merge
+    /// rewrites the whole index, any non-empty group from the policy triggers a
+    /// full merge.
+    pub fn maybe_merge(&mut self) -> Result<bool> {
+        let infos = read_latest(&*self.directory)?.unwrap_or_default();
+        if !self.merge_policy.wants_merge(infos.segments()) {
+            return Ok(false);
+        }
+        self.force_merge()?;
+        Ok(true)
     }
 
     /// Deletes older commits according to `policy`, returning the names removed.
@@ -208,6 +238,15 @@ impl IndexWriter {
     /// Buffered documents are committed first. If the index already has at most
     /// one segment this is a no-op. Deleted documents are dropped.
     pub fn force_merge(&mut self) -> Result<()> {
+        // Guard against a merge policy re-triggering a merge through `commit`.
+        let was_merging = self.merging;
+        self.merging = true;
+        let result = self.force_merge_inner();
+        self.merging = was_merging;
+        result
+    }
+
+    fn force_merge_inner(&mut self) -> Result<()> {
         self.commit()?;
 
         let previous = read_latest(&*self.directory)?.unwrap_or_default();
