@@ -25,6 +25,6 @@ pub use query::{
     RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
-pub use similarity::BM25Similarity;
+pub use similarity::{BM25Similarity, Similarity};
 pub use sort::{Sort, SortField};
 pub use top_docs::{ScoreDoc, TopDocs};

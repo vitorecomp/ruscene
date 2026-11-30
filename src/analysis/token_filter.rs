@@ -355,6 +355,72 @@ impl TokenFilter for EdgeNGramTokenFilter {
     }
 }
 
+/// Joins adjacent tokens into word n-grams ("shingles").
+#[derive(Clone, Debug)]
+pub struct ShingleFilter {
+    min: usize,
+    max: usize,
+    separator: String,
+    output_unigrams: bool,
+}
+
+impl ShingleFilter {
+    /// Creates a filter combining `[min, max]` adjacent tokens, joined by a space.
+    pub fn new(min: usize, max: usize) -> Self {
+        ShingleFilter {
+            min,
+            max,
+            separator: " ".to_string(),
+            output_unigrams: true,
+        }
+    }
+
+    /// Sets the string inserted between shingled terms.
+    pub fn with_separator(mut self, separator: impl Into<String>) -> Self {
+        self.separator = separator.into();
+        self
+    }
+
+    /// Sets whether the original single tokens are also emitted.
+    pub fn with_output_unigrams(mut self, output_unigrams: bool) -> Self {
+        self.output_unigrams = output_unigrams;
+        self
+    }
+}
+
+impl TokenFilter for ShingleFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result = Vec::new();
+        for start in 0..tokens.len() {
+            if self.output_unigrams {
+                result.push(tokens[start].clone());
+            }
+            for size in self.min..=self.max {
+                let end = start + size;
+                if end > tokens.len() {
+                    break;
+                }
+                let term = tokens[start..end]
+                    .iter()
+                    .map(|token| token.term.as_str())
+                    .collect::<Vec<_>>()
+                    .join(&self.separator);
+                result.push(Token {
+                    term,
+                    position: tokens[start].position,
+                    start_offset: tokens[start].start_offset,
+                    end_offset: tokens[end - 1].end_offset,
+                });
+            }
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 /// Adds synonyms as extra tokens sharing the matched token's position.
 ///
 /// Lucene's `SynonymFilter`: every key is replaced by itself plus its listed
@@ -480,6 +546,27 @@ mod tests {
         let trailing = EdgeNGramTokenFilter::from_end(1, 2).filter(vec![token("abcd", 0)]);
         let terms: Vec<&str> = trailing.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["d", "cd"]);
+    }
+
+    #[test]
+    fn shingle_filter_joins_adjacent_tokens() {
+        let tokens = ShingleFilter::new(2, 2).filter(vec![
+            token("please", 0),
+            token("divide", 1),
+            token("this", 2),
+        ]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(
+            terms,
+            ["please", "please divide", "divide", "divide this", "this"]
+        );
+
+        let tokens = ShingleFilter::new(2, 3)
+            .with_separator("_")
+            .with_output_unigrams(false)
+            .filter(vec![token("a", 0), token("b", 1), token("c", 2)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a_b", "a_b_c", "b_c"]);
     }
 
     #[test]

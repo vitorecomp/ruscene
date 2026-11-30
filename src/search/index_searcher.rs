@@ -3,12 +3,12 @@
 use crate::error::Result;
 use crate::index::IndexReader;
 
-use super::{BM25Similarity, Explanation, Query, ScoreDoc, Sort, TopDocs};
+use super::{BM25Similarity, Explanation, Query, ScoreDoc, Similarity, Sort, TopDocs};
 
 /// Searches an [`IndexReader`] and ranks the results.
 pub struct IndexSearcher {
     reader: IndexReader,
-    similarity: BM25Similarity,
+    similarity: Box<dyn Similarity>,
 }
 
 impl IndexSearcher {
@@ -16,12 +16,20 @@ impl IndexSearcher {
     pub fn new(reader: IndexReader) -> Self {
         IndexSearcher {
             reader,
-            similarity: BM25Similarity::new(),
+            similarity: Box::new(BM25Similarity::new()),
         }
     }
 
     /// Creates a searcher with an explicit similarity.
-    pub fn with_similarity(reader: IndexReader, similarity: BM25Similarity) -> Self {
+    pub fn with_similarity(reader: IndexReader, similarity: impl Similarity + 'static) -> Self {
+        IndexSearcher {
+            reader,
+            similarity: Box::new(similarity),
+        }
+    }
+
+    /// Creates a searcher from an already boxed similarity.
+    pub fn with_boxed_similarity(reader: IndexReader, similarity: Box<dyn Similarity>) -> Self {
         IndexSearcher { reader, similarity }
     }
 
@@ -31,8 +39,8 @@ impl IndexSearcher {
     }
 
     /// The scoring model in use.
-    pub fn similarity(&self) -> &BM25Similarity {
-        &self.similarity
+    pub fn similarity(&self) -> &dyn Similarity {
+        &*self.similarity
     }
 
     /// The mean field length across the collection, at least `1.0`.

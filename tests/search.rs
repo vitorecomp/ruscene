@@ -430,6 +430,47 @@ fn phrase_slop_allows_gaps() {
 }
 
 #[test]
+fn pluggable_similarity_overrides_scoring() {
+    use ruscene::search::{BM25Similarity, Similarity};
+
+    #[derive(Debug)]
+    struct ConstantSimilarity;
+    impl Similarity for ConstantSimilarity {
+        fn idf(&self, _doc_freq: i64, _doc_count: i64) -> f32 {
+            1.0
+        }
+        fn score(&self, _freq: f32, _length: f32, _average: f32, _df: i64, _n: i64) -> f32 {
+            1.0
+        }
+        fn clone_box(&self) -> Box<dyn Similarity> {
+            Box::new(ConstantSimilarity)
+        }
+    }
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for body in ["fox fox", "fox"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+
+    // BM25 gives the repeated term a higher score...
+    let bm25 = IndexSearcher::with_similarity(reader.reopen().unwrap(), BM25Similarity::new());
+    let ranked = bm25.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert!(ranked.score_docs[0].score > ranked.score_docs[1].score);
+
+    // ...while a constant similarity scores every match the same.
+    let constant = IndexSearcher::with_similarity(reader, ConstantSimilarity);
+    let flat = constant.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert_eq!(flat.total_hits, 2);
+    assert!(flat.score_docs.iter().all(|hit| hit.score == 1.0));
+}
+
+#[test]
 fn search_after_pages_through_results() {
     let searcher = build_searcher();
     let query = MatchAllDocsQuery;
