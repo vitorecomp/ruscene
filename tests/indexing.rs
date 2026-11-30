@@ -380,6 +380,28 @@ fn force_merge_preserves_doc_values() {
 }
 
 #[test]
+fn stop_analyzer_drops_stop_words_when_indexing() {
+    use ruscene::analysis::StopAnalyzer;
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::new(StopAnalyzer::english()),
+        Box::new(directory.clone()),
+    );
+
+    let mut document = Document::new();
+    document.add(Field::text("body", "The Quick Brown Fox"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.postings("body", "quick").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "the").unwrap(), vec![]);
+    assert_eq!(reader.terms("body"), vec!["brown", "fox", "quick"]);
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

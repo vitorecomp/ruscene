@@ -4,8 +4,13 @@
 
 pub mod analyzer;
 pub mod standard_analyzer;
+pub mod token_filter;
 pub mod tokenizer;
 
-pub use analyzer::{Analyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper, WhitespaceAnalyzer};
+pub use analyzer::{
+    Analyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper, SimpleAnalyzer,
+    StopAnalyzer, WhitespaceAnalyzer,
+};
 pub use standard_analyzer::StandardAnalyzer;
+pub use token_filter::{LengthFilter, LowerCaseFilter, StopFilter, TokenFilter};
 pub use tokenizer::Token;

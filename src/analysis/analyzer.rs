@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::standard_analyzer::StandardAnalyzer;
+use super::token_filter::{StopFilter, TokenFilter};
 use super::tokenizer::Token;
 
 /// Turns text into indexed tokens.
@@ -190,10 +191,138 @@ impl Analyzer for PerFieldAnalyzerWrapper {
     }
 }
 
+/// An analyzer that runs another analyzer and then a [`TokenFilter`].
+///
+/// The Rust equivalent of assembling `TokenStreamComponents` and wrapping the
+/// stream in filters.
+#[derive(Debug)]
+pub struct FilteringAnalyzer {
+    inner: Box<dyn Analyzer>,
+    filter: Box<dyn TokenFilter>,
+}
+
+impl FilteringAnalyzer {
+    /// Wraps `inner` with `filter`.
+    pub fn new(inner: Box<dyn Analyzer>, filter: Box<dyn TokenFilter>) -> Self {
+        FilteringAnalyzer { inner, filter }
+    }
+}
+
+impl Analyzer for FilteringAnalyzer {
+    fn analyze(&self, field: &str, text: &str) -> Vec<Token> {
+        self.filter.filter(self.inner.analyze(field, text))
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(FilteringAnalyzer {
+            inner: self.inner.clone(),
+            filter: self.filter.clone(),
+        })
+    }
+}
+
+/// Splits text into runs of letters and lowercases them.
+///
+/// Lucene's `SimpleAnalyzer`: a `LetterTokenizer` followed by a lowercase
+/// filter. Digits and punctuation separate tokens and are dropped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SimpleAnalyzer;
+
+impl SimpleAnalyzer {
+    /// Creates a simple analyzer.
+    pub const fn new() -> Self {
+        SimpleAnalyzer
+    }
+
+    /// Splits `text` into lowercased runs of alphabetic characters.
+    pub fn tokenize(&self, text: &str) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        let mut position = 0i32;
+        let mut start: Option<usize> = None;
+
+        for (offset, ch) in text.char_indices() {
+            if ch.is_alphabetic() {
+                if start.is_none() {
+                    start = Some(offset);
+                }
+            } else if let Some(begin) = start.take() {
+                tokens.push(simple_token(text, begin, offset, position));
+                position += 1;
+            }
+        }
+        if let Some(begin) = start {
+            tokens.push(simple_token(text, begin, text.len(), position));
+        }
+        tokens
+    }
+}
+
+fn simple_token(text: &str, start: usize, end: usize, position: i32) -> Token {
+    Token {
+        term: text[start..end].to_lowercase(),
+        position,
+        start_offset: start,
+        end_offset: end,
+    }
+}
+
+impl Analyzer for SimpleAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        self.tokenize(text)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(*self)
+    }
+}
+
+/// [`SimpleAnalyzer`] with stop words removed.
+///
+/// Lucene's `StopAnalyzer`.
+#[derive(Clone, Debug)]
+pub struct StopAnalyzer {
+    stop: StopFilter,
+}
+
+impl Default for StopAnalyzer {
+    fn default() -> Self {
+        StopAnalyzer::english()
+    }
+}
+
+impl StopAnalyzer {
+    /// Creates an analyzer with the standard English stop word set.
+    pub fn english() -> Self {
+        StopAnalyzer {
+            stop: StopFilter::english(),
+        }
+    }
+
+    /// Creates an analyzer that removes `words`.
+    pub fn new<I, S>(words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        StopAnalyzer {
+            stop: StopFilter::new(words),
+        }
+    }
+}
+
+impl Analyzer for StopAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        self.stop.filter(SimpleAnalyzer::new().tokenize(text))
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn keyword_keeps_the_whole_value() {
         let tokens = KeywordAnalyzer::new().analyze("tag", "Hello World");
