@@ -295,3 +295,24 @@ fn search_can_sort_by_doc_values() {
         vec![0, 1, 2]
     );
 }
+
+#[test]
+fn facets_count_sorted_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for color in ["red", "blue", "red", "red"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::sorted("color", color));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let counts = searcher.facet_counts(&MatchAllDocsQuery, "color").unwrap();
+    assert_eq!(counts.len(), 2);
+    assert_eq!(counts.count("red"), 3);
+    assert_eq!(counts.count("blue"), 1);
+    assert_eq!(counts.top(1), vec![("red", 3)]);
+}
