@@ -1,0 +1,620 @@
+//! A BKD tree for points, Lucene's `org.apache.lucene.util.bkd`.
+//!
+//! A BKD tree indexes multi-dimensional **points** — fixed-width packed values
+//! that compare lexicographically — and answers exact-point and range queries.
+//! It is the structure Lucene's points formats are built on: numeric, date and
+//! geo fields all reduce to packed points.
+//!
+//! The serialization here is this port's **own-native** layout, not Lucene's
+//! byte-compatible `.dim`/`.dii` framing; a byte-compatible codec can be layered
+//! on later. The algorithm — recursive median partitioning on the dimension with
+//! the largest spread, leaf blocks, and split-driven descent — follows Lucene.
+//!
+//! Values are stored exactly as passed to [`BKDWriter::add`]. Callers must pack
+//! them so that lexicographic byte order equals the field's value order (see
+//! [`crate::util::numeric`] for the sortable integer encodings), which is what
+//! the tree's comparisons and queries assume.
+
+use crate::error::{Error, Result};
+
+/// Maximum number of dimensions a BKD tree supports.
+///
+/// Matches `BKDConfig.MAX_DIMS`.
+pub const MAX_DIMS: usize = 16;
+
+/// Default number of points allowed in a leaf block.
+///
+/// Matches `BKDConfig.DEFAULT_MAX_POINTS_IN_LEAF_NODE`.
+pub const DEFAULT_MAX_POINTS_IN_LEAF_NODE: usize = 1024;
+
+/// The shape of a BKD tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BKDConfig {
+    /// Number of dimensions (between 1 and [`MAX_DIMS`]).
+    pub num_dims: usize,
+    /// Bytes stored per dimension (`4` for an int, `8` for a long).
+    pub bytes_per_dim: usize,
+    /// Maximum number of points in a leaf block.
+    pub max_points_in_leaf: usize,
+}
+
+impl BKDConfig {
+    /// Creates a configuration for `num_dims` dimensions of `bytes_per_dim`.
+    pub fn new(num_dims: usize, bytes_per_dim: usize) -> Self {
+        BKDConfig {
+            num_dims,
+            bytes_per_dim,
+            max_points_in_leaf: DEFAULT_MAX_POINTS_IN_LEAF_NODE,
+        }
+    }
+
+    /// Sets the maximum number of points in a leaf block.
+    pub fn with_max_points_in_leaf(mut self, max_points_in_leaf: usize) -> Self {
+        self.max_points_in_leaf = max_points_in_leaf;
+        self
+    }
+
+    /// The number of bytes in one packed point.
+    pub fn bytes_per_point(&self) -> usize {
+        self.num_dims * self.bytes_per_dim
+    }
+
+    /// Validates the configuration.
+    fn validate(&self) -> Result<()> {
+        if self.num_dims == 0 || self.num_dims > MAX_DIMS {
+            return Err(Error::illegal_argument(format!(
+                "num_dims must be in 1..={MAX_DIMS}, got {}",
+                self.num_dims
+            )));
+        }
+        if self.bytes_per_dim == 0 {
+            return Err(Error::illegal_argument(
+                "bytes_per_dim must be positive".to_string(),
+            ));
+        }
+        if self.max_points_in_leaf == 0 {
+            return Err(Error::illegal_argument(
+                "max_points_in_leaf must be positive".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One packed point awaiting insertion, with the document that holds it.
+#[derive(Clone, Debug)]
+struct Entry {
+    value: Vec<u8>,
+    doc: i32,
+}
+
+/// Builds a BKD tree incrementally.
+///
+/// Points are buffered and the tree is produced by [`BKDWriter::build`], which
+/// sorts and partitions them.
+pub struct BKDWriter {
+    config: BKDConfig,
+    entries: Vec<Entry>,
+    doc_count: usize,
+    last_doc: i32,
+}
+
+impl BKDWriter {
+    /// Creates a writer for `config`.
+    ///
+    /// Returns an error when the configuration is invalid.
+    pub fn new(config: BKDConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(BKDWriter {
+            config,
+            entries: Vec::new(),
+            doc_count: 0,
+            last_doc: -1,
+        })
+    }
+
+    /// The configuration this writer was created with.
+    pub fn config(&self) -> BKDConfig {
+        self.config
+    }
+
+    /// Buffers one point.
+    ///
+    /// `value` must be exactly `num_dims * bytes_per_dim` bytes, packed so that
+    /// lexicographic order matches value order. `doc` must be non-negative and
+    /// must not decrease across successive calls.
+    pub fn add(&mut self, value: &[u8], doc: i32) -> Result<()> {
+        if value.len() != self.config.bytes_per_point() {
+            return Err(Error::illegal_argument(format!(
+                "point is {} bytes but the config expects {}",
+                value.len(),
+                self.config.bytes_per_point()
+            )));
+        }
+        if doc < 0 {
+            return Err(Error::illegal_argument(format!(
+                "doc must be non-negative, got {doc}"
+            )));
+        }
+        if doc < self.last_doc {
+            return Err(Error::illegal_argument(format!(
+                "docs must be added in ascending order, got {doc} after {}",
+                self.last_doc
+            )));
+        }
+        if doc > self.last_doc {
+            self.doc_count += 1;
+            self.last_doc = doc;
+        }
+        self.entries.push(Entry {
+            value: value.to_vec(),
+            doc,
+        });
+        Ok(())
+    }
+
+    /// The number of points buffered so far.
+    pub fn point_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Sorts and serializes the buffered points into a [`BKDReader`].
+    ///
+    /// An empty tree is valid and yields no results.
+    pub fn build(mut self) -> Result<BKDReader> {
+        let config = self.config;
+        let point_count = self.entries.len();
+        let doc_count = self.doc_count;
+        let mut data = Vec::new();
+        let mut entries = std::mem::take(&mut self.entries);
+        let root = Self::write_node(config, &mut data, &mut entries);
+        Ok(BKDReader {
+            data,
+            root,
+            config,
+            point_count,
+            doc_count,
+        })
+    }
+
+    /// Writes the subtree covering `entries` and returns its offset.
+    ///
+    /// The slice is reordered in place. Leaf blocks are written when the point
+    /// count fits; otherwise the points are partitioned on the dimension with
+    /// the largest spread.
+    fn write_node(config: BKDConfig, out: &mut Vec<u8>, entries: &mut Vec<Entry>) -> usize {
+        if entries.len() <= config.max_points_in_leaf {
+            return Self::write_leaf(out, entries);
+        }
+        let Some(dim) = Self::widest_dim(config, entries) else {
+            // Every point is identical: no split is possible, so emit a leaf.
+            return Self::write_leaf(out, entries);
+        };
+        let bpd = config.bytes_per_dim;
+        let range = dim * bpd..(dim + 1) * bpd;
+        entries.sort_by(|a, b| a.value[range.clone()].cmp(&b.value[range.clone()]));
+
+        let (split, mid) = Self::choose_split(config, entries, dim);
+        let mut right = entries.split_off(mid);
+
+        let offset = out.len();
+        out.push(0); // inner
+        out.push(dim as u8);
+        out.extend_from_slice(&[0u8; 16]); // left, right offsets
+        out.extend_from_slice(&split);
+
+        let left_offset = Self::write_node(config, out, entries);
+        let right_offset = Self::write_node(config, out, &mut right);
+
+        out[offset + 2..offset + 10].copy_from_slice(&(left_offset as u64).to_le_bytes());
+        out[offset + 10..offset + 18].copy_from_slice(&(right_offset as u64).to_le_bytes());
+        offset
+    }
+
+    /// Writes a leaf block and returns its offset.
+    fn write_leaf(out: &mut Vec<u8>, entries: &[Entry]) -> usize {
+        let offset = out.len();
+        out.push(1); // leaf
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            out.extend_from_slice(&entry.value);
+            out.extend_from_slice(&entry.doc.to_le_bytes());
+        }
+        offset
+    }
+
+    /// The dimension with the largest spread of values, or `None` when all
+    /// points are identical.
+    fn widest_dim(config: BKDConfig, entries: &[Entry]) -> Option<usize> {
+        let bpd = config.bytes_per_dim;
+        let mut best = None;
+        let mut best_spread: Option<Vec<u8>> = None;
+        for dim in 0..config.num_dims {
+            let mut min: Option<&[u8]> = None;
+            let mut max: Option<&[u8]> = None;
+            for entry in entries {
+                let v = &entry.value[dim * bpd..(dim + 1) * bpd];
+                if min.is_none_or(|m| v < m) {
+                    min = Some(v);
+                }
+                if max.is_none_or(|m| v > m) {
+                    max = Some(v);
+                }
+            }
+            let (Some(min), Some(max)) = (min, max) else {
+                continue;
+            };
+            if min == max {
+                continue;
+            }
+            let spread = byte_sub(max, min);
+            if best_spread.as_ref().is_none_or(|s| &spread > s) {
+                best_spread = Some(spread);
+                best = Some(dim);
+            }
+        }
+        best
+    }
+
+    /// Chooses a strict split value for `dim` after `entries` are sorted by it.
+    ///
+    /// Returns `(split, mid)` such that `entries[..mid]` are `<= split` and
+    /// `entries[mid..]` are `> split`, with both sides non-empty.
+    fn choose_split(config: BKDConfig, entries: &[Entry], dim: usize) -> (Vec<u8>, usize) {
+        let bpd = config.bytes_per_dim;
+        let range = dim * bpd..(dim + 1) * bpd;
+        let len = entries.len();
+        let mid = len / 2;
+        if entries[mid - 1].value[range.clone()] < entries[mid].value[range.clone()] {
+            return (entries[mid - 1].value[range].to_vec(), mid);
+        }
+        // The median sits inside a run of equal values; split at the run edge.
+        let v = &entries[mid].value[range.clone()];
+        let mut lo = mid;
+        while lo > 0 && &entries[lo - 1].value[range.clone()] == v {
+            lo -= 1;
+        }
+        if lo > 0 {
+            return (entries[lo - 1].value[range].to_vec(), lo);
+        }
+        let mut hi = mid + 1;
+        while hi < len && &entries[hi].value[range.clone()] == v {
+            hi += 1;
+        }
+        // `widest_dim` guarantees the values are not all equal, so `hi < len`.
+        (v.to_vec(), hi)
+    }
+}
+
+/// Byte-wise unsigned `max - min` of equal-length values, used to rank the
+/// spread of each dimension. `max` must compare greater than or equal to `min`.
+fn byte_sub(max: &[u8], min: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; max.len()];
+    let mut borrow = 0i16;
+    for i in (0..max.len()).rev() {
+        let diff = max[i] as i16 - min[i] as i16 - borrow;
+        if diff < 0 {
+            out[i] = (diff + 256) as u8;
+            borrow = 1;
+        } else {
+            out[i] = diff as u8;
+            borrow = 0;
+        }
+    }
+    out
+}
+
+/// A serialized BKD tree that answers point and range queries.
+pub struct BKDReader {
+    data: Vec<u8>,
+    root: usize,
+    config: BKDConfig,
+    point_count: usize,
+    doc_count: usize,
+}
+
+impl BKDReader {
+    /// The configuration the tree was built with.
+    pub fn config(&self) -> BKDConfig {
+        self.config
+    }
+
+    /// How many points the tree holds.
+    pub fn point_count(&self) -> usize {
+        self.point_count
+    }
+
+    /// How many distinct documents the tree holds points for.
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
+    }
+
+    /// The tree's own-native serialized bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Visits every point inside the inclusive range `[min, max]`.
+    ///
+    /// `min` and `max` are packed points (`num_dims * bytes_per_dim` bytes).
+    /// The visitor receives the point's document and packed value and returns
+    /// `false` to stop the traversal early. Order is not specified.
+    pub fn intersect(&self, min: &[u8], max: &[u8], visitor: &mut impl FnMut(i32, &[u8]) -> bool) {
+        assert_eq!(
+            min.len(),
+            self.config.bytes_per_point(),
+            "min length mismatch"
+        );
+        assert_eq!(
+            max.len(),
+            self.config.bytes_per_point(),
+            "max length mismatch"
+        );
+        let _ = self.visit(self.root, min, max, visitor);
+    }
+
+    /// Visits every point in the tree.
+    pub fn visit_all(&self, visitor: &mut impl FnMut(i32, &[u8]) -> bool) {
+        let bpp = self.config.bytes_per_point();
+        let min = vec![0u8; bpp];
+        let max = vec![0xFFu8; bpp];
+        self.intersect(&min, &max, visitor);
+    }
+
+    /// Recursive descent; returns `false` to stop.
+    fn visit(
+        &self,
+        offset: usize,
+        min: &[u8],
+        max: &[u8],
+        visitor: &mut impl FnMut(i32, &[u8]) -> bool,
+    ) -> bool {
+        let bpd = self.config.bytes_per_dim;
+        if self.data[offset] == 0 {
+            let dim = self.data[offset + 1] as usize;
+            let left = u64::from_le_bytes(self.data[offset + 2..offset + 10].try_into().unwrap());
+            let right = u64::from_le_bytes(self.data[offset + 10..offset + 18].try_into().unwrap());
+            let split = &self.data[offset + 18..offset + 18 + bpd];
+            let qmin = &min[dim * bpd..(dim + 1) * bpd];
+            let qmax = &max[dim * bpd..(dim + 1) * bpd];
+            if qmax <= split {
+                self.visit(left as usize, min, max, visitor)
+            } else if qmin > split {
+                self.visit(right as usize, min, max, visitor)
+            } else {
+                self.visit(left as usize, min, max, visitor)
+                    && self.visit(right as usize, min, max, visitor)
+            }
+        } else {
+            let count =
+                u32::from_le_bytes(self.data[offset + 1..offset + 5].try_into().unwrap()) as usize;
+            let bpp = self.config.bytes_per_point();
+            let mut pos = offset + 5;
+            for _ in 0..count {
+                let value = &self.data[pos..pos + bpp];
+                pos += bpp;
+                let doc = i32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if Self::contains(min, max, value, &self.config) && !visitor(doc, value) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// Whether `value` lies inside `[min, max]` on every dimension.
+    fn contains(min: &[u8], max: &[u8], value: &[u8], config: &BKDConfig) -> bool {
+        let bpd = config.bytes_per_dim;
+        (0..config.num_dims).all(|dim| {
+            let range = dim * bpd..(dim + 1) * bpd;
+            let v = &value[range.clone()];
+            v >= &min[range.clone()] && v <= &max[range]
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::numeric::{int_to_sortable_bytes, sortable_bytes_to_int};
+
+    fn tree_from(values: &[i32], max_leaf: usize) -> BKDReader {
+        let mut writer =
+            BKDWriter::new(BKDConfig::new(1, 4).with_max_points_in_leaf(max_leaf)).unwrap();
+        for (doc, &value) in values.iter().enumerate() {
+            writer
+                .add(&int_to_sortable_bytes(value), doc as i32)
+                .unwrap();
+        }
+        writer.build().unwrap()
+    }
+
+    fn collect(reader: &BKDReader, values: &[i32], lo: i32, hi: i32) -> Vec<i32> {
+        let min = int_to_sortable_bytes(lo);
+        let max = int_to_sortable_bytes(hi);
+        let mut docs = Vec::new();
+        reader.intersect(&min, &max, &mut |doc, value| {
+            assert_eq!(
+                sortable_bytes_to_int(value),
+                values[doc as usize],
+                "visitor reported the wrong value for doc {doc}"
+            );
+            docs.push(doc);
+            true
+        });
+        docs.sort_unstable();
+        docs
+    }
+
+    fn brute(values: &[i32], lo: i32, hi: i32) -> Vec<i32> {
+        values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v >= lo && **v <= hi)
+            .map(|(doc, _)| doc as i32)
+            .collect()
+    }
+
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *seed >> 33
+    }
+
+    #[test]
+    fn range_queries_match_brute_force() {
+        let mut seed = 0x1234_5678u64;
+        let values: Vec<i32> = (0..1000)
+            .map(|_| (lcg(&mut seed) as i32).wrapping_sub(1 << 30))
+            .collect();
+        let reader = tree_from(&values, 16);
+
+        assert_eq!(reader.point_count(), 1000);
+        assert_eq!(reader.doc_count(), 1000);
+
+        for _ in 0..200 {
+            let a = (lcg(&mut seed) as i32).wrapping_sub(1 << 30);
+            let b = (lcg(&mut seed) as i32).wrapping_sub(1 << 30);
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            assert_eq!(
+                collect(&reader, &values, lo, hi),
+                brute(&values, lo, hi),
+                "range [{lo},{hi}]"
+            );
+        }
+
+        // Exact point queries.
+        for &v in values.iter().take(50) {
+            assert_eq!(collect(&reader, &values, v, v), brute(&values, v, v));
+        }
+    }
+
+    #[test]
+    fn duplicates_and_identical_points_are_handled() {
+        // All points identical: no split is possible, so it must stay a leaf.
+        let values = vec![42i32; 100];
+        let reader = tree_from(&values, 16);
+        assert_eq!(collect(&reader, &values, 42, 42).len(), 100);
+        assert!(collect(&reader, &values, 0, 41).is_empty());
+        assert!(collect(&reader, &values, 43, 100).is_empty());
+
+        // Mixed duplicates, exercising the equal-run split path.
+        let mut values = Vec::new();
+        for v in [1, 1, 1, 2, 2, 3, 3, 3, 3, 4, 5, 5] {
+            values.push(v);
+        }
+        let reader = tree_from(&values, 2);
+        for lo in -1..=6 {
+            for hi in lo..=6 {
+                assert_eq!(
+                    collect(&reader, &values, lo, hi),
+                    brute(&values, lo, hi),
+                    "[{lo},{hi}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_dimension_points() {
+        let mut seed = 0x9e37_79b9u64;
+        let points: Vec<(i32, i32)> = (0..600)
+            .map(|_| {
+                let x = (lcg(&mut seed) as i32) % 100 - 50;
+                let y = (lcg(&mut seed) as i32) % 100 - 50;
+                (x, y)
+            })
+            .collect();
+        let mut writer = BKDWriter::new(BKDConfig::new(2, 4).with_max_points_in_leaf(8)).unwrap();
+        for (doc, &(x, y)) in points.iter().enumerate() {
+            let mut value = Vec::new();
+            value.extend_from_slice(&int_to_sortable_bytes(x));
+            value.extend_from_slice(&int_to_sortable_bytes(y));
+            writer.add(&value, doc as i32).unwrap();
+        }
+        let reader = writer.build().unwrap();
+
+        for _ in 0..100 {
+            let x1 = (lcg(&mut seed) as i32) % 100 - 50;
+            let x2 = (lcg(&mut seed) as i32) % 100 - 50;
+            let y1 = (lcg(&mut seed) as i32) % 100 - 50;
+            let y2 = (lcg(&mut seed) as i32) % 100 - 50;
+            let (xlo, xhi) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+            let (ylo, yhi) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+            let mut min = Vec::new();
+            min.extend_from_slice(&int_to_sortable_bytes(xlo));
+            min.extend_from_slice(&int_to_sortable_bytes(ylo));
+            let mut max = Vec::new();
+            max.extend_from_slice(&int_to_sortable_bytes(xhi));
+            max.extend_from_slice(&int_to_sortable_bytes(yhi));
+
+            let mut got = Vec::new();
+            reader.intersect(&min, &max, &mut |doc, _| {
+                got.push(doc);
+                true
+            });
+            got.sort_unstable();
+
+            let expected: Vec<i32> = points
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    let (x, y) = **p;
+                    x >= xlo && x <= xhi && y >= ylo && y <= yhi
+                })
+                .map(|(doc, _)| doc as i32)
+                .collect();
+            assert_eq!(got, expected, "box x[{xlo},{xhi}] y[{ylo},{yhi}]");
+        }
+    }
+
+    #[test]
+    fn empty_tree_yields_nothing() {
+        let reader = BKDWriter::new(BKDConfig::new(1, 4))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(reader.point_count(), 0);
+        assert_eq!(reader.doc_count(), 0);
+        let mut seen = 0;
+        reader.visit_all(&mut |_, _| {
+            seen += 1;
+            true
+        });
+        assert_eq!(seen, 0);
+        assert!(collect(&reader, &[], 0, 100).is_empty());
+    }
+
+    #[test]
+    fn visitor_can_stop_early() {
+        let values: Vec<i32> = (0..500).collect();
+        let reader = tree_from(&values, 16);
+        let mut seen = 0;
+        reader.visit_all(&mut |_, _| {
+            seen += 1;
+            false
+        });
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn add_rejects_bad_points() {
+        let mut writer = BKDWriter::new(BKDConfig::new(1, 4)).unwrap();
+        assert!(writer.add(&[0, 0, 0], 0).is_err()); // wrong length
+        assert!(writer.add(&int_to_sortable_bytes(1), -1).is_err()); // negative doc
+        writer.add(&int_to_sortable_bytes(1), 5).unwrap();
+        assert!(writer.add(&int_to_sortable_bytes(2), 4).is_err()); // descending doc
+        writer.add(&int_to_sortable_bytes(2), 6).unwrap();
+        assert_eq!(writer.point_count(), 2);
+    }
+
+    #[test]
+    fn config_is_validated() {
+        assert!(BKDWriter::new(BKDConfig::new(0, 4)).is_err());
+        assert!(BKDWriter::new(BKDConfig::new(MAX_DIMS + 1, 4)).is_err());
+        assert!(BKDWriter::new(BKDConfig::new(1, 0)).is_err());
+        assert!(BKDWriter::new(BKDConfig::new(1, 4).with_max_points_in_leaf(0)).is_err());
+    }
+}
