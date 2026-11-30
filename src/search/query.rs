@@ -154,6 +154,67 @@ impl Query for TermQuery {
     }
 }
 
+/// Matches documents that have at least one value for a field.
+///
+/// Lucene's `FieldExistsQuery`: a document matches when it indexed any term of
+/// `field` or carries a doc value for it. Every match scores a constant `1.0`.
+///
+/// Numeric and binary doc values are padded for documents without a value (a
+/// numeric value defaults to `0`, a binary one to empty), so they cannot be
+/// tested for presence; use a sorted field to query existence on doc values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldExistsQuery {
+    field: String,
+}
+
+impl FieldExistsQuery {
+    /// Creates a query matching documents that have any value for `field`.
+    pub fn new(field: impl Into<String>) -> Self {
+        FieldExistsQuery {
+            field: field.into(),
+        }
+    }
+
+    /// The field whose presence is being tested.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+}
+
+impl Query for FieldExistsQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let reader = searcher.reader();
+        let mut docs: BTreeSet<i32> = BTreeSet::new();
+
+        // Indexed fields: any document in a term's postings has the field.
+        for term in reader.terms(&self.field) {
+            docs.extend(reader.postings(&self.field, &term)?);
+        }
+
+        // Sorted doc values: a live document with a value for the field exists.
+        // (A sorted set or sorted numeric field counts when it has any value.)
+        for doc in 0..reader.max_doc() {
+            if reader.is_deleted(doc) {
+                continue;
+            }
+            let has_value = reader.sorted_doc_value(doc, &self.field).is_some()
+                || !reader
+                    .sorted_numeric_doc_values(doc, &self.field)
+                    .is_empty()
+                || !reader.sorted_set_doc_values(doc, &self.field).is_empty();
+            if has_value {
+                docs.insert(doc);
+            }
+        }
+
+        Ok(docs.into_iter().map(|doc| (doc, 1.0)).collect())
+    }
+
+    fn describe(&self) -> String {
+        format!("FieldExistsQuery [field={}]", self.field)
+    }
+}
+
 /// Matches documents containing an ordered sequence of terms.
 ///
 /// With a slop of `0` the terms must be adjacent; a larger slop allows them to

@@ -3,11 +3,12 @@
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
-    BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
-    IntervalQuery, Intervals, LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
-    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort,
-    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery,
-    TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FieldExistsQuery,
+    FuzzyQuery, IndexSearcher, IntervalQuery, Intervals, LongRange, MatchAllDocsQuery,
+    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
+    QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery,
+    TermInSetQuery, TermQuery, TermRangeQuery, TopScoreCollector, TotalHitCountCollector,
+    WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -895,4 +896,43 @@ fn regexp_query_matches_terms_against_the_whole_term() {
     let mut docs = searcher.search(parsed.as_ref(), 10).unwrap().doc_ids();
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 3]);
+}
+
+#[test]
+fn field_exists_query_matches_indexed_and_doc_value_fields() {
+    let searcher = build_searcher();
+
+    // Every document indexed `body`.
+    assert_eq!(searcher.count(&FieldExistsQuery::new("body")).unwrap(), 4);
+
+    // `title` is stored-only, so it is not an indexed term and does not match.
+    assert_eq!(searcher.count(&FieldExistsQuery::new("title")).unwrap(), 0);
+
+    // An unknown field matches nothing.
+    assert_eq!(
+        searcher.count(&FieldExistsQuery::new("missing")).unwrap(),
+        0
+    );
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for color in [Some("red"), None, Some("blue")] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        if let Some(color) = color {
+            document.add(Field::sorted("color", color));
+        }
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    // Sorted doc value fields are detected through the doc value columns.
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let mut docs = searcher
+        .search(&FieldExistsQuery::new("color"), 10)
+        .unwrap()
+        .doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
 }
