@@ -5,7 +5,7 @@ use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
     MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    QueryParser, Sort, TermQuery, TermRangeQuery, WildcardQuery,
+    QueryParser, RegexpQuery, Sort, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -480,4 +480,28 @@ fn search_sorted_after_pages_by_field() {
         .search_sorted_after(&MatchAllDocsQuery, &cursor, 2, &sort)
         .unwrap();
     assert_eq!(second.doc_ids(), vec![0, 3]);
+}
+
+#[test]
+fn regexp_query_matches_terms_against_the_whole_term() {
+    let searcher = build_searcher();
+
+    // "b.own" matches "brown" (Docs A and D).
+    let query = RegexpQuery::new("body", "b.own").unwrap();
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+
+    // Alternation across two terms: "fox" (A, C) or "dog" (B).
+    let query = RegexpQuery::new("body", "(fox|dog)").unwrap();
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 1, 2]);
+
+    // Repetition: "qu+ick" matches "quick" only where it appears.
+    let query = RegexpQuery::new("body", "qu+ick").unwrap();
+    assert_eq!(searcher.count(&query).unwrap(), 2);
+
+    // An invalid pattern is rejected.
+    assert!(RegexpQuery::new("body", "[ab").is_err());
 }

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::error::Result;
+use crate::util::Regex;
 
 use super::{Explanation, IndexSearcher};
 
@@ -544,6 +545,45 @@ impl Query for FuzzyQuery {
 
     fn describe(&self) -> String {
         format!("{}:{}~{}", self.field, self.term, self.max_edits)
+    }
+}
+
+/// Matches documents whose field contains a term matching a regular expression.
+///
+/// Lucene's `RegexpQuery`; the pattern is matched against the whole term.
+#[derive(Clone, Debug)]
+pub struct RegexpQuery {
+    field: String,
+    pattern: String,
+    regex: Regex,
+}
+
+impl RegexpQuery {
+    /// Compiles `pattern` and creates a query over `field`.
+    pub fn new(field: impl Into<String>, pattern: impl Into<String>) -> Result<Self> {
+        let pattern = pattern.into();
+        let regex = Regex::new(&pattern)?;
+        Ok(RegexpQuery {
+            field: field.into(),
+            pattern,
+            regex,
+        })
+    }
+}
+
+impl Query for RegexpQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let terms: Vec<String> = searcher
+            .reader()
+            .terms(&self.field)
+            .into_iter()
+            .filter(|term| self.regex.is_match(term))
+            .collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        format!("{}:/{}/", self.field, self.pattern)
     }
 }
 

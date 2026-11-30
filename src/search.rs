@@ -22,7 +22,7 @@ pub use more_like_this::MoreLikeThis;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
     MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    TermQuery, TermRangeQuery, WildcardQuery,
+    RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use similarity::BM25Similarity;

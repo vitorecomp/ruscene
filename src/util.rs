@@ -11,7 +11,9 @@ pub mod constants;
 pub mod crc32;
 pub mod math_util;
 pub mod packed;
+pub mod regex;
 pub mod string_helper;
 
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
 pub use constants::Version;
+pub use regex::Regex;
