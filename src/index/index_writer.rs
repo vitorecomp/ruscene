@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, doc_values, live_docs, norms, postings, stored_fields,
-    term_vectors, write_footer, write_index_header,
+    term_vectors, write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::Result;
@@ -348,6 +348,16 @@ impl IndexWriter {
             &id,
             |out| segment.write(out),
         )?;
+
+        if self.config.use_compound_file {
+            let written: Vec<String> = segment.files().iter().cloned().collect();
+            let created = write_compound_file(&*self.directory, name, &id, "", &written)?;
+            for file in &written {
+                self.directory.delete_file(file)?;
+            }
+            segment.set_files(created.into_iter().collect());
+            segment.set_use_compound_file(true);
+        }
 
         Ok(segment)
     }

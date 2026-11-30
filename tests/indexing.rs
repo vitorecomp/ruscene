@@ -644,3 +644,35 @@ fn compound_files_are_read_transparently() {
         1
     );
 }
+
+#[test]
+fn writer_can_pack_segments_into_compound_files() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::default().with_use_compound_file(true),
+        Box::new(directory.clone()),
+    );
+    add_document(&mut writer, "One", "quick brown fox", None);
+    add_document(&mut writer, "Two", "lazy dog", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    // The per-field files were packed away; only the compound pair remains.
+    let files = directory.list_all().unwrap();
+    assert!(files.iter().any(|file| file.ends_with(".cfs")));
+    assert!(files.iter().any(|file| file.ends_with(".cfe")));
+    assert!(!files.iter().any(|file| file.ends_with(".pst")));
+    assert!(!files.iter().any(|file| file.ends_with(".stf")));
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 2);
+    assert_eq!(reader.postings("body", "fox").unwrap(), vec![0]);
+    let searcher = IndexSearcher::new(reader);
+    assert_eq!(
+        searcher
+            .search(&TermQuery::new("body", "fox"), 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+}
