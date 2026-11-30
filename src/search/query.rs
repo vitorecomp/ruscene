@@ -33,6 +33,14 @@ pub trait Query: fmt::Debug + Send + Sync {
             .unwrap_or(0.0);
         Ok(Explanation::new(score, self.describe()))
     }
+
+    /// The `(field, term)` pairs this query looks for.
+    ///
+    /// Used by highlighting and other term-driven rewrites. The default is
+    /// empty; term-bearing queries override it.
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Matches documents containing a single term.
@@ -138,6 +146,10 @@ impl Query for TermQuery {
                 Explanation::new(average_length, "average field length"),
             ],
         ))
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        vec![(self.field.clone(), self.term.clone())]
     }
 }
 
@@ -252,6 +264,13 @@ impl Query for PhraseQuery {
         } else {
             format!("{}:\"{}\"~{}", self.field, self.terms.join(" "), self.slop)
         }
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.terms
+            .iter()
+            .map(|term| (self.field.clone(), term.clone()))
+            .collect()
     }
 }
 
@@ -373,6 +392,13 @@ impl Query for BooleanQuery {
             .map(|(occur, query)| format!("{occur:?}({})", query.describe()))
             .collect();
         format!("BooleanQuery({})", clauses.join(", "))
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.clauses
+            .iter()
+            .flat_map(|(_, query)| query.extract_terms())
+            .collect()
     }
 }
 
@@ -767,6 +793,10 @@ impl Query for ConstantScoreQuery {
     fn describe(&self) -> String {
         format!("ConstantScore({})^ {}", self.inner.describe(), self.boost)
     }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.inner.extract_terms()
+    }
 }
 
 /// Wraps a query, multiplying every match's score by `boost`.
@@ -797,6 +827,10 @@ impl Query for BoostQuery {
 
     fn describe(&self) -> String {
         format!("{}^ {}", self.inner.describe(), self.boost)
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.inner.extract_terms()
     }
 }
 
@@ -854,6 +888,13 @@ impl Query for DisjunctionMaxQuery {
             clauses.join(", "),
             self.tie_breaker
         )
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.queries
+            .iter()
+            .flat_map(|query| query.extract_terms())
+            .collect()
     }
 }
 

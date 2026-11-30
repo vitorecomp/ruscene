@@ -5,6 +5,7 @@
 
 pub mod explanation;
 pub mod facet;
+pub mod highlighter;
 pub mod index_searcher;
 pub mod query;
 pub mod query_parser;
@@ -14,6 +15,7 @@ pub mod top_docs;
 
 pub use explanation::Explanation;
 pub use facet::FacetCounts;
+pub use highlighter::Highlighter;
 pub use index_searcher::IndexSearcher;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
