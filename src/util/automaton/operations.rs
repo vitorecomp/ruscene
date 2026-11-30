@@ -1,0 +1,713 @@
+//! Core finite-state automaton types and operations, a port of the matching
+//! subset of Lucene's `org.apache.lucene.util.automaton`
+//! (`Automaton`, `Transition`, `Operations`, `RunAutomaton`).
+//!
+//! An [`Automaton`] is a set of integer states with `[min, max]` inclusive
+//! label ranges on each transition, over the Unicode code point alphabet
+//! `[0, MAX_CODE_POINT]`. Determinism is a caller invariant maintained by
+//! [`Automaton::finish_state`]: transitions leaving one state are sorted and
+//! disjoint.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::error::{Error, Result};
+
+/// The largest label: the Unicode code point maximum.
+pub const MAX_CODE_POINT: i32 = 0x10_FFFF;
+
+/// Upper bound on determinized states, keeping subset construction bounded.
+pub const MAX_DETERMINIZED_STATES: usize = 10_000;
+
+/// A transition over the inclusive label range `[min, max]` to `dest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transition {
+    /// Smallest label accepted by the transition.
+    pub min: i32,
+    /// Largest label accepted by the transition.
+    pub max: i32,
+    /// Destination state.
+    pub dest: i32,
+}
+
+/// The accept flag and outgoing transitions of one state.
+#[derive(Clone, Debug, Default)]
+struct State {
+    accept: bool,
+    transitions: Vec<Transition>,
+}
+
+/// A finite-state automaton over code point labels.
+///
+/// State `0` is the initial state. Build one with [`Automaton::new`],
+/// [`Automaton::create_state`], [`Automaton::add_transition`] and
+/// [`Automaton::finish_state`].
+#[derive(Clone, Debug)]
+pub struct Automaton {
+    states: Vec<State>,
+}
+
+impl Default for Automaton {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Automaton {
+    /// A new automaton holding a single, non-accepting initial state.
+    pub fn new() -> Self {
+        Automaton {
+            states: vec![State::default()],
+        }
+    }
+
+    /// The number of states.
+    pub fn num_states(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Adds a fresh state and returns its index.
+    pub fn create_state(&mut self) -> i32 {
+        self.states.push(State::default());
+        (self.states.len() - 1) as i32
+    }
+
+    /// Sets whether `state` is accepting.
+    pub fn set_accept(&mut self, state: i32, accept: bool) {
+        self.states[state as usize].accept = accept;
+    }
+
+    /// Whether `state` is accepting.
+    pub fn is_accept(&self, state: i32) -> bool {
+        self.states[state as usize].accept
+    }
+
+    /// Appends a raw transition `[min, max] -> dest` leaving `source`.
+    ///
+    /// The transition is not sorted or merged; call
+    /// [`Automaton::finish_state`] once all transitions of `source` are added.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `min > max`.
+    pub fn add_transition(&mut self, source: i32, dest: i32, min: i32, max: i32) {
+        assert!(min <= max, "transition min must not exceed max");
+        self.states[source as usize]
+            .transitions
+            .push(Transition { min, max, dest });
+    }
+
+    /// Sorts and merges the transitions leaving `state`.
+    ///
+    /// Adjacent or overlapping ranges with the same destination are coalesced.
+    pub fn finish_state(&mut self, state: i32) {
+        let transitions = &mut self.states[state as usize].transitions;
+        transitions.sort_unstable_by_key(|t| (t.min, t.max));
+        let mut merged: Vec<Transition> = Vec::with_capacity(transitions.len());
+        for transition in transitions.iter().copied() {
+            if let Some(last) = merged.last_mut()
+                && transition.dest == last.dest
+                && transition.min <= last.max + 1
+            {
+                last.max = last.max.max(transition.max);
+                continue;
+            }
+            merged.push(transition);
+        }
+        *transitions = merged;
+    }
+
+    /// The outgoing transitions of `state`, sorted and disjoint.
+    pub fn transitions(&self, state: i32) -> &[Transition] {
+        &self.states[state as usize].transitions
+    }
+
+    /// The destination reached from `state` on `label`, or `None` when dead.
+    pub fn step(&self, state: i32, label: i32) -> Option<i32> {
+        let transitions = self.transitions(state);
+        let mut low = 0usize;
+        let mut high = transitions.len();
+        while low < high {
+            let mid = (low + high) / 2;
+            if transitions[mid].min <= label {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if low == 0 {
+            return None;
+        }
+        let candidate = transitions[low - 1];
+        (label <= candidate.max).then_some(candidate.dest)
+    }
+}
+
+/// Interns a subset of NFA states, creating the matching result state.
+fn intern_subset(
+    dests: &[i32],
+    sets: &mut Vec<Vec<i32>>,
+    index: &mut HashMap<Vec<i32>, i32>,
+    work: &mut VecDeque<i32>,
+    result: &mut Automaton,
+    max_states: usize,
+) -> Result<i32> {
+    if let Some(&id) = index.get(dests) {
+        return Ok(id);
+    }
+    if sets.len() >= max_states {
+        return Err(Error::illegal_argument(format!(
+            "determinize exceeded {max_states} states"
+        )));
+    }
+    let id = sets.len() as i32;
+    sets.push(dests.to_vec());
+    index.insert(dests.to_vec(), id);
+    work.push_back(id);
+    result.create_state();
+    Ok(id)
+}
+
+/// Determinizes `automaton` through subset construction, splitting ranges at
+/// every boundary so the result is deterministic.
+///
+/// # Errors
+///
+/// Returns [`Error::IllegalArgument`] when more than `max_states` states are
+/// reachable.
+pub fn determinize(automaton: &Automaton, max_states: usize) -> Result<Automaton> {
+    let mut sets: Vec<Vec<i32>> = vec![vec![0]];
+    let mut index: HashMap<Vec<i32>, i32> = HashMap::new();
+    index.insert(vec![0], 0);
+    let mut work: VecDeque<i32> = VecDeque::new();
+    work.push_back(0);
+
+    let mut result = Automaton::new();
+
+    while let Some(set_id) = work.pop_front() {
+        let set = sets[set_id as usize].clone();
+        let accept = set.iter().any(|&state| automaton.is_accept(state));
+        result.set_accept(set_id, accept);
+
+        let mut points: Vec<i32> = Vec::new();
+        for &state in &set {
+            for transition in automaton.transitions(state) {
+                points.push(transition.min);
+                points.push(transition.max.saturating_add(1));
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        points.sort_unstable();
+        points.dedup();
+
+        for window in 0..points.len().saturating_sub(1) {
+            let lo = points[window];
+            if lo > MAX_CODE_POINT {
+                break;
+            }
+            let hi = points[window + 1].saturating_sub(1).min(MAX_CODE_POINT);
+            if hi < lo {
+                continue;
+            }
+            let mut dests: Vec<i32> = Vec::new();
+            for &state in &set {
+                for transition in automaton.transitions(state) {
+                    if transition.min <= lo && lo <= transition.max {
+                        dests.push(transition.dest);
+                    }
+                }
+            }
+            if dests.is_empty() {
+                continue;
+            }
+            dests.sort_unstable();
+            dests.dedup();
+            let target = intern_subset(
+                &dests,
+                &mut sets,
+                &mut index,
+                &mut work,
+                &mut result,
+                max_states,
+            )?;
+            result.add_transition(set_id, target, lo, hi);
+        }
+        result.finish_state(set_id);
+    }
+
+    Ok(result)
+}
+
+/// Whether no accepted string exists (no accepting state is reachable).
+pub fn is_empty(automaton: &Automaton) -> bool {
+    let mut seen = vec![false; automaton.num_states()];
+    seen[0] = true;
+    let mut stack = vec![0i32];
+    while let Some(state) = stack.pop() {
+        if automaton.is_accept(state) {
+            return false;
+        }
+        for transition in automaton.transitions(state) {
+            let dest = transition.dest as usize;
+            if !seen[dest] {
+                seen[dest] = true;
+                stack.push(transition.dest);
+            }
+        }
+    }
+    true
+}
+
+/// Whether every reachable state accepts and its transitions cover the whole
+/// alphabet `[0, MAX_CODE_POINT]` without gaps.
+pub fn is_total(automaton: &Automaton) -> bool {
+    let mut seen = vec![false; automaton.num_states()];
+    seen[0] = true;
+    let mut stack = vec![0i32];
+    while let Some(state) = stack.pop() {
+        if !automaton.is_accept(state) {
+            return false;
+        }
+        let mut expected = 0i32;
+        for transition in automaton.transitions(state) {
+            if transition.min != expected {
+                return false;
+            }
+            expected = transition.max.saturating_add(1);
+            let dest = transition.dest as usize;
+            if !seen[dest] {
+                seen[dest] = true;
+                stack.push(transition.dest);
+            }
+        }
+        if expected != MAX_CODE_POINT + 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Adds a single dead state so every state has transitions covering the whole
+/// alphabet. The input must be deterministic.
+pub fn totalize(automaton: &Automaton) -> Automaton {
+    let mut result = automaton.clone();
+    let dead = result.create_state();
+    for state in 0..result.num_states() as i32 {
+        let current: Vec<Transition> = result.transitions(state).to_vec();
+        let mut expected = 0i32;
+        let mut gaps: Vec<Transition> = Vec::new();
+        for transition in current {
+            if transition.min > expected {
+                gaps.push(Transition {
+                    min: expected,
+                    max: transition.min - 1,
+                    dest: dead,
+                });
+            }
+            expected = transition.max.saturating_add(1);
+        }
+        if expected <= MAX_CODE_POINT {
+            gaps.push(Transition {
+                min: expected,
+                max: MAX_CODE_POINT,
+                dest: dead,
+            });
+        }
+        for gap in gaps {
+            result.add_transition(state, gap.dest, gap.min, gap.max);
+        }
+        result.finish_state(state);
+    }
+    result
+}
+
+/// Complements `automaton`: the language of all strings it does not accept.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error.
+pub fn complement(automaton: &Automaton) -> Result<Automaton> {
+    let mut complete = totalize(&determinize(automaton, MAX_DETERMINIZED_STATES)?);
+    for state in 0..complete.num_states() as i32 {
+        let accept = complete.is_accept(state);
+        complete.set_accept(state, !accept);
+    }
+    Ok(complete)
+}
+
+fn copy_into(result: &mut Automaton, source: &Automaton, offset: i32) {
+    for state in 0..source.num_states() as i32 {
+        result.set_accept(offset + state, source.is_accept(state));
+        for transition in source.transitions(state) {
+            result.add_transition(
+                offset + state,
+                offset + transition.dest,
+                transition.min,
+                transition.max,
+            );
+        }
+    }
+}
+
+/// The union of two languages.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error.
+pub fn union(first: &Automaton, second: &Automaton) -> Result<Automaton> {
+    let mut result = Automaton::new();
+    let first_offset = 1;
+    for _ in 0..first.num_states() {
+        result.create_state();
+    }
+    let second_offset = 1 + first.num_states() as i32;
+    for _ in 0..second.num_states() {
+        result.create_state();
+    }
+    copy_into(&mut result, first, first_offset);
+    copy_into(&mut result, second, second_offset);
+    for transition in first.transitions(0) {
+        result.add_transition(
+            0,
+            first_offset + transition.dest,
+            transition.min,
+            transition.max,
+        );
+    }
+    for transition in second.transitions(0) {
+        result.add_transition(
+            0,
+            second_offset + transition.dest,
+            transition.min,
+            transition.max,
+        );
+    }
+    let accept = first.is_accept(0) || second.is_accept(0);
+    result.set_accept(0, accept);
+    for state in 0..result.num_states() as i32 {
+        result.finish_state(state);
+    }
+    determinize(&result, MAX_DETERMINIZED_STATES)
+}
+
+/// The intersection of two languages.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error from the inputs.
+pub fn intersection(first: &Automaton, second: &Automaton) -> Result<Automaton> {
+    let first = determinize(first, MAX_DETERMINIZED_STATES)?;
+    let second = determinize(second, MAX_DETERMINIZED_STATES)?;
+
+    let mut result = Automaton::new();
+    let mut ids: HashMap<(i32, i32), i32> = HashMap::new();
+    let mut order: Vec<(i32, i32)> = vec![(0, 0)];
+    ids.insert((0, 0), 0);
+    let mut work: VecDeque<(i32, i32)> = VecDeque::new();
+    work.push_back((0, 0));
+
+    while let Some(pair) = work.pop_front() {
+        let id = ids[&pair];
+        result.set_accept(id, first.is_accept(pair.0) && second.is_accept(pair.1));
+        for left in first.transitions(pair.0) {
+            for right in second.transitions(pair.1) {
+                let lo = left.min.max(right.min);
+                let hi = left.max.min(right.max);
+                if lo > hi {
+                    continue;
+                }
+                let dest_pair = (left.dest, right.dest);
+                let dest = if let Some(&existing) = ids.get(&dest_pair) {
+                    existing
+                } else {
+                    let new_id = order.len() as i32;
+                    ids.insert(dest_pair, new_id);
+                    order.push(dest_pair);
+                    work.push_back(dest_pair);
+                    result.create_state();
+                    new_id
+                };
+                result.add_transition(id, dest, lo, hi);
+            }
+        }
+        result.finish_state(id);
+    }
+
+    Ok(result)
+}
+
+/// The concatenation of two languages.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error.
+pub fn concatenate(first: &Automaton, second: &Automaton) -> Result<Automaton> {
+    let mut result = Automaton::new();
+    for _ in 1..first.num_states() {
+        result.create_state();
+    }
+    let second_offset = first.num_states() as i32;
+    for _ in 0..second.num_states() {
+        result.create_state();
+    }
+    copy_into(&mut result, first, 0);
+    copy_into(&mut result, second, second_offset);
+    let second_start_accept = second.is_accept(0);
+    for state in 0..first.num_states() as i32 {
+        if first.is_accept(state) {
+            result.set_accept(state, second_start_accept);
+            for transition in second.transitions(0) {
+                result.add_transition(
+                    state,
+                    second_offset + transition.dest,
+                    transition.min,
+                    transition.max,
+                );
+            }
+        }
+    }
+    for state in 0..result.num_states() as i32 {
+        result.finish_state(state);
+    }
+    determinize(&result, MAX_DETERMINIZED_STATES)
+}
+
+/// The language accepting `automaton`'s language zero or one times.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error.
+pub fn optional(automaton: &Automaton) -> Result<Automaton> {
+    let mut result = Automaton::new();
+    for _ in 0..automaton.num_states() {
+        result.create_state();
+    }
+    for transition in automaton.transitions(0) {
+        result.add_transition(0, 1 + transition.dest, transition.min, transition.max);
+    }
+    result.set_accept(0, true);
+    copy_into(&mut result, automaton, 1);
+    for state in 0..result.num_states() as i32 {
+        result.finish_state(state);
+    }
+    determinize(&result, MAX_DETERMINIZED_STATES)
+}
+
+/// The Kleene star of `automaton`'s language (zero or more repetitions).
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error.
+pub fn repeat(automaton: &Automaton) -> Result<Automaton> {
+    let mut result = automaton.clone();
+    result.set_accept(0, true);
+    for state in 0..automaton.num_states() as i32 {
+        if automaton.is_accept(state) {
+            for transition in automaton.transitions(0) {
+                result.add_transition(state, transition.dest, transition.min, transition.max);
+            }
+        }
+    }
+    for state in 0..result.num_states() as i32 {
+        result.finish_state(state);
+    }
+    determinize(&result, MAX_DETERMINIZED_STATES)
+}
+
+/// The language accepted by `first` but not by `second`.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap errors.
+pub fn minus(first: &Automaton, second: &Automaton) -> Result<Automaton> {
+    intersection(first, &complement(second)?)
+}
+
+/// Runs an [`Automaton`] over a sequence of code point labels.
+#[derive(Clone, Debug)]
+pub struct RunAutomaton {
+    automaton: Automaton,
+}
+
+impl RunAutomaton {
+    /// Wraps a deterministic automaton for repeated matching.
+    pub fn new(automaton: Automaton) -> Self {
+        RunAutomaton { automaton }
+    }
+
+    /// The initial state.
+    pub fn start(&self) -> i32 {
+        0
+    }
+
+    /// The successor of `state` on `label`, or `-1` when dead.
+    pub fn step(&self, state: i32, label: i32) -> i32 {
+        self.automaton.step(state, label).unwrap_or(-1)
+    }
+
+    /// Whether `state` is accepting.
+    pub fn is_accept(&self, state: i32) -> bool {
+        self.automaton.is_accept(state)
+    }
+
+    /// Whether `labels` is accepted end to end.
+    pub fn run(&self, labels: &[i32]) -> bool {
+        let mut state = self.start();
+        for &label in labels {
+            state = self.step(state, label);
+            if state < 0 {
+                return false;
+            }
+        }
+        self.is_accept(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An automaton accepting exactly `"ac"` (labels `[a, c]`).
+    fn literal(a: i32, c: i32) -> Automaton {
+        let mut automaton = Automaton::new();
+        let middle = automaton.create_state();
+        let end = automaton.create_state();
+        automaton.add_transition(0, middle, a, a);
+        automaton.add_transition(middle, end, c, c);
+        automaton.set_accept(end, true);
+        for state in 0..automaton.num_states() as i32 {
+            automaton.finish_state(state);
+        }
+        automaton
+    }
+
+    fn accepts(automaton: &Automaton, labels: &[i32]) -> bool {
+        RunAutomaton::new(automaton.clone()).run(labels)
+    }
+
+    #[test]
+    fn literal_accepts_only_its_word() {
+        let automaton = literal(b'a' as i32, b'c' as i32);
+        assert!(accepts(&automaton, &[97, 99]));
+        assert!(!accepts(&automaton, &[97]));
+        assert!(!accepts(&automaton, &[97, 98, 99]));
+        assert!(!accepts(&automaton, &[]));
+    }
+
+    #[test]
+    fn finish_state_merges_adjacent_ranges() {
+        let mut automaton = Automaton::new();
+        let dest = automaton.create_state();
+        automaton.add_transition(0, dest, 1, 2);
+        automaton.add_transition(0, dest, 3, 4);
+        automaton.finish_state(0);
+        assert_eq!(automaton.transitions(0).len(), 1);
+        assert_eq!(automaton.transitions(0)[0].max, 4);
+    }
+
+    #[test]
+    fn determinize_resolves_range_overlap() {
+        // Two arcs from the start: [a-z] -> 1 and [c-f] -> 2. Subset
+        // construction must split into [a-b]->{1}, [c-f]->{1,2}, [g-z]->{1}.
+        let mut automaton = Automaton::new();
+        let one = automaton.create_state();
+        let two = automaton.create_state();
+        automaton.add_transition(0, one, 1, 26);
+        automaton.add_transition(0, two, 3, 6);
+        automaton.set_accept(one, true);
+        automaton.set_accept(two, true);
+        for state in 0..automaton.num_states() as i32 {
+            automaton.finish_state(state);
+        }
+        let dfa = determinize(&automaton, MAX_DETERMINIZED_STATES).unwrap();
+        assert!(accepts(&dfa, &[1]));
+        assert!(accepts(&dfa, &[3]));
+        assert!(accepts(&dfa, &[6]));
+        assert!(accepts(&dfa, &[26]));
+        assert!(!accepts(&dfa, &[0]));
+        assert!(!accepts(&dfa, &[27]));
+    }
+
+    #[test]
+    fn union_intersection_concatenate() {
+        let a = literal(b'a' as i32, b'a' as i32); // "aa"
+        let b = literal(b'b' as i32, b'b' as i32); // "bb"
+
+        let uni = union(&a, &b).unwrap();
+        assert!(accepts(&uni, &[97, 97]));
+        assert!(accepts(&uni, &[98, 98]));
+        assert!(!accepts(&uni, &[97, 98]));
+
+        let inter = intersection(&uni, &a).unwrap();
+        assert!(accepts(&inter, &[97, 97]));
+        assert!(!accepts(&inter, &[98, 98]));
+
+        let concat = concatenate(&a, &b).unwrap();
+        assert!(accepts(&concat, &[97, 97, 98, 98]));
+        assert!(!accepts(&concat, &[97, 97]));
+    }
+
+    #[test]
+    fn optional_and_repeat() {
+        let a = literal(b'a' as i32, b'a' as i32); // "aa"
+        let opt = optional(&a).unwrap();
+        assert!(accepts(&opt, &[]));
+        assert!(accepts(&opt, &[97, 97]));
+        assert!(!accepts(&opt, &[97, 97, 97, 97]));
+
+        let star = repeat(&a).unwrap();
+        assert!(accepts(&star, &[]));
+        assert!(accepts(&star, &[97, 97]));
+        assert!(accepts(&star, &[97, 97, 97, 97]));
+        assert!(!accepts(&star, &[97]));
+    }
+
+    #[test]
+    fn total_and_complement_and_minus() {
+        let a = literal(b'a' as i32, b'a' as i32);
+        assert!(!is_total(&a));
+
+        // An automaton that accepts every string is total.
+        let mut everything = Automaton::new();
+        everything.add_transition(0, 0, 0, MAX_CODE_POINT);
+        everything.set_accept(0, true);
+        everything.finish_state(0);
+        assert!(is_total(&everything));
+
+        // `totalize` adds a transition for every missing label.
+        let total = totalize(&a);
+        for state in 0..total.num_states() as i32 {
+            let mut expected = 0i32;
+            for transition in total.transitions(state) {
+                assert_eq!(transition.min, expected);
+                expected = transition.max + 1;
+            }
+            assert_eq!(expected, MAX_CODE_POINT + 1);
+        }
+
+        let comp = complement(&a).unwrap();
+        assert!(!accepts(&comp, &[97, 97]));
+        assert!(accepts(&comp, &[97]));
+        assert!(accepts(&comp, &[98, 98, 98]));
+
+        let b = literal(b'a' as i32, b'a' as i32);
+        let empty = minus(&a, &b).unwrap();
+        assert!(is_empty(&empty));
+    }
+
+    #[test]
+    fn empty_automaton_is_empty() {
+        let mut automaton = Automaton::new();
+        let middle = automaton.create_state();
+        automaton.add_transition(0, middle, 1, 1);
+        // `middle` is not accepting and has no exit, so nothing is accepted.
+        assert!(is_empty(&automaton));
+    }
+
+    #[test]
+    fn determinize_state_cap_is_enforced() {
+        let automaton = literal(b'a' as i32, b'a' as i32);
+        assert!(determinize(&automaton, 1).is_err());
+    }
+}

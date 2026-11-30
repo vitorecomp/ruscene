@@ -15,6 +15,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::error::{Error, Result};
 
+pub mod operations;
+
+pub use operations::{Automaton, MAX_CODE_POINT, RunAutomaton, Transition};
+
 /// Largest supported edit budget; Lucene supports the same upper bound.
 const MAX_SUPPORTED_EDITS: u8 = 2;
 

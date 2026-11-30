@@ -19,7 +19,7 @@ pub mod priority_queue;
 pub mod regex;
 pub mod string_helper;
 
-pub use automaton::LevenshteinAutomata;
+pub use automaton::{Automaton, LevenshteinAutomata, RunAutomaton};
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
 pub use char_ref::{CharsRef, CharsRefBuilder};
 pub use constants::Version;
