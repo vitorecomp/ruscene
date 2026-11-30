@@ -598,3 +598,49 @@ fn synonyms_are_indexed_at_the_same_position() {
         1
     );
 }
+
+#[test]
+fn compound_files_are_read_transparently() {
+    use ruscene::codecs::{compound_entries_file_name, write_compound_file};
+    use ruscene::index::read_latest;
+
+    let directory = RamDirectory::new();
+    {
+        let mut writer =
+            IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+        add_document(&mut writer, "One", "quick brown fox", None);
+        add_document(&mut writer, "Two", "lazy dog", None);
+        writer.commit().unwrap();
+        writer.close().unwrap();
+    }
+
+    // Bundle every segment's files into a compound and drop the originals.
+    let infos = read_latest(&directory).unwrap().unwrap();
+    assert!(!infos.segments().is_empty());
+    for info in infos.segments() {
+        let files: Vec<String> = info
+            .files()
+            .iter()
+            .filter(|file| directory.file_exists(file))
+            .cloned()
+            .collect();
+        write_compound_file(&directory, info.name(), info.id(), "", &files).unwrap();
+        for file in &files {
+            directory.delete_file(file).unwrap();
+        }
+        assert!(directory.file_exists(&compound_entries_file_name(info.name())));
+    }
+
+    // The reader transparently serves the compound segments.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 2);
+    assert_eq!(reader.postings("body", "fox").unwrap(), vec![0]);
+    let searcher = IndexSearcher::new(reader);
+    assert_eq!(
+        searcher
+            .search(&TermQuery::new("body", "dog"), 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+}

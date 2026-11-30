@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, POSTINGS_CODEC, POSTINGS_VERSION,
-    PostingsReader, TermVector, check_footer, check_index_header, doc_values, live_docs, norms,
-    stored_fields, term_vectors,
+    CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, POSTINGS_CODEC,
+    POSTINGS_VERSION, PostingsReader, TermVector, check_footer, check_index_header,
+    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
 };
 use crate::error::Result;
 use crate::store::{ChecksumIndexInput, Directory, IOContext};
@@ -220,7 +220,15 @@ impl IndexReader {
         let mut segments = Vec::new();
         let mut doc_base = 0;
         for info in segment_infos.segments() {
-            segments.push(SegmentReader::open(&*directory, info, doc_base)?);
+            // A segment may be stored as a compound file; serve its sub-files
+            // from the `.cfs` transparently.
+            let segment_directory: Box<dyn Directory> =
+                if directory.file_exists(&compound_entries_file_name(info.name())) {
+                    Box::new(CompoundDirectory::open(directory.clone_box(), info.name())?)
+                } else {
+                    directory.clone_box()
+                };
+            segments.push(SegmentReader::open(&*segment_directory, info, doc_base)?);
             doc_base += info.max_doc();
         }
         Ok(IndexReader {
