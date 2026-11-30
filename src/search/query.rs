@@ -10,6 +10,7 @@ use std::fmt;
 
 use crate::error::Result;
 use crate::util::Regex;
+use crate::util::automaton::{Automaton, RunAutomaton};
 
 use super::{Explanation, IndexSearcher};
 
@@ -881,6 +882,74 @@ impl Query for RegexpQuery {
 
     fn describe(&self) -> String {
         format!("{}:/{}/", self.field, self.pattern)
+    }
+}
+
+/// Matches documents whose field contains a term accepted by a finite-state
+/// automaton, a port of Lucene's `org.apache.lucene.search.AutomatonQuery`.
+///
+/// The automaton runs over a term's Unicode code points, so a term matches when
+/// the **whole** term is accepted from the initial state. Build one with
+/// [`crate::util::automaton`] directly or from a pattern with
+/// [`crate::util::regexp::compile`]. This is the general form of the
+/// term-expanding queries ([`PrefixQuery`], [`RegexpQuery`], …).
+#[derive(Clone, Debug)]
+pub struct AutomatonQuery {
+    field: String,
+    automaton: RunAutomaton,
+    description: String,
+}
+
+impl AutomatonQuery {
+    /// Creates a query matching terms in `field` accepted by `automaton`.
+    pub fn new(field: impl Into<String>, automaton: Automaton) -> Self {
+        let field = field.into();
+        let description = format!("{field}:automaton");
+        AutomatonQuery {
+            field,
+            automaton: RunAutomaton::new(automaton),
+            description,
+        }
+    }
+
+    /// Creates a query whose [`describe`](Query::describe) reports `description`.
+    pub fn with_description(
+        field: impl Into<String>,
+        automaton: Automaton,
+        description: impl Into<String>,
+    ) -> Self {
+        AutomatonQuery {
+            field: field.into(),
+            automaton: RunAutomaton::new(automaton),
+            description: description.into(),
+        }
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// Whether `term` is accepted by the automaton.
+    pub fn accepts(&self, term: &str) -> bool {
+        let labels: Vec<i32> = term.chars().map(|ch| ch as i32).collect();
+        self.automaton.run(&labels)
+    }
+}
+
+impl Query for AutomatonQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let terms: Vec<String> = searcher
+            .reader()
+            .terms(&self.field)
+            .into_iter()
+            .filter(|term| self.accepts(term))
+            .collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        self.description.clone()
     }
 }
 

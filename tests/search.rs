@@ -3,12 +3,12 @@
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
-    BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FieldExistsQuery,
-    FuzzyQuery, IndexSearcher, IntervalQuery, Intervals, LongRange, MatchAllDocsQuery,
-    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery,
-    TermInSetQuery, TermQuery, TermRangeQuery, TopScoreCollector, TotalHitCountCollector,
-    WildcardQuery,
+    AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery,
+    FieldExistsQuery, FuzzyQuery, IndexSearcher, IntervalQuery, Intervals, LongRange,
+    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
+    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery,
+    SpanTermQuery, TermInSetQuery, TermQuery, TermRangeQuery, TopScoreCollector,
+    TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -896,6 +896,49 @@ fn regexp_query_matches_terms_against_the_whole_term() {
     let mut docs = searcher.search(parsed.as_ref(), 10).unwrap().doc_ids();
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 3]);
+}
+
+#[test]
+fn automaton_query_matches_terms_accepted_by_an_automaton() {
+    use ruscene::util::automaton::Automaton;
+    use ruscene::util::regexp;
+
+    let searcher = build_searcher();
+
+    // From a pattern: "b.own" matches "brown" (Docs A and D).
+    let query = AutomatonQuery::new("body", regexp::compile("b.own").unwrap());
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+
+    // Alternation: "fox" (A, C) or "dog" (B).
+    let query = AutomatonQuery::new("body", regexp::compile("(fox|dog)").unwrap());
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 1, 2]);
+
+    // A term is matched whole, never as a prefix.
+    let query = AutomatonQuery::new("body", regexp::compile("fox").unwrap());
+    assert!(query.accepts("fox"));
+    assert!(!query.accepts("foxes"));
+    assert_eq!(query.field(), "body");
+    assert_eq!(query.describe(), "body:automaton");
+
+    // A hand-built automaton accepting only the single code point "x".
+    let mut automaton = Automaton::new();
+    let end = automaton.create_state();
+    automaton.add_transition(0, end, 'x' as i32, 'x' as i32);
+    automaton.set_accept(end, true);
+    automaton.finish_state(0);
+    let query = AutomatonQuery::new("body", automaton);
+    assert!(query.accepts("x"));
+    assert!(!query.accepts("fox"));
+    assert_eq!(searcher.count(&query).unwrap(), 0);
+
+    // An explicit description overrides the default.
+    let described =
+        AutomatonQuery::with_description("body", regexp::compile("b.own").unwrap(), "body:/b.own/");
+    assert_eq!(described.describe(), "body:/b.own/");
 }
 
 #[test]

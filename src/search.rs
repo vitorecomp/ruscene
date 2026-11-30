@@ -34,10 +34,10 @@ pub use index_searcher::IndexSearcher;
 pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use more_like_this::MoreLikeThis;
 pub use query::{
-    BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery, DisjunctionMaxQuery,
-    FieldExistsQuery, FuzzyQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
-    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, RegexpQuery, TermInSetQuery,
-    TermQuery, TermRangeQuery, WildcardQuery,
+    AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery,
+    DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, MatchAllDocsQuery, MatchNoDocsQuery,
+    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, RegexpQuery,
+    TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
