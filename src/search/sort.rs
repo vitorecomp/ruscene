@@ -3,6 +3,8 @@
 //! A [`Sort`] is an ordered list of [`SortField`]s. Documents are compared
 //! field by field; when every field ties, the lower document id comes first, as
 //! in Lucene. Missing sort values are treated as smaller than any present value.
+//! Fields may be numeric, sorted, or sorted-set doc values; a sorted-set field
+//! compares each document's greatest (or least) value.
 
 use std::cmp::Ordering;
 
@@ -26,6 +28,16 @@ pub enum SortField {
     Sorted {
         /// The field name.
         field: String,
+        /// Whether the order is descending.
+        reverse: bool,
+    },
+    /// Sort by a sorted-set doc values field.
+    SortedSet {
+        /// The field name.
+        field: String,
+        /// Whether to compare each document's greatest value (`true`) or its
+        /// least value (`false`).
+        max: bool,
         /// Whether the order is descending.
         reverse: bool,
     },
@@ -58,10 +70,21 @@ impl SortField {
         }
     }
 
+    /// Sorts ascending by each document's greatest sorted-set value.
+    pub fn sorted_set(field: impl Into<String>) -> Self {
+        SortField::SortedSet {
+            field: field.into(),
+            max: true,
+            reverse: false,
+        }
+    }
+
     /// Reverses this field's order.
     pub fn reversed(mut self) -> Self {
         match &mut self {
-            SortField::Numeric { reverse, .. } | SortField::Sorted { reverse, .. } => {
+            SortField::Numeric { reverse, .. }
+            | SortField::Sorted { reverse, .. }
+            | SortField::SortedSet { reverse, .. } => {
                 *reverse = !*reverse;
             }
             SortField::Score | SortField::Doc => {}
@@ -88,6 +111,27 @@ impl SortField {
                 let a_value = searcher.reader().sorted_doc_value(a.doc, field);
                 let b_value = searcher.reader().sorted_doc_value(b.doc, field);
                 let ordering = compare_options(a_value, b_value);
+                if *reverse {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
+            SortField::SortedSet {
+                field,
+                max,
+                reverse,
+            } => {
+                let reader = searcher.reader();
+                let value_of = |doc: i32| -> Option<&str> {
+                    let values = reader.sorted_set_doc_values(doc, field);
+                    if *max {
+                        values.into_iter().max()
+                    } else {
+                        values.into_iter().min()
+                    }
+                };
+                let ordering = compare_options(value_of(a.doc), value_of(b.doc));
                 if *reverse {
                     ordering.reverse()
                 } else {
@@ -129,6 +173,13 @@ impl Sort {
     pub fn by_sorted(field: impl Into<String>) -> Self {
         Sort {
             fields: vec![SortField::sorted(field)],
+        }
+    }
+
+    /// Sorts by a sorted-set doc values field.
+    pub fn by_sorted_set(field: impl Into<String>) -> Self {
+        Sort {
+            fields: vec![SortField::sorted_set(field)],
         }
     }
 

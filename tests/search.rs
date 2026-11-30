@@ -1073,3 +1073,45 @@ fn collectors_receive_query_hits() {
     searcher.collect(&MatchAllDocsQuery, &mut limited).unwrap();
     assert_eq!(limited.into_inner().count(), 1);
 }
+
+#[test]
+fn sort_by_sorted_set_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "item"));
+    first.add(Field::sorted_set("tag", "b"));
+    first.add(Field::sorted_set("tag", "d"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "item"));
+    second.add(Field::sorted_set("tag", "a"));
+    writer.add_document(second).unwrap();
+
+    let mut third = Document::new();
+    third.add(Field::text("body", "item"));
+    writer.add_document(third).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Ascending by each doc's greatest value; missing values sort first.
+    let docs = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_sorted_set("tag"))
+        .unwrap();
+    assert_eq!(docs.doc_ids(), vec![2, 1, 0]);
+
+    // Reversed: greatest values first, missing last.
+    let docs = searcher
+        .search_sorted(
+            &MatchAllDocsQuery,
+            10,
+            &Sort::by_sorted_set("tag").reversed(),
+        )
+        .unwrap();
+    assert_eq!(docs.doc_ids(), vec![0, 1, 2]);
+}
