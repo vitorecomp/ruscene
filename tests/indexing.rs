@@ -402,6 +402,35 @@ fn stop_analyzer_drops_stop_words_when_indexing() {
 }
 
 #[test]
+fn multi_valued_doc_values_round_trip() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    first.add(Field::sorted_set("tag", "red"));
+    first.add(Field::sorted_set("tag", "green"));
+    first.add(Field::sorted_set("tag", "red"));
+    first.add(Field::sorted_numeric("score", 5));
+    first.add(Field::sorted_numeric("score", 1));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "beta"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // Duplicates collapse and values come back sorted.
+    assert_eq!(reader.sorted_set_doc_values(0, "tag"), vec!["green", "red"]);
+    assert_eq!(reader.sorted_numeric_doc_values(0, "score"), vec![1, 5]);
+    // The second document has no values.
+    assert!(reader.sorted_set_doc_values(1, "tag").is_empty());
+    assert!(reader.sorted_numeric_doc_values(1, "score").is_empty());
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

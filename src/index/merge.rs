@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::codecs::{DocValuesColumn, FieldPostings, Posting, TermVector, sorted_column};
+use crate::codecs::{
+    DocValuesColumn, FieldPostings, Posting, TermVector, sorted_column, sorted_set_column,
+};
 use crate::error::Result;
 
 use super::{DocValuesType, FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData};
@@ -143,11 +145,29 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
                 }
                 doc_values.insert(number, sorted_column(values));
             }
-            other => {
-                return Err(crate::error::Error::illegal_argument(format!(
-                    "merging doc values of type {} is not supported",
-                    other.id()
-                )));
+            DocValuesType::SortedNumeric => {
+                let mut values = vec![Vec::new(); merged_max_doc as usize];
+                for doc in 0..max_doc {
+                    let merged = doc_map[doc as usize];
+                    if merged >= 0 {
+                        values[merged as usize] = reader.sorted_numeric_doc_values(doc, name);
+                    }
+                }
+                doc_values.insert(number, DocValuesColumn::SortedNumeric(values));
+            }
+            DocValuesType::SortedSet => {
+                let mut values = vec![Vec::new(); merged_max_doc as usize];
+                for doc in 0..max_doc {
+                    let merged = doc_map[doc as usize];
+                    if merged >= 0 {
+                        values[merged as usize] = reader
+                            .sorted_set_doc_values(doc, name)
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect();
+                    }
+                }
+                doc_values.insert(number, sorted_set_column(values));
             }
         }
     }

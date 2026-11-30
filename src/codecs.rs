@@ -21,7 +21,9 @@ pub use codec_util::{
     footer_length, read_footer, read_index_header, retrieve_checksum, write_footer, write_header,
     write_index_header,
 };
-pub use doc_values::{DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column};
+pub use doc_values::{
+    DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column, sorted_set_column,
+};
 pub use postings::{
     FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsReader, TermInfo,
 };

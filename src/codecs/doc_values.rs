@@ -36,6 +36,16 @@ pub enum DocValuesColumn {
         /// One ordinal per document, or `-1` for a missing value.
         ordinals: Vec<i32>,
     },
+    /// One or more numeric values per document, ascending.
+    SortedNumeric(Vec<Vec<i64>>),
+    /// One or more sorted terms per document, stored as a dictionary and
+    /// per-document ordinal lists.
+    SortedSet {
+        /// Every distinct value, sorted ascending.
+        dictionary: Vec<String>,
+        /// One sorted list of ordinals per document.
+        ordinals: Vec<Vec<i32>>,
+    },
 }
 
 impl DocValuesColumn {
@@ -45,6 +55,8 @@ impl DocValuesColumn {
             DocValuesColumn::Numeric(_) => 1,
             DocValuesColumn::Binary(_) => 2,
             DocValuesColumn::Sorted { .. } => 3,
+            DocValuesColumn::SortedNumeric(_) => 4,
+            DocValuesColumn::SortedSet { .. } => 5,
         }
     }
 
@@ -54,6 +66,8 @@ impl DocValuesColumn {
             DocValuesColumn::Numeric(values) => values.len(),
             DocValuesColumn::Binary(values) => values.len(),
             DocValuesColumn::Sorted { ordinals, .. } => ordinals.len(),
+            DocValuesColumn::SortedNumeric(values) => values.len(),
+            DocValuesColumn::SortedSet { ordinals, .. } => ordinals.len(),
         }
     }
 
@@ -84,6 +98,31 @@ impl DocValuesColumn {
                 out.write_vint(ordinals.len() as i32)?;
                 for ordinal in ordinals {
                     out.write_zint(*ordinal)?;
+                }
+            }
+            DocValuesColumn::SortedNumeric(values) => {
+                out.write_vint(values.len() as i32)?;
+                for doc in values {
+                    out.write_vint(doc.len() as i32)?;
+                    for value in doc {
+                        out.write_long(*value)?;
+                    }
+                }
+            }
+            DocValuesColumn::SortedSet {
+                dictionary,
+                ordinals,
+            } => {
+                out.write_vint(dictionary.len() as i32)?;
+                for term in dictionary {
+                    out.write_string(term)?;
+                }
+                out.write_vint(ordinals.len() as i32)?;
+                for doc in ordinals {
+                    out.write_vint(doc.len() as i32)?;
+                    for ordinal in doc {
+                        out.write_zint(*ordinal)?;
+                    }
                 }
             }
         }
@@ -124,6 +163,40 @@ impl DocValuesColumn {
                     ordinals.push(input.read_zint()?);
                 }
                 Ok(DocValuesColumn::Sorted {
+                    dictionary,
+                    ordinals,
+                })
+            }
+            4 => {
+                let count = read_count(input, "sorted numeric doc values")?;
+                let mut values = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let inner = read_count(input, "sorted numeric doc values per doc")?;
+                    let mut doc = Vec::with_capacity(inner as usize);
+                    for _ in 0..inner {
+                        doc.push(input.read_long()?);
+                    }
+                    values.push(doc);
+                }
+                Ok(DocValuesColumn::SortedNumeric(values))
+            }
+            5 => {
+                let dict_size = read_count(input, "sorted set doc values dictionary")?;
+                let mut dictionary = Vec::with_capacity(dict_size as usize);
+                for _ in 0..dict_size {
+                    dictionary.push(input.read_string()?);
+                }
+                let count = read_count(input, "sorted set doc values ordinals")?;
+                let mut ordinals = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let inner = read_count(input, "sorted set doc values per doc")?;
+                    let mut doc = Vec::with_capacity(inner as usize);
+                    for _ in 0..inner {
+                        doc.push(input.read_zint()?);
+                    }
+                    ordinals.push(doc);
+                }
+                Ok(DocValuesColumn::SortedSet {
                     dictionary,
                     ordinals,
                 })
@@ -171,6 +244,35 @@ fn read_count(input: &mut dyn DataInput, what: &str) -> Result<i32> {
         return Err(Error::corrupt(format!("negative {what} count: {count}")));
     }
     Ok(count)
+}
+
+/// Builds a sorted-set column from one value list per document.
+///
+/// Values within each document are de-duplicated and sorted by ordinal.
+pub fn sorted_set_column(values: Vec<Vec<String>>) -> DocValuesColumn {
+    let dictionary: BTreeSet<String> = values.iter().flatten().cloned().collect();
+    let dictionary: Vec<String> = dictionary.into_iter().collect();
+    let ordinals = values
+        .into_iter()
+        .map(|doc| {
+            let mut ordinals: Vec<i32> = doc
+                .into_iter()
+                .filter_map(|value| {
+                    dictionary
+                        .binary_search(&value)
+                        .ok()
+                        .map(|ordinal| ordinal as i32)
+                })
+                .collect();
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            ordinals
+        })
+        .collect();
+    DocValuesColumn::SortedSet {
+        dictionary,
+        ordinals,
+    }
 }
 
 /// Builds a sorted column from one optional value per document.
@@ -221,6 +323,18 @@ mod tests {
                 None,
                 Some("a".to_string()),
                 Some("b".to_string()),
+            ]),
+        );
+        columns.insert(
+            3,
+            DocValuesColumn::SortedNumeric(vec![vec![1, 2, 3], vec![], vec![-1]]),
+        );
+        columns.insert(
+            4,
+            sorted_set_column(vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec![],
+                vec!["b".to_string(), "b".to_string()],
             ]),
         );
         roundtrip(&columns);

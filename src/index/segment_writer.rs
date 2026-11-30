@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::codecs::{
     DocValuesColumn, FieldPostings, Posting, TermVector, TermVectorTerm, sorted_column,
+    sorted_set_column,
 };
 use crate::document::{Document, Field, FieldType};
 use crate::error::{Error, Result};
@@ -24,6 +25,8 @@ enum DocValuesBuffer {
     Numeric(Vec<i64>),
     Binary(Vec<Vec<u8>>),
     Sorted(Vec<Option<String>>),
+    SortedNumeric(Vec<Vec<i64>>),
+    SortedSet(Vec<Vec<String>>),
 }
 
 /// The immutable bundle of data extracted from a buffer, ready to be written.
@@ -218,6 +221,8 @@ impl SegmentWriter {
             .or_insert_with(|| match doc_values_type {
                 DocValuesType::Binary => DocValuesBuffer::Binary(Vec::new()),
                 DocValuesType::Sorted => DocValuesBuffer::Sorted(Vec::new()),
+                DocValuesType::SortedNumeric => DocValuesBuffer::SortedNumeric(Vec::new()),
+                DocValuesType::SortedSet => DocValuesBuffer::SortedSet(Vec::new()),
                 _ => DocValuesBuffer::Numeric(Vec::new()),
             });
 
@@ -240,6 +245,21 @@ impl SegmentWriter {
             (DocValuesBuffer::Sorted(values), DocValuesType::Sorted) => {
                 values.resize(doc + 1, None);
                 values[doc] = Some(field.value().to_string());
+            }
+            (DocValuesBuffer::SortedNumeric(values), DocValuesType::SortedNumeric) => {
+                let parsed = field.value().parse::<i64>().map_err(|_| {
+                    Error::illegal_argument(format!(
+                        "sorted numeric doc values field \"{}\" has non-numeric value \"{}\"",
+                        field.name(),
+                        field.value()
+                    ))
+                })?;
+                values.resize(doc + 1, Vec::new());
+                values[doc].push(parsed);
+            }
+            (DocValuesBuffer::SortedSet(values), DocValuesType::SortedSet) => {
+                values.resize(doc + 1, Vec::new());
+                values[doc].push(field.value().to_string());
             }
             _ => {
                 return Err(Error::illegal_argument(format!(
@@ -317,6 +337,17 @@ impl SegmentWriter {
                     DocValuesBuffer::Sorted(mut values) => {
                         values.resize(max_doc as usize, None);
                         sorted_column(values)
+                    }
+                    DocValuesBuffer::SortedNumeric(mut values) => {
+                        values.resize(max_doc as usize, Vec::new());
+                        for doc in &mut values {
+                            doc.sort_unstable();
+                        }
+                        DocValuesColumn::SortedNumeric(values)
+                    }
+                    DocValuesBuffer::SortedSet(mut values) => {
+                        values.resize(max_doc as usize, Vec::new());
+                        sorted_set_column(values)
                     }
                 };
                 (field_number, column)

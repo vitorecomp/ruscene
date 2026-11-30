@@ -513,6 +513,39 @@ impl IndexReader {
         }
     }
 
+    /// The sorted numeric doc values of a live document's field, ascending.
+    pub fn sorted_numeric_doc_values(&self, doc_id: i32, field: &str) -> Vec<i64> {
+        match self.doc_value_column(doc_id, field) {
+            Some((DocValuesColumn::SortedNumeric(values), local)) => {
+                values.get(local).cloned().unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The sorted set doc values of a live document's field, ascending.
+    pub fn sorted_set_doc_values(&self, doc_id: i32, field: &str) -> Vec<&str> {
+        match self.doc_value_column(doc_id, field) {
+            Some((
+                DocValuesColumn::SortedSet {
+                    dictionary,
+                    ordinals,
+                },
+                local,
+            )) => ordinals
+                .get(local)
+                .map(|ordinals| {
+                    ordinals
+                        .iter()
+                        .filter_map(|&ordinal| usize::try_from(ordinal).ok())
+                        .filter_map(|ordinal| dictionary.get(ordinal).map(String::as_str))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The doc values column of a live document's field, with its local id.
     fn doc_value_column(&self, doc_id: i32, field: &str) -> Option<(&DocValuesColumn, usize)> {
         let segment = self.segment_for(doc_id)?;

@@ -76,6 +76,28 @@ impl Field {
         )
     }
 
+    /// Creates a sorted numeric doc values field.
+    ///
+    /// Add several fields with the same name to give a document multiple values.
+    pub fn sorted_numeric(name: impl Into<String>, value: i64) -> Self {
+        Field::with_type(
+            name,
+            value.to_string(),
+            FieldType::new().set_doc_values_type(DocValuesType::SortedNumeric),
+        )
+    }
+
+    /// Creates a sorted set doc values field.
+    ///
+    /// Add several fields with the same name to give a document multiple values.
+    pub fn sorted_set(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(
+            name,
+            value,
+            FieldType::new().set_doc_values_type(DocValuesType::SortedSet),
+        )
+    }
+
     /// Creates a field with an explicit [`FieldType`].
     pub fn with_type(
         name: impl Into<String>,
