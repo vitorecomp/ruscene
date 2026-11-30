@@ -24,7 +24,7 @@ pub use field_infos::{
 };
 pub use index_config::IndexWriterConfig;
 pub use index_reader::IndexReader;
-pub use index_writer::IndexWriter;
+pub use index_writer::{IndexWriter, WRITE_LOCK_NAME};
 pub use merge::merge_segments;
 pub use merge_policy::{LogMergePolicy, MergePolicy, NoMergePolicy, TieredMergePolicy};
 pub use segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION, SegmentInfo};

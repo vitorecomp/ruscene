@@ -10,7 +10,8 @@ use std::sync::{Arc, RwLock};
 use crate::error::{Error, Result};
 
 use super::directory::next_temp_name;
-use super::{DataInput, DataOutput, Directory, IOContext, IndexInput, IndexOutput};
+use super::lock::{LockRegistry, acquire_in_memory_lock};
+use super::{DataInput, DataOutput, Directory, IOContext, IndexInput, IndexOutput, Lock};
 
 type FileMap = Arc<RwLock<BTreeMap<String, Arc<Vec<u8>>>>>;
 
@@ -18,6 +19,7 @@ type FileMap = Arc<RwLock<BTreeMap<String, Arc<Vec<u8>>>>>;
 #[derive(Clone, Debug, Default)]
 pub struct RamDirectory {
     files: FileMap,
+    locks: LockRegistry,
 }
 
 impl RamDirectory {
@@ -108,6 +110,10 @@ impl Directory for RamDirectory {
 
     fn sync_meta_data(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn obtain_lock(&self, name: &str) -> Result<Box<dyn Lock>> {
+        acquire_in_memory_lock(&self.locks, name)
     }
 }
 

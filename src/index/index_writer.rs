@@ -16,7 +16,7 @@ use crate::codecs::{
 };
 use crate::document::Document;
 use crate::error::Result;
-use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexOutput};
+use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexOutput, Lock};
 use crate::util::constants::{ID_LENGTH, Version};
 use crate::util::string_helper::random_id;
 
@@ -29,6 +29,9 @@ use super::segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION};
 use super::segment_infos::{SegmentInfos, read_latest};
 use super::{IndexReader, SegmentData, SegmentInfo, SegmentWriter};
 
+/// The conventional name of the exclusive lock an [`IndexWriter`] holds.
+pub const WRITE_LOCK_NAME: &str = "write.lock";
+
 /// Adds documents to an index and makes them searchable on commit.
 pub struct IndexWriter {
     /// The configuration this writer was created with.
@@ -40,10 +43,13 @@ pub struct IndexWriter {
     commit_data: BTreeMap<String, String>,
     merge_policy: Box<dyn MergePolicy>,
     merging: bool,
+    lock: Option<Box<dyn Lock>>,
 }
 
 impl IndexWriter {
-    /// Creates a writer that stores its index in `directory`.
+    /// Creates a writer that stores its index in `directory`, without locking.
+    ///
+    /// Use [`IndexWriter::create`] to obtain the `write.lock` first.
     pub fn new(config: IndexWriterConfig, directory: Box<dyn Directory>) -> Self {
         let buffer = SegmentWriter::with_analyzer(config.analyzer.clone());
         let merge_policy = config.merge_policy.clone();
@@ -55,7 +61,28 @@ impl IndexWriter {
             commit_data: BTreeMap::new(),
             merge_policy,
             merging: false,
+            lock: None,
         }
+    }
+
+    /// Creates a writer that obtains the `write.lock` against other writers.
+    ///
+    /// Fails when another writer already holds the lock. The lock is released
+    /// by [`close`](IndexWriter::close), [`rollback`](IndexWriter::rollback) or
+    /// dropping the writer.
+    pub fn create(config: IndexWriterConfig, directory: Box<dyn Directory>) -> Result<IndexWriter> {
+        let lock = directory.obtain_lock(WRITE_LOCK_NAME)?;
+        let mut writer = IndexWriter::new(config, directory);
+        writer.lock = Some(lock);
+        Ok(writer)
+    }
+
+    /// Releases the writer lock, if it holds one.
+    fn release_lock(&mut self) -> Result<()> {
+        if let Some(lock) = self.lock.take() {
+            lock.close()?;
+        }
+        Ok(())
     }
 
     /// Replaces the merge policy consulted after each commit.
@@ -286,9 +313,10 @@ impl IndexWriter {
         Ok(())
     }
 
-    /// Commits outstanding changes and releases the directory.
+    /// Commits outstanding changes, releases the lock and the directory.
     pub fn close(&mut self) -> Result<()> {
         self.commit()?;
+        self.release_lock()?;
         self.directory.close()
     }
 
@@ -298,9 +326,12 @@ impl IndexWriter {
     }
 
     /// Discards buffered documents and pending deletions without committing.
+    ///
+    /// This also releases the writer lock, as Lucene's `rollback` does.
     pub fn rollback(&mut self) {
         self.buffer = SegmentWriter::with_analyzer(self.config.analyzer.clone());
         self.pending_deletes.clear();
+        let _ = self.release_lock();
     }
 
     /// Rewrites a segment's live docs and `.si` after new deletions.
@@ -454,6 +485,13 @@ impl IndexWriter {
             id,
             |out| live_docs::write(out, live),
         )
+    }
+}
+
+impl Drop for IndexWriter {
+    fn drop(&mut self) {
+        // Best effort: release the lock if `close` or `rollback` was skipped.
+        let _ = self.release_lock();
     }
 }
 

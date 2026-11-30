@@ -14,6 +14,7 @@ pub mod fs_directory;
 pub mod index_input;
 pub mod index_output;
 pub mod io_context;
+pub mod lock;
 pub mod ram_directory;
 
 pub use byte_array_data::{ByteArrayDataInput, ByteArrayDataOutput};
@@ -25,4 +26,5 @@ pub use fs_directory::FsDirectory;
 pub use index_input::IndexInput;
 pub use index_output::IndexOutput;
 pub use io_context::IOContext;
+pub use lock::{FsLock, Lock, NoLock};
 pub use ram_directory::RamDirectory;

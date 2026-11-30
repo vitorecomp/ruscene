@@ -117,3 +117,30 @@ fn packed_ints_survive_a_store_roundtrip() {
         assert_eq!(reader.get(i), expected);
     }
 }
+
+#[test]
+fn locks_are_exclusive_per_directory() {
+    let directory = RamDirectory::new();
+    let lock = directory.obtain_lock("write.lock").unwrap();
+    lock.ensure_valid().unwrap();
+    assert!(directory.obtain_lock("write.lock").is_err());
+    lock.close().unwrap();
+    // Released, so a new lock can be taken.
+    let second = directory.obtain_lock("write.lock").unwrap();
+    assert!(second.ensure_valid().is_ok());
+}
+
+#[test]
+fn fs_locks_create_and_remove_a_lock_file() {
+    let root = temp_directory();
+    let directory = FsDirectory::open(&root).unwrap();
+    let lock = directory.obtain_lock("write.lock").unwrap();
+    assert!(root.join("write.lock").is_file());
+    assert!(directory.obtain_lock("write.lock").is_err());
+
+    lock.close().unwrap();
+    assert!(!root.join("write.lock").exists());
+    assert!(directory.obtain_lock("write.lock").is_ok());
+    drop(directory);
+    fs::remove_dir_all(&root).unwrap();
+}

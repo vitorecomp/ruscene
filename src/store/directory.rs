@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::Result;
 
+use super::lock::{Lock, NoLock};
 use super::{IOContext, IndexInput, IndexOutput};
 
 /// Builds a process-unique temporary file name.
@@ -65,6 +66,16 @@ pub trait Directory: fmt::Debug + Send + Sync {
 
     /// Forces directory metadata to stable storage.
     fn sync_meta_data(&self) -> Result<()>;
+
+    /// Obtains an exclusive lock named `name`.
+    ///
+    /// The default returns a no-op lock; the filesystem and RAM directories
+    /// override this with real mutual exclusion. Callers release the lock by
+    /// dropping it or calling [`Lock::close`].
+    fn obtain_lock(&self, name: &str) -> Result<Box<dyn Lock>> {
+        let _ = name;
+        Ok(Box::new(NoLock))
+    }
 
     /// Releases any resources held by the directory.
     fn close(&self) -> Result<()> {

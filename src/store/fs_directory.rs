@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 
 use super::directory::next_temp_name;
-use super::{DataInput, DataOutput, Directory, IOContext, IndexInput, IndexOutput};
+use super::lock::FsLock;
+use super::{DataInput, DataOutput, Directory, IOContext, IndexInput, IndexOutput, Lock};
 
 /// A [`Directory`] rooted at a directory on the local filesystem.
 #[derive(Debug)]
@@ -133,6 +134,18 @@ impl Directory for FsDirectory {
         match dir.sync_all() {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn obtain_lock(&self, name: &str) -> Result<Box<dyn Lock>> {
+        let path = self.file_path(name);
+        // `create_new` is atomic, so exactly one process wins the race.
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => Ok(Box::new(FsLock::new(path))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(
+                Error::illegal_argument(format!("lock already held: {name}")),
+            ),
             Err(err) => Err(err.into()),
         }
     }

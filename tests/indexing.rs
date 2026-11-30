@@ -806,3 +806,27 @@ fn merge_policy_triggers_automatic_merges_on_commit() {
     assert_eq!(reader.postings("body", "fox").unwrap(), vec![0]);
     assert_eq!(reader.postings("body", "brown").unwrap(), vec![0, 2]);
 }
+
+#[test]
+fn writer_create_takes_an_exclusive_lock() {
+    let directory = RamDirectory::new();
+    let mut writer =
+        IndexWriter::create(IndexWriterConfig::default(), Box::new(directory.clone())).unwrap();
+    add_document(&mut writer, "Doc", "quick brown fox", None);
+    writer.commit().unwrap();
+
+    // A second writer cannot take the lock while the first still holds it.
+    assert!(
+        IndexWriter::create(IndexWriterConfig::default(), Box::new(directory.clone())).is_err()
+    );
+
+    // Closing the first writer releases the lock.
+    writer.close().unwrap();
+    let mut second =
+        IndexWriter::create(IndexWriterConfig::default(), Box::new(directory.clone())).unwrap();
+    add_document(&mut second, "Doc 2", "lazy dog", None);
+    second.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 2);
+}
