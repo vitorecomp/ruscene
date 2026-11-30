@@ -4,9 +4,10 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
-    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery,
-    SpanTermQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    IntervalQuery, Intervals, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
+    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort,
+    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery,
+    TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -408,6 +409,83 @@ fn explain_unpacks_wrapper_queries() {
     assert!(boolean_explain.is_match());
     assert!(boolean_explain.to_string().contains("sum of:"));
     assert!(!searcher.explain(&boolean, 1).unwrap().is_match());
+}
+
+#[test]
+fn interval_query_composes_sources() {
+    let searcher = build_searcher();
+
+    // A single term.
+    let fox = IntervalQuery::new(Intervals::term("body", "fox"));
+    let mut docs = searcher.search(&fox, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // A phrase: "quick brown" only in Doc A.
+    let phrase = IntervalQuery::new(Intervals::phrase("body", vec!["quick", "brown"]));
+    assert_eq!(searcher.search(&phrase, 10).unwrap().doc_ids(), vec![0]);
+
+    // Ordered with slop 1 reaches Doc A's "quick brown fox" and Doc C.
+    let ordered = IntervalQuery::new(Intervals::ordered(
+        "body",
+        vec![
+            Intervals::term("body", "quick"),
+            Intervals::term("body", "fox"),
+        ],
+        1,
+    ));
+    let mut docs = searcher.search(&ordered, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // Fixed gap 0 requires adjacency.
+    let adjacent = IntervalQuery::new(Intervals::fixed_gap(
+        "body",
+        vec![
+            Intervals::term("body", "quick"),
+            Intervals::term("body", "brown"),
+        ],
+        0,
+    ));
+    assert_eq!(searcher.count(&adjacent).unwrap(), 1);
+}
+
+#[test]
+fn interval_or_and_not() {
+    let searcher = build_searcher();
+
+    let union = IntervalQuery::new(Intervals::or(vec![
+        Intervals::term("body", "fox"),
+        Intervals::term("body", "bear"),
+    ]));
+    let mut docs = searcher.search(&union, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2, 3]);
+
+    // Excluding "fox", which overlaps every "quick ... fox" interval, removes
+    // every include interval.
+    let quick_fox = || {
+        Intervals::ordered(
+            "body",
+            vec![
+                Intervals::term("body", "quick"),
+                Intervals::term("body", "fox"),
+            ],
+            1,
+        )
+    };
+    let excluded = IntervalQuery::new(Intervals::not(quick_fox(), Intervals::term("body", "fox")));
+    assert_eq!(searcher.count(&excluded).unwrap(), 0);
+
+    // A non-overlapping exclude (a single-term interval at a different position)
+    // leaves the include intervals in place.
+    let kept = IntervalQuery::new(Intervals::not(
+        Intervals::term("body", "brown"),
+        Intervals::term("body", "bear"),
+    ));
+    let mut docs = searcher.search(&kept, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
 }
 
 #[test]

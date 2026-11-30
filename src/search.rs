@@ -8,6 +8,7 @@ pub mod facet;
 pub mod function_score;
 pub mod highlighter;
 pub mod index_searcher;
+pub mod intervals;
 pub mod more_like_this;
 pub mod query;
 pub mod query_parser;
@@ -22,6 +23,7 @@ pub use facet::FacetCounts;
 pub use function_score::{FunctionScoreQuery, ScoreMode};
 pub use highlighter::Highlighter;
 pub use index_searcher::IndexSearcher;
+pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use more_like_this::MoreLikeThis;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
