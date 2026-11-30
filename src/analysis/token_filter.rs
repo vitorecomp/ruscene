@@ -946,6 +946,138 @@ impl TokenFilter for FingerprintFilter {
     }
 }
 
+/// Halfwidth katakana `U+FF65..=U+FF9D` mapped to their fullwidth forms.
+const HALFWIDTH_KATAKANA: [char; 57] = [
+    '\u{30FB}', '\u{30F2}', '\u{30A1}', '\u{30A3}', '\u{30A5}', '\u{30A7}', '\u{30A9}', '\u{30E3}',
+    '\u{30E5}', '\u{30E7}', '\u{30C3}', '\u{30FC}', '\u{30A2}', '\u{30A4}', '\u{30A6}', '\u{30A8}',
+    '\u{30AA}', '\u{30AB}', '\u{30AD}', '\u{30AF}', '\u{30B1}', '\u{30B3}', '\u{30B5}', '\u{30B7}',
+    '\u{30B9}', '\u{30BB}', '\u{30BD}', '\u{30BF}', '\u{30C1}', '\u{30C4}', '\u{30C6}', '\u{30C8}',
+    '\u{30CA}', '\u{30CB}', '\u{30CC}', '\u{30CD}', '\u{30CE}', '\u{30CF}', '\u{30D2}', '\u{30D5}',
+    '\u{30D8}', '\u{30DB}', '\u{30DE}', '\u{30DF}', '\u{30E0}', '\u{30E1}', '\u{30E2}', '\u{30E4}',
+    '\u{30E6}', '\u{30E8}', '\u{30E9}', '\u{30EA}', '\u{30EB}', '\u{30EC}', '\u{30ED}', '\u{30EF}',
+    '\u{30F3}',
+];
+
+/// Kana that gain a dakuten when followed by a voiced sound mark.
+const VOICED_KANA: [(char, char); 25] = [
+    ('\u{30A6}', '\u{30F4}'),
+    ('\u{30AB}', '\u{30AC}'),
+    ('\u{30AD}', '\u{30AE}'),
+    ('\u{30AF}', '\u{30B0}'),
+    ('\u{30B1}', '\u{30B2}'),
+    ('\u{30B3}', '\u{30B4}'),
+    ('\u{30B5}', '\u{30B6}'),
+    ('\u{30B7}', '\u{30B8}'),
+    ('\u{30B9}', '\u{30BA}'),
+    ('\u{30BB}', '\u{30BC}'),
+    ('\u{30BD}', '\u{30BE}'),
+    ('\u{30BF}', '\u{30C0}'),
+    ('\u{30C1}', '\u{30C2}'),
+    ('\u{30C4}', '\u{30C5}'),
+    ('\u{30C6}', '\u{30C7}'),
+    ('\u{30C8}', '\u{30C9}'),
+    ('\u{30CF}', '\u{30D0}'),
+    ('\u{30D2}', '\u{30D3}'),
+    ('\u{30D5}', '\u{30D6}'),
+    ('\u{30D8}', '\u{30D9}'),
+    ('\u{30DB}', '\u{30DC}'),
+    ('\u{30EF}', '\u{30F7}'),
+    ('\u{30F0}', '\u{30F8}'),
+    ('\u{30F1}', '\u{30F9}'),
+    ('\u{30F2}', '\u{30FA}'),
+];
+
+/// Kana that gain a handakuten when followed by a semi-voiced sound mark.
+const SEMI_VOICED_KANA: [(char, char); 5] = [
+    ('\u{30CF}', '\u{30D1}'),
+    ('\u{30D2}', '\u{30D4}'),
+    ('\u{30D5}', '\u{30D7}'),
+    ('\u{30D8}', '\u{30DA}'),
+    ('\u{30DB}', '\u{30DD}'),
+];
+
+/// Combines `base` with a halfwidth voiced (`U+FF9E`) or semi-voiced (`U+FF9F`)
+/// sound mark, or returns `None` when `base` has no such combined form.
+fn combine_kana(base: char, mark: char) -> Option<char> {
+    let table: &[(char, char)] = if mark == '\u{FF9E}' {
+        &VOICED_KANA
+    } else {
+        &SEMI_VOICED_KANA
+    };
+    table
+        .iter()
+        .find(|(kana, _)| *kana == base)
+        .map(|(_, combined)| *combined)
+}
+
+/// Applies half- and full-width normalization, keeping characters without a
+/// width variant unchanged.
+fn width_normalize(text: &str) -> String {
+    let mut output: Vec<char> = Vec::with_capacity(text.chars().count());
+    for ch in text.chars() {
+        match ch {
+            '\u{FF01}'..='\u{FF5E}' => {
+                // Fullwidth ASCII variants collapse back to ASCII.
+                output.push(char::from_u32(ch as u32 - 0xFEE0).expect("ASCII range"));
+            }
+            '\u{3000}' => output.push(' '),
+            '\u{FF65}'..='\u{FF9D}' => {
+                output.push(HALFWIDTH_KATAKANA[ch as usize - 0xFF65]);
+            }
+            '\u{FF9E}' | '\u{FF9F}' => {
+                if let Some(last) = output.last_mut()
+                    && let Some(combined) = combine_kana(*last, ch)
+                {
+                    *last = combined;
+                    continue;
+                }
+                // No kana to attach to: emit the standalone combining mark.
+                output.push(if ch == '\u{FF9E}' {
+                    '\u{3099}'
+                } else {
+                    '\u{309A}'
+                });
+            }
+            _ => output.push(ch),
+        }
+    }
+    output.into_iter().collect()
+}
+
+/// Normalizes halfwidth and fullwidth forms, Lucene's `CJKWidthFilter`.
+///
+/// Fullwidth ASCII (`U+FF01..=U+FF5E`) becomes halfwidth, the ideographic space
+/// (`U+3000`) becomes a regular space, and halfwidth katakana
+/// (`U+FF65..=U+FF9F`) becomes fullwidth. A halfwidth voiced sound mark combines
+/// with the kana before it (`ｶﾞ` -> `ガ`); when it cannot combine it falls back
+/// to the standalone combining mark (`U+3099`/`U+309A`). Offsets still index the
+/// original text, so they are preserved even when the term shrinks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CJKWidthFilter;
+
+impl CJKWidthFilter {
+    /// Creates the filter.
+    pub const fn new() -> Self {
+        CJKWidthFilter
+    }
+}
+
+impl TokenFilter for CJKWidthFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        tokens
+            .into_iter()
+            .map(|mut token| {
+                token.term = width_normalize(&token.term);
+                token
+            })
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,5 +1304,53 @@ mod tests {
 
         // No tokens, no fingerprint.
         assert!(FingerprintFilter::default().filter(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn cjk_width_filter_normalizes_widths() {
+        let filter = CJKWidthFilter::new();
+
+        // Fullwidth ASCII and the ideographic space become ASCII.
+        let tokens = filter.filter(vec![token("\u{FF21}\u{FF22}\u{3000}\u{FF23}", 0)]);
+        assert_eq!(tokens[0].term, "AB C");
+
+        // Standalone halfwidth katakana becomes fullwidth.
+        let tokens = filter.filter(vec![token("\u{FF76}\u{FF77}", 0)]);
+        assert_eq!(tokens[0].term, "\u{30AB}\u{30AD}");
+
+        // Unrelated text passes through unchanged.
+        let tokens = filter.filter(vec![token("hello", 0)]);
+        assert_eq!(tokens[0].term, "hello");
+    }
+
+    #[test]
+    fn cjk_width_filter_combines_voiced_marks() {
+        let filter = CJKWidthFilter::new();
+
+        // ｶﾞ -> ガ and ﾌﾟ -> プ.
+        let tokens = filter.filter(vec![token("\u{FF76}\u{FF9E}", 0)]);
+        assert_eq!(tokens[0].term, "\u{30AC}");
+        let tokens = filter.filter(vec![token("\u{FF8C}\u{FF9F}", 0)]);
+        assert_eq!(tokens[0].term, "\u{30D7}");
+
+        // A mark with nothing to combine with falls back to the standalone mark.
+        let tokens = filter.filter(vec![token("\u{FF9E}", 0)]);
+        assert_eq!(tokens[0].term, "\u{3099}");
+        let tokens = filter.filter(vec![token("a\u{FF9F}", 0)]);
+        assert_eq!(tokens[0].term, "a\u{309A}");
+    }
+
+    #[test]
+    fn cjk_width_filter_preserves_offsets_when_term_shrinks() {
+        let mut source = token("\u{FF76}\u{FF9E}", 2);
+        source.start_offset = 10;
+        source.end_offset = 12;
+        let tokens = CJKWidthFilter::new().filter(vec![source]);
+        // The term shrank from two chars to one, but the offsets still index the
+        // original text.
+        assert_eq!(tokens[0].term, "\u{30AC}");
+        assert_eq!(tokens[0].position, 2);
+        assert_eq!(tokens[0].start_offset, 10);
+        assert_eq!(tokens[0].end_offset, 12);
     }
 }
