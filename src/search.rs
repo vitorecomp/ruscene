@@ -22,8 +22,8 @@ pub use index_searcher::IndexSearcher;
 pub use more_like_this::MoreLikeThis;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
-    MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
+    PrefixQuery, Query, RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use similarity::{BM25Similarity, Similarity};

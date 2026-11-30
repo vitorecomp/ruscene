@@ -4,8 +4,8 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
-    MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    QueryParser, RegexpQuery, Sort, TermQuery, TermRangeQuery, WildcardQuery,
+    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
+    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -521,6 +521,31 @@ fn search_sorted_after_pages_by_field() {
         .search_sorted_after(&MatchAllDocsQuery, &cursor, 2, &sort)
         .unwrap();
     assert_eq!(second.doc_ids(), vec![0, 3]);
+}
+
+#[test]
+fn multi_phrase_query_accepts_alternatives_per_position() {
+    let searcher = build_searcher();
+
+    // "quick" followed by either "brown" or "fox".
+    let mut query = MultiPhraseQuery::new("body");
+    query.add(0, ["quick"]);
+    query.add(1, ["brown", "fox"]);
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // An empty alternative set at any position matches nothing.
+    let mut empty = MultiPhraseQuery::new("body");
+    empty.add(0, ["quick"]);
+    empty.add(1, Vec::<String>::new());
+    assert_eq!(searcher.count(&empty).unwrap(), 0);
+
+    // The chaining builder is equivalent to add().
+    let chained = MultiPhraseQuery::new("body")
+        .with_position(["quick"])
+        .with_position(["brown", "fox"]);
+    assert_eq!(searcher.count(&chained).unwrap(), 2);
 }
 
 #[test]

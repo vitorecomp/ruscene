@@ -298,6 +298,159 @@ fn phrase_matches(
     true
 }
 
+/// Matches an ordered sequence where each position accepts several terms.
+///
+/// Lucene's `MultiPhraseQuery`. Within one position the alternatives are
+/// interchangeable — for example the synonyms a synonym filter indexes at the
+/// same offset — while positions stay ordered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiPhraseQuery {
+    field: String,
+    positions: Vec<Vec<String>>,
+    slop: usize,
+}
+
+impl MultiPhraseQuery {
+    /// Creates an empty multi-phrase query over `field`.
+    pub fn new(field: impl Into<String>) -> Self {
+        MultiPhraseQuery {
+            field: field.into(),
+            positions: Vec::new(),
+            slop: 0,
+        }
+    }
+
+    /// Adds the alternatives accepted at ordinal `position`.
+    ///
+    /// Missing ordinals in between are filled with an empty alternative set,
+    /// which matches nothing.
+    pub fn add<V, S>(&mut self, position: usize, terms: V)
+    where
+        V: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if self.positions.len() <= position {
+            self.positions.resize(position + 1, Vec::new());
+        }
+        self.positions[position] = terms.into_iter().map(Into::into).collect();
+    }
+
+    /// Adds a position and returns the query, for chaining.
+    pub fn with_position<V, S>(mut self, terms: V) -> Self
+    where
+        V: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let position = self.positions.len();
+        self.add(position, terms);
+        self
+    }
+
+    /// Allows the positions to drift by up to `slop`.
+    pub fn with_slop(mut self, slop: usize) -> Self {
+        self.slop = slop;
+        self
+    }
+}
+
+impl Query for MultiPhraseQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        if self.positions.is_empty() || self.positions.iter().any(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let reader = searcher.reader();
+
+        let mut maps: Vec<BTreeMap<i32, Vec<i32>>> = Vec::with_capacity(self.positions.len());
+        let mut doc_freq = i64::MAX;
+        for terms in &self.positions {
+            let mut by_doc: BTreeMap<i32, BTreeSet<i32>> = BTreeMap::new();
+            let mut freq = 0i64;
+            for term in terms {
+                let postings = reader.postings_detailed(&self.field, term)?;
+                freq += postings.len() as i64;
+                for (doc, _, positions) in postings {
+                    by_doc.entry(doc).or_default().extend(positions);
+                }
+            }
+            doc_freq = doc_freq.min(freq);
+            maps.push(
+                by_doc
+                    .into_iter()
+                    .map(|(doc, positions)| (doc, positions.into_iter().collect()))
+                    .collect(),
+            );
+        }
+        if doc_freq == 0 {
+            return Ok(Vec::new());
+        }
+
+        let doc_count = i64::from(reader.max_doc());
+        let average_length = searcher.average_field_length(&self.field);
+
+        let mut results = Vec::new();
+        for (&doc, first_positions) in &maps[0] {
+            if !maps[1..].iter().all(|map| map.contains_key(&doc)) {
+                continue;
+            }
+            let mut phrase_freq = 0i32;
+            for &start in first_positions {
+                if multi_phrase_matches(&maps, doc, start, self.slop) {
+                    phrase_freq += 1;
+                }
+            }
+            if phrase_freq > 0 {
+                let length = searcher.field_length(doc, &self.field);
+                let score = searcher.similarity().score(
+                    phrase_freq as f32,
+                    length,
+                    average_length,
+                    doc_freq,
+                    doc_count,
+                );
+                results.push((doc, score));
+            }
+        }
+        results.sort_unstable_by_key(|&(doc, _)| doc);
+        Ok(results)
+    }
+
+    fn describe(&self) -> String {
+        let positions: Vec<String> = self.positions.iter().map(|terms| terms.join("|")).collect();
+        format!("{}:\"{}\"", self.field, positions.join(" "))
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.positions
+            .iter()
+            .flatten()
+            .map(|term| (self.field.clone(), term.clone()))
+            .collect()
+    }
+}
+
+/// Whether each position after the first fits within `slop` of `start`.
+fn multi_phrase_matches(
+    maps: &[BTreeMap<i32, Vec<i32>>],
+    doc: i32,
+    start: i32,
+    slop: usize,
+) -> bool {
+    let mut previous = start;
+    let mut cost = 0i32;
+    for (offset, map) in maps.iter().enumerate().skip(1) {
+        let expected = start + offset as i32;
+        let Some(next) = map[&doc].iter().copied().find(|&p| p > previous) else {
+            return false;
+        };
+        cost += (next - expected).max(0);
+        if cost as usize > slop {
+            return false;
+        }
+        previous = next;
+    }
+    true
+}
+
 /// How a boolean clause must, may, or must not match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occur {
