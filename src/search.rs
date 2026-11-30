@@ -7,6 +7,7 @@ pub mod explanation;
 pub mod facet;
 pub mod highlighter;
 pub mod index_searcher;
+pub mod more_like_this;
 pub mod query;
 pub mod query_parser;
 pub mod similarity;
@@ -17,6 +18,7 @@ pub use explanation::Explanation;
 pub use facet::FacetCounts;
 pub use highlighter::Highlighter;
 pub use index_searcher::IndexSearcher;
+pub use more_like_this::MoreLikeThis;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
     MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
