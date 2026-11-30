@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::index::IndexReader;
 
-use super::{BM25Similarity, Query, ScoreDoc, TopDocs};
+use super::{BM25Similarity, Query, ScoreDoc, Sort, TopDocs};
 
 /// Searches an [`IndexReader`] and ranks the results.
 pub struct IndexSearcher {
@@ -69,5 +69,24 @@ impl IndexSearcher {
     /// Runs `query` and returns only the total number of matches.
     pub fn count(&self, query: &dyn Query) -> Result<i64> {
         Ok(query.matches(self)?.len() as i64)
+    }
+
+    /// Runs `query`, ordering the hits by `sort` instead of by score.
+    ///
+    /// Scores are still computed, so [`SortField::Score`](super::SortField::Score)
+    /// can be mixed with doc values fields.
+    pub fn search_sorted(&self, query: &dyn Query, top_n: usize, sort: &Sort) -> Result<TopDocs> {
+        let hits = query.matches(self)?;
+        let total_hits = hits.len() as i64;
+        let mut score_docs: Vec<ScoreDoc> = hits
+            .into_iter()
+            .map(|(doc, score)| ScoreDoc { doc, score })
+            .collect();
+        score_docs.sort_by(|a, b| sort.compare(self, a, b));
+        score_docs.truncate(top_n);
+        Ok(TopDocs {
+            total_hits,
+            score_docs,
+        })
     }
 }

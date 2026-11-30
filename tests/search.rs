@@ -4,7 +4,7 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, FuzzyQuery, IndexSearcher, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery,
-    Query, QueryParser, TermQuery, TermRangeQuery, WildcardQuery,
+    Query, QueryParser, Sort, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -244,4 +244,54 @@ fn query_parser_supports_boolean_and_multiterm_syntax() {
     let mut docs = searcher.search(range.as_ref(), 10).unwrap().doc_ids();
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 2]);
+}
+
+#[test]
+fn search_can_sort_by_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for (title, price) in [("a", 30), ("b", 10), ("c", 20)] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::numeric("price", price));
+        document.add(Field::sorted("title", title));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Every document scores equally, so the default order ties by document id.
+    assert_eq!(
+        searcher.search(&MatchAllDocsQuery, 10).unwrap().doc_ids(),
+        vec![0, 1, 2]
+    );
+
+    let ascending = Sort::by_numeric("price");
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &ascending)
+            .unwrap()
+            .doc_ids(),
+        vec![1, 2, 0]
+    );
+
+    let descending = ascending.reversed();
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &descending)
+            .unwrap()
+            .doc_ids(),
+        vec![0, 2, 1]
+    );
+
+    let by_title = Sort::by_sorted("title");
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &by_title)
+            .unwrap()
+            .doc_ids(),
+        vec![0, 1, 2]
+    );
 }

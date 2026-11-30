@@ -7,6 +7,7 @@ pub mod index_searcher;
 pub mod query;
 pub mod query_parser;
 pub mod similarity;
+pub mod sort;
 pub mod top_docs;
 
 pub use index_searcher::IndexSearcher;
@@ -16,4 +17,5 @@ pub use query::{
 };
 pub use query_parser::QueryParser;
 pub use similarity::BM25Similarity;
+pub use sort::{Sort, SortField};
 pub use top_docs::{ScoreDoc, TopDocs};
