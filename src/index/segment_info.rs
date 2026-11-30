@@ -14,7 +14,7 @@ use crate::util::constants::{ID_LENGTH, Version};
 pub const SEGMENT_INFO_CODEC: &str = "RusceneSegmentInfo";
 
 /// On-disk version of the segment-info layout.
-pub const SEGMENT_INFO_VERSION: i32 = 1;
+pub const SEGMENT_INFO_VERSION: i32 = 2;
 
 /// Metadata for a single index segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub struct SegmentInfo {
     attributes: BTreeMap<String, String>,
     id: [u8; ID_LENGTH],
     version: Version,
+    del_gen: i64,
 }
 
 impl SegmentInfo {
@@ -42,6 +43,26 @@ impl SegmentInfo {
             attributes: BTreeMap::new(),
             id,
             version: Version::LATEST,
+            del_gen: -1,
+        }
+    }
+
+    /// The deletion generation: `-1` when nothing has been deleted.
+    pub fn del_gen(&self) -> i64 {
+        self.del_gen
+    }
+
+    /// Sets the deletion generation.
+    pub fn set_del_gen(&mut self, del_gen: i64) {
+        self.del_gen = del_gen;
+    }
+
+    /// The live docs file name, or `None` if no documents have been deleted.
+    pub fn live_docs_file(&self) -> Option<String> {
+        if self.del_gen < 0 {
+            None
+        } else {
+            Some(format!("{}_{}.liv", self.name, self.del_gen))
         }
     }
 
@@ -122,6 +143,7 @@ impl SegmentInfo {
         out.write_byte(self.use_compound_file as u8)?;
         out.write_bytes(&self.id)?;
         out.write_int(self.version.encode())?;
+        out.write_long(self.del_gen)?;
         out.write_set_of_strings(&self.files)?;
         out.write_map_of_strings(&self.attributes)
     }
@@ -134,6 +156,7 @@ impl SegmentInfo {
         let mut id = [0u8; ID_LENGTH];
         input.read_bytes(&mut id)?;
         let version = Version::decode(input.read_int()?);
+        let del_gen = input.read_long()?;
         let files = input.read_set_of_strings()?;
         let attributes = input.read_map_of_strings()?;
 
@@ -145,6 +168,7 @@ impl SegmentInfo {
             attributes,
             id,
             version,
+            del_gen,
         })
     }
 }

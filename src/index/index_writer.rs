@@ -3,13 +3,15 @@
 //! On [`commit`](IndexWriter::commit) the buffered documents are flushed as a
 //! new segment: its field infos (`.fnm`), postings (`.pst`), norms (`.nrm`),
 //! stored fields (`.stf`) and segment info (`.si`) are written, and a fresh
-//! `segments_N` commit point lists every live segment.
-//! [`IndexWriter::force_merge`] rewrites the whole index as a single segment.
+//! `segments_N` commit point lists every live segment. Deletions buffered with
+//! [`delete_documents`](IndexWriter::delete_documents) are applied as a live
+//! docs (`.liv`) bitmap, and [`force_merge`](IndexWriter::force_merge) rewrites
+//! the whole index as a single segment.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, norms, postings, stored_fields, write_footer,
+    POSTINGS_CODEC, POSTINGS_VERSION, live_docs, norms, postings, stored_fields, write_footer,
     write_index_header,
 };
 use crate::document::Document;
@@ -32,6 +34,7 @@ pub struct IndexWriter {
     /// The directory the index is written to.
     pub directory: Box<dyn Directory>,
     buffer: SegmentWriter,
+    pending_deletes: Vec<(String, String)>,
 }
 
 impl IndexWriter {
@@ -41,12 +44,22 @@ impl IndexWriter {
             config,
             directory,
             buffer: SegmentWriter::new(),
+            pending_deletes: Vec::new(),
         }
     }
 
     /// Buffers a document for indexing.
     pub fn add_document(&mut self, document: Document) -> Result<()> {
         self.buffer.add_document(&document)
+    }
+
+    /// Buffers deletion of every document containing `term` in `field`.
+    ///
+    /// Deletions take effect at the next [`commit`](IndexWriter::commit), and
+    /// apply to already-committed segments as well as buffered documents.
+    pub fn delete_documents(&mut self, field: &str, term: &str) {
+        self.pending_deletes
+            .push((field.to_string(), term.to_string()));
     }
 
     /// The number of documents buffered but not yet committed.
@@ -56,10 +69,13 @@ impl IndexWriter {
 
     /// Flushes buffered changes and makes them visible to readers.
     ///
-    /// When there is nothing buffered this is a no-op, except that an empty
-    /// commit is written if the index does not have one yet.
+    /// When there is nothing buffered and no deletions pending this is a no-op,
+    /// except that an empty commit is written if the index does not have one
+    /// yet.
     pub fn commit(&mut self) -> Result<()> {
-        if self.buffer.is_empty() {
+        let pending_deletes = std::mem::take(&mut self.pending_deletes);
+
+        if self.buffer.is_empty() && pending_deletes.is_empty() {
             if read_latest(&*self.directory)?.is_none() {
                 let mut infos = SegmentInfos::new();
                 infos.set_id(random_id());
@@ -68,34 +84,86 @@ impl IndexWriter {
             return Ok(());
         }
 
-        let mut infos = read_latest(&*self.directory)?.unwrap_or_default();
+        let infos = read_latest(&*self.directory)?.unwrap_or_default();
         let counter = infos.counter();
-        let name = format!("_{counter}");
 
-        let data = self.buffer.take()?;
-        let segment = self.write_segment(&name, &data)?;
+        // Apply pending deletes to the already-committed segments first, using
+        // a reader that still sees the previous commit.
+        let mut committed_segments = Vec::new();
+        if !pending_deletes.is_empty() && !infos.is_empty() {
+            let reader = IndexReader::open(self.directory.clone_box())?;
+            let ranges = reader.segment_ranges();
 
-        infos.add(segment)?;
-        infos.set_counter(counter + 1);
-        infos.set_generation(infos.generation() + 1);
-        infos.set_version(infos.version() + 1);
-        infos.set_id(random_id());
-        infos.write_commit(&*self.directory)
+            let mut matched = HashSet::new();
+            for (field, term) in &pending_deletes {
+                matched.extend(reader.postings(field, term)?);
+            }
+
+            for (index, old) in infos.segments().iter().enumerate() {
+                let (_, base, max_doc) = ranges[index];
+                let mut live = reader.segment_live_docs(index).unwrap_or(&[]).to_vec();
+                live.resize(max_doc as usize, true);
+
+                let mut changed = false;
+                for &doc in &matched {
+                    if doc >= base && doc < base + max_doc {
+                        let local = (doc - base) as usize;
+                        if live[local] {
+                            live[local] = false;
+                            changed = true;
+                        }
+                    }
+                }
+
+                if changed {
+                    committed_segments.push(self.rewrite_with_deletes(old, &live)?);
+                } else {
+                    committed_segments.push(old.clone());
+                }
+            }
+        } else {
+            committed_segments.extend(infos.segments().iter().cloned());
+        }
+
+        // Flush buffered documents as a new segment, applying deletes to it too.
+        let mut new_segment = None;
+        if !self.buffer.is_empty() {
+            let name = format!("_{counter}");
+            let data = self.buffer.take()?;
+            let live = if pending_deletes.is_empty() {
+                None
+            } else {
+                live_docs_for_data(&data, &pending_deletes)
+            };
+            new_segment = Some(self.write_segment(&name, &data, live.as_deref())?);
+        }
+
+        let mut new_infos = SegmentInfos::new();
+        new_infos.set_version(infos.version() + 1);
+        new_infos.set_counter(counter + 1);
+        new_infos.set_generation(infos.generation() + 1);
+        new_infos.set_id(random_id());
+        for segment in committed_segments {
+            new_infos.add(segment)?;
+        }
+        if let Some(segment) = new_segment {
+            new_infos.add(segment)?;
+        }
+        new_infos.write_commit(&*self.directory)
     }
 
     /// Merges every segment into a single one, discarding the originals.
     ///
     /// Buffered documents are committed first. If the index already has at most
-    /// one segment this is a no-op.
+    /// one segment this is a no-op. Deleted documents are dropped.
     pub fn force_merge(&mut self) -> Result<()> {
         self.commit()?;
 
         let previous = read_latest(&*self.directory)?.unwrap_or_default();
-        if previous.size() <= 1 {
+        let reader = IndexReader::open(self.directory.clone_box())?;
+        if previous.size() <= 1 && reader.num_docs() == reader.max_doc() {
             return Ok(());
         }
-
-        let reader = IndexReader::open(self.directory.clone_box())?;
         let data = merge_segments(&reader)?;
 
         let old_files: Vec<String> = previous
@@ -107,7 +175,7 @@ impl IndexWriter {
 
         let counter = previous.counter();
         let name = format!("_{counter}");
-        let segment = self.write_segment(&name, &data)?;
+        let segment = self.write_segment(&name, &data, None)?;
 
         let mut infos = SegmentInfos::new();
         infos.set_version(previous.version() + 1);
@@ -133,8 +201,40 @@ impl IndexWriter {
         self.directory.close()
     }
 
+    /// Rewrites a segment's live docs and `.si` after new deletions.
+    fn rewrite_with_deletes(&self, old: &SegmentInfo, live: &[bool]) -> Result<SegmentInfo> {
+        let mut segment = old.clone();
+        segment.set_del_gen(old.del_gen() + 1);
+
+        let live_file = segment
+            .live_docs_file()
+            .expect("del gen was just incremented to a non-negative value");
+        self.write_live_docs(&live_file, old.id(), live)?;
+
+        let mut files = old.files().clone();
+        files.insert(live_file);
+        segment.set_files(files);
+
+        let segment_info_file = format!("{}.si", old.name());
+        write_index_file(
+            &*self.directory,
+            &segment_info_file,
+            SEGMENT_INFO_CODEC,
+            SEGMENT_INFO_VERSION,
+            old.id(),
+            |out| segment.write(out),
+        )?;
+
+        Ok(segment)
+    }
+
     /// Writes one segment's files and returns its info.
-    fn write_segment(&self, name: &str, data: &SegmentData) -> Result<SegmentInfo> {
+    fn write_segment(
+        &self,
+        name: &str,
+        data: &SegmentData,
+        live: Option<&[bool]>,
+    ) -> Result<SegmentInfo> {
         let id: [u8; ID_LENGTH] = random_id();
         let mut segment = SegmentInfo::new(name.to_string(), data.max_doc, id);
         segment.set_version(Version::LATEST);
@@ -185,6 +285,13 @@ impl IndexWriter {
         )?;
         files.insert(stored_file);
 
+        if let Some(live) = live {
+            segment.set_del_gen(0);
+            let live_file = segment.live_docs_file().expect("del gen 0 has a file name");
+            self.write_live_docs(&live_file, &id, live)?;
+            files.insert(live_file);
+        }
+
         let segment_info_file = format!("{name}.si");
         files.insert(segment_info_file.clone());
         segment.set_files(files);
@@ -199,6 +306,49 @@ impl IndexWriter {
 
         Ok(segment)
     }
+
+    fn write_live_docs(&self, name: &str, id: &[u8; ID_LENGTH], live: &[bool]) -> Result<()> {
+        write_index_file(
+            &*self.directory,
+            name,
+            live_docs::LIVE_DOCS_CODEC,
+            live_docs::LIVE_DOCS_VERSION,
+            id,
+            |out| live_docs::write(out, live),
+        )
+    }
+}
+
+/// Computes the live docs for a buffered segment after applying `deletes`.
+///
+/// Returns `None` when no document is deleted.
+fn live_docs_for_data(data: &SegmentData, deletes: &[(String, String)]) -> Option<Vec<bool>> {
+    let mut deleted = HashSet::new();
+    for (field, term) in deletes {
+        let Some(info) = data.field_infos.field_info(field) else {
+            continue;
+        };
+        let number = info.number();
+        let Some(field_postings) = data
+            .postings
+            .iter()
+            .find(|field_postings| field_postings.field_number == number)
+        else {
+            continue;
+        };
+        if let Some(postings) = field_postings.terms.get(term) {
+            deleted.extend(postings.iter().map(|posting| posting.doc));
+        }
+    }
+
+    if deleted.is_empty() {
+        return None;
+    }
+    let mut live = vec![true; data.max_doc as usize];
+    for doc in deleted {
+        live[doc as usize] = false;
+    }
+    Some(live)
 }
 
 /// Writes `body` behind a codec header and CRC footer into `name`.

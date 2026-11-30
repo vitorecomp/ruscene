@@ -7,6 +7,7 @@
 
 pub mod codec;
 pub mod codec_util;
+pub mod live_docs;
 pub mod norms;
 pub mod postings;
 pub mod stored_fields;

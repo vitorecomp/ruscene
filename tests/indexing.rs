@@ -3,6 +3,7 @@
 
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
+use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
 use ruscene::store::{Directory, IOContext, RamDirectory};
 
 fn add_document(writer: &mut IndexWriter, title: &str, body: &str, tag: Option<&str>) {
@@ -166,6 +167,84 @@ fn force_merge_remaps_field_numbers_by_name() {
     assert_eq!(reader.postings("body", "alpha").unwrap(), vec![0]);
     assert_eq!(reader.postings("body", "beta").unwrap(), vec![1]);
     assert_eq!(reader.postings("tag", "rust").unwrap(), vec![1]);
+}
+
+#[test]
+fn delete_documents_hides_matching_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    add_document(&mut writer, "Two", "beta gamma", None);
+    add_document(&mut writer, "Three", "gamma delta", None);
+    writer.commit().unwrap();
+
+    writer.delete_documents("body", "gamma");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.max_doc(), 3);
+    assert_eq!(reader.num_docs(), 1);
+    assert!(!reader.is_deleted(0));
+    assert!(reader.is_deleted(1) && reader.is_deleted(2));
+
+    // Deleted documents vanish from postings, stored fields and search.
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "gamma").unwrap(), vec![]);
+    assert_eq!(reader.stored_field(1, "title"), None);
+
+    let searcher = IndexSearcher::new(reader);
+    assert_eq!(
+        searcher.search(&MatchAllDocsQuery, 10).unwrap().doc_ids(),
+        vec![0]
+    );
+    assert_eq!(
+        searcher
+            .search(&TermQuery::new("body", "beta"), 10)
+            .unwrap()
+            .doc_ids(),
+        vec![0]
+    );
+}
+
+#[test]
+fn delete_applies_to_uncommitted_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    add_document(&mut writer, "Two", "beta gamma", None);
+    writer.delete_documents("body", "alpha");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 1);
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![1]);
+    assert_eq!(reader.stored_field(0, "title"), None);
+    assert_eq!(reader.stored_field(1, "title"), Some("Two"));
+}
+
+#[test]
+fn force_merge_drops_deleted_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    add_document(&mut writer, "Two", "beta gamma", None);
+    add_document(&mut writer, "Three", "gamma delta", None);
+    writer.commit().unwrap();
+
+    writer.delete_documents("body", "gamma");
+    writer.commit().unwrap();
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    // Deleted documents are compacted away entirely.
+    assert_eq!(reader.max_doc(), 1);
+    assert_eq!(reader.num_docs(), 1);
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![0]);
+    assert_eq!(reader.stored_field(0, "title"), Some("One"));
 }
 
 #[test]

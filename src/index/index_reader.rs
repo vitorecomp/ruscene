@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, check_footer, check_index_header, norms,
-    stored_fields,
+    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, check_footer, check_index_header, live_docs,
+    norms, stored_fields,
 };
 use crate::error::Result;
 use crate::store::{ChecksumIndexInput, Directory, IOContext};
@@ -24,6 +24,7 @@ struct SegmentReader {
     postings: PostingsReader,
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
+    live: Vec<bool>,
     doc_base: i32,
 }
 
@@ -98,18 +99,53 @@ impl SegmentReader {
             PostingsReader::open(Box::new(input))?
         };
 
+        let live = match info.live_docs_file() {
+            Some(file) => {
+                let mut input =
+                    ChecksumIndexInput::new(directory.open_input(&file, IOContext::DEFAULT)?);
+                check_index_header(
+                    &mut input,
+                    live_docs::LIVE_DOCS_CODEC,
+                    live_docs::LIVE_DOCS_VERSION,
+                    live_docs::LIVE_DOCS_VERSION,
+                    id,
+                    "",
+                )?;
+                let live = live_docs::read(&mut input)?;
+                check_footer(&mut input)?;
+                if live.len() != info.max_doc() as usize {
+                    return Err(crate::error::Error::corrupt(format!(
+                        "live docs length {} does not match maxDoc {}",
+                        live.len(),
+                        info.max_doc()
+                    )));
+                }
+                live
+            }
+            None => vec![true; info.max_doc() as usize],
+        };
+
         Ok(SegmentReader {
             info: info.clone(),
             field_infos,
             postings,
             stored,
             norms,
+            live,
             doc_base,
         })
     }
 
     fn max_doc(&self) -> i32 {
         self.info.max_doc()
+    }
+
+    fn is_live(&self, local: usize) -> bool {
+        self.live.get(local).copied().unwrap_or(false)
+    }
+
+    fn num_live(&self) -> i32 {
+        self.live.iter().filter(|&&alive| alive).count() as i32
     }
 
     fn contains(&self, doc_id: i32) -> bool {
@@ -153,14 +189,54 @@ impl IndexReader {
         self.segments.len()
     }
 
-    /// The number of documents in the index.
+    /// The total number of documents in the index, including deleted ones.
     pub fn max_doc(&self) -> i32 {
         self.segments.iter().map(SegmentReader::max_doc).sum()
     }
 
-    /// The number of documents in the index.
+    /// The number of live (not deleted) documents in the index.
     pub fn num_docs(&self) -> i32 {
-        self.max_doc()
+        self.segments.iter().map(SegmentReader::num_live).sum()
+    }
+
+    /// Whether a document has been deleted.
+    pub fn is_deleted(&self, doc_id: i32) -> bool {
+        match self.segment_for(doc_id) {
+            Some(segment) => !segment.is_live((doc_id - segment.doc_base) as usize),
+            None => true,
+        }
+    }
+
+    /// A global live-docs bitmap, one entry per document up to [`max_doc`].
+    ///
+    /// [`max_doc`]: IndexReader::max_doc
+    pub fn live_docs(&self) -> Vec<bool> {
+        let mut live = Vec::with_capacity(self.max_doc() as usize);
+        for segment in &self.segments {
+            live.extend_from_slice(&segment.live);
+        }
+        live
+    }
+
+    /// `(segment name, first global doc id, document count)` for each segment.
+    pub fn segment_ranges(&self) -> Vec<(String, i32, i32)> {
+        self.segments
+            .iter()
+            .map(|segment| {
+                (
+                    segment.info.name().to_string(),
+                    segment.doc_base,
+                    segment.info.max_doc(),
+                )
+            })
+            .collect()
+    }
+
+    /// The live-docs bitmap of segment `index`, if it exists.
+    pub fn segment_live_docs(&self, index: usize) -> Option<&[bool]> {
+        self.segments
+            .get(index)
+            .map(|segment| segment.live.as_slice())
     }
 
     /// The field infos of the first segment, if any.
@@ -205,10 +281,13 @@ impl IndexReader {
             .find(|segment| segment.contains(doc_id))
     }
 
-    /// The stored fields of a document, in insertion order.
+    /// The stored fields of a live document, in insertion order.
     pub fn document(&self, doc_id: i32) -> Option<&[(String, String)]> {
         let segment = self.segment_for(doc_id)?;
         let local = (doc_id - segment.doc_base) as usize;
+        if !segment.is_live(local) {
+            return None;
+        }
         segment.stored.get(local).map(Vec::as_slice)
     }
 
@@ -232,6 +311,7 @@ impl IndexReader {
                 docs.extend(
                     postings
                         .iter()
+                        .filter(|posting| segment.is_live(posting.doc as usize))
                         .map(|posting| segment.doc_base + posting.doc),
                 );
             }
@@ -252,6 +332,7 @@ impl IndexReader {
                 entries.extend(
                     postings
                         .iter()
+                        .filter(|posting| segment.is_live(posting.doc as usize))
                         .map(|posting| (segment.doc_base + posting.doc, posting.freq)),
                 );
             }
@@ -270,11 +351,13 @@ impl IndexReader {
             let number = info.number();
             if let Some(postings) = segment.postings.postings(number, term)? {
                 for posting in postings {
-                    entries.push((
-                        segment.doc_base + posting.doc,
-                        posting.freq,
-                        posting.positions,
-                    ));
+                    if segment.is_live(posting.doc as usize) {
+                        entries.push((
+                            segment.doc_base + posting.doc,
+                            posting.freq,
+                            posting.positions,
+                        ));
+                    }
                 }
             }
         }
@@ -313,11 +396,14 @@ impl IndexReader {
         total
     }
 
-    /// The stored norm byte for a document's field, if the field has norms.
+    /// The stored norm byte for a live document's field, if the field has norms.
     pub fn norms(&self, doc_id: i32, field: &str) -> Option<u8> {
         let segment = self.segment_for(doc_id)?;
         let number = segment.field_infos.field_info(field)?.number();
         let local = (doc_id - segment.doc_base) as usize;
+        if !segment.is_live(local) {
+            return None;
+        }
         segment
             .norms
             .get(&number)

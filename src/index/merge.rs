@@ -2,8 +2,8 @@
 //!
 //! This port merges at the posting level: it reads each field's term dictionary
 //! and postings from an [`IndexReader`] and rebuilds a single [`SegmentData`].
-//! Document ids are preserved (the merged segment contains every input document
-//! in the same global order), so no remapping is needed.
+//! Deleted documents are dropped, so the merged segment is compact: document ids
+//! are remapped to a dense, live-only range.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +15,17 @@ use super::{FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData};
 /// Reads every segment in `reader` and produces the data for one merged segment.
 pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
     let max_doc = reader.max_doc();
+
+    // Map every live document to a dense id, dropping deleted ones.
+    let mut doc_map = vec![-1i32; max_doc as usize];
+    let mut merged_max_doc = 0i32;
+    for doc in 0..max_doc {
+        if !reader.is_deleted(doc) {
+            doc_map[doc as usize] = merged_max_doc;
+            merged_max_doc += 1;
+        }
+    }
+
     let names = reader.field_names();
 
     // Re-number the union of fields under one fresh, stable numbering.
@@ -48,10 +59,13 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
                 let list = reader
                     .postings_detailed(name, &term)?
                     .into_iter()
-                    .map(|(doc, freq, positions)| Posting {
-                        doc,
-                        freq,
-                        positions,
+                    .filter_map(|(doc, freq, positions)| {
+                        let merged = doc_map[doc as usize];
+                        (merged >= 0).then_some(Posting {
+                            doc: merged,
+                            freq,
+                            positions,
+                        })
                     })
                     .collect();
                 terms.insert(term, list);
@@ -64,10 +78,13 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         }
 
         if info.has_norms() {
-            let mut bytes = vec![0u8; max_doc as usize];
-            for (doc, byte) in bytes.iter_mut().enumerate() {
-                if let Some(norm) = reader.norms(doc as i32, name) {
-                    *byte = norm;
+            let mut bytes = vec![0u8; merged_max_doc as usize];
+            for doc in 0..max_doc {
+                let merged = doc_map[doc as usize];
+                if merged >= 0
+                    && let Some(norm) = reader.norms(doc, name)
+                {
+                    bytes[merged as usize] = norm;
                 }
             }
             norms.insert(number, bytes);
@@ -75,6 +92,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
     }
 
     let stored = (0..max_doc)
+        .filter(|&doc| doc_map[doc as usize] >= 0)
         .map(|doc| {
             reader
                 .document(doc)
@@ -88,6 +106,6 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         postings,
         stored,
         norms,
-        max_doc,
+        max_doc: merged_max_doc,
     })
 }

@@ -283,8 +283,13 @@ pub struct MatchAllDocsQuery;
 
 impl Query for MatchAllDocsQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        Ok((0..searcher.reader().max_doc())
-            .map(|doc| (doc, 1.0))
+        Ok(searcher
+            .reader()
+            .live_docs()
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, alive)| alive)
+            .map(|(doc, _)| (doc as i32, 1.0))
             .collect())
     }
 
