@@ -7,6 +7,8 @@
 //! [`outputs`] holds the output algebra ([`Outputs`] plus the two concrete
 //! outputs Lucene uses); the transducer itself builds on it.
 
+pub mod core;
 pub mod outputs;
 
+pub use core::{Fst, FstCompiler};
 pub use outputs::{ByteSequenceOutputs, Outputs, PositiveIntOutputs};
