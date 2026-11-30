@@ -25,7 +25,7 @@ pub struct Token {
     /// Byte offset one past the term's last character.
     pub end_offset: usize,
     /// How many positions this token spans; `1` except for multi-token graphs
-    /// such as shingles and synonyms (Lucene's `PositionLengthAttribute`).
+    /// such as shingles and common grams (Lucene's `PositionLengthAttribute`).
     pub position_length: i32,
     /// An optional single-payload byte sequence (Lucene's `PayloadAttribute`).
     pub payload: Option<BytesRef>,
@@ -64,7 +64,11 @@ impl Token {
     }
 
     /// Sets the position length (how many positions the token spans).
+    ///
+    /// Lucene requires at least `1`; a smaller value would corrupt phrase
+    /// matching, so it is only checked in debug builds.
     pub fn with_position_length(mut self, position_length: i32) -> Self {
+        debug_assert!(position_length >= 1, "position_length must be at least 1");
         self.position_length = position_length;
         self
     }

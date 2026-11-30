@@ -410,13 +410,21 @@ impl TokenFilter for ShingleFilter {
                     .map(|token| token.term.as_str())
                     .collect::<Vec<_>>()
                     .join(&self.separator);
+                let size = (end - start) as i32;
                 result.push(Token {
                     term,
                     position: tokens[start].position,
                     start_offset: tokens[start].start_offset,
                     end_offset: tokens[end - 1].end_offset,
-                    // A shingle spans its constituent tokens' positions.
-                    position_length: (end - start) as i32,
+                    // Lucene: with unigrams emitted the shingle spans `size`
+                    // positions; without them its graph starts at the first
+                    // shingle size, so the span shrinks by `min - 1`.
+                    position_length: if self.output_unigrams {
+                        size
+                    } else {
+                        (size - self.min as i32 + 1).max(1)
+                    },
+                    token_type: "shingle".to_string(),
                     ..Token::default()
                 });
             }
@@ -657,8 +665,8 @@ impl TokenFilter for LimitTokenCountFilter {
 /// Emits bigrams around common words, keeping the original tokens.
 ///
 /// Lucene's `CommonGramsFilter`. A bigram `"common next"` is produced whenever
-/// the token before it is a common word. The bigram shares the second word's
-/// position, and offsets span both words.
+/// the token before it is a common word. The bigram sits at the common word's
+/// position spanning two positions, and its offsets span both words.
 #[derive(Clone, Debug, Default)]
 pub struct CommonGramsFilter {
     words: BTreeSet<String>,
@@ -704,11 +712,14 @@ impl TokenFilter for CommonGramsFilter {
             if self.words.contains(&previous.term) {
                 result.push(Token {
                     term: format!("{} {}", previous.term, token.term),
-                    position: token.position,
+                    // Lucene emits the gram at the common word's position with
+                    // an increment of 0, so it spans from the previous token.
+                    position: previous.position,
                     start_offset: previous.start_offset,
                     end_offset: token.end_offset,
                     // The bigram spans the previous and current positions.
                     position_length: 2,
+                    token_type: "gram".to_string(),
                     ..Token::default()
                 });
             }
@@ -1171,6 +1182,54 @@ mod tests {
     }
 
     #[test]
+    fn shingle_position_length_matches_lucene() {
+        // With unigrams (default) the shingle spans its full size.
+        let with_unigrams = ShingleFilter::new(2, 3).with_separator("_").filter(vec![
+            token("a", 0),
+            token("b", 1),
+            token("c", 2),
+        ]);
+        let length_of = |tokens: &[Token], term: &str| {
+            tokens
+                .iter()
+                .find(|token| token.term == term)
+                .expect("term present")
+                .position_length
+        };
+        assert_eq!(length_of(&with_unigrams, "a_b"), 2);
+        assert_eq!(length_of(&with_unigrams, "a_b_c"), 3);
+        // Shingles are typed, matching Lucene.
+        assert!(
+            with_unigrams
+                .iter()
+                .filter(|token| token.term.contains('_') || token.term.contains(' '))
+                .all(|token| token.token_type == "shingle")
+        );
+
+        // Without unigrams the graph starts at `min`, so the span shrinks.
+        let without_unigrams = ShingleFilter::new(2, 3)
+            .with_separator("_")
+            .with_output_unigrams(false)
+            .filter(vec![token("a", 0), token("b", 1), token("c", 2)]);
+        assert_eq!(length_of(&without_unigrams, "a_b"), 1);
+        assert_eq!(length_of(&without_unigrams, "a_b_c"), 2);
+        assert_eq!(length_of(&without_unigrams, "b_c"), 1);
+    }
+
+    #[test]
+    fn common_grams_bigram_sits_at_the_common_word() {
+        let tokens =
+            CommonGramsFilter::new(["the"]).filter(vec![token("the", 0), token("quick", 1)]);
+        let bigram = tokens
+            .iter()
+            .find(|token| token.term == "the quick")
+            .expect("bigram present");
+        assert_eq!(bigram.position, 0);
+        assert_eq!(bigram.position_length, 2);
+        assert_eq!(bigram.token_type, "gram");
+    }
+
+    #[test]
     fn synonym_filter_adds_alternatives_at_the_same_position() {
         let filter = SynonymFilter::new([("tv", vec!["television", "telly"])]);
         let tokens = filter.filter(vec![token("tv", 0), token("show", 1)]);
@@ -1242,8 +1301,9 @@ mod tests {
         let tokens = filter.filter(vec![token("the", 0), token("quick", 1), token("fox", 2)]);
         let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["the", "quick", "the quick", "fox"]);
-        // The bigram shares the second word's position.
-        assert_eq!(tokens[2].position, 1);
+        // The bigram sits at the common word's position, spanning two positions.
+        assert_eq!(tokens[2].position, 0);
+        assert_eq!(tokens[2].position_length, 2);
         assert!(filter.is_common("the"));
         assert!(!filter.is_common("quick"));
     }
