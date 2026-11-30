@@ -297,3 +297,275 @@ impl Query for MatchAllDocsQuery {
         "*:*".to_string()
     }
 }
+
+/// Scores a document as the sum of several [`TermQuery`]s over one field.
+///
+/// Shared by the term-expanding queries (prefix, wildcard, fuzzy, range).
+fn union_term_scores(
+    searcher: &IndexSearcher,
+    field: &str,
+    terms: &[String],
+) -> Result<Vec<(i32, f32)>> {
+    let mut scores: BTreeMap<i32, f32> = BTreeMap::new();
+    for term in terms {
+        for (doc, score) in TermQuery::new(field, term.clone()).matches(searcher)? {
+            *scores.entry(doc).or_insert(0.0) += score;
+        }
+    }
+    Ok(scores.into_iter().collect())
+}
+
+/// Matches documents whose field contains a term starting with `prefix`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixQuery {
+    field: String,
+    prefix: String,
+}
+
+impl PrefixQuery {
+    /// Creates a prefix query.
+    pub fn new(field: impl Into<String>, prefix: impl Into<String>) -> Self {
+        PrefixQuery {
+            field: field.into(),
+            prefix: prefix.into(),
+        }
+    }
+}
+
+impl Query for PrefixQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let terms: Vec<String> = searcher
+            .reader()
+            .terms(&self.field)
+            .into_iter()
+            .filter(|term| term.starts_with(&self.prefix))
+            .collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        format!("{}:{}*", self.field, self.prefix)
+    }
+}
+
+/// Matches documents whose field contains a term matching a `*`/`?` pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WildcardQuery {
+    field: String,
+    pattern: String,
+}
+
+impl WildcardQuery {
+    /// Creates a wildcard query. `*` matches any run of characters and `?`
+    /// matches exactly one.
+    pub fn new(field: impl Into<String>, pattern: impl Into<String>) -> Self {
+        WildcardQuery {
+            field: field.into(),
+            pattern: pattern.into(),
+        }
+    }
+}
+
+impl Query for WildcardQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let pattern: Vec<char> = self.pattern.chars().collect();
+        let terms: Vec<String> = searcher
+            .reader()
+            .terms(&self.field)
+            .into_iter()
+            .filter(|term| wildcard_match(&pattern, &term.chars().collect::<Vec<_>>()))
+            .collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        format!("{}:{}", self.field, self.pattern)
+    }
+}
+
+/// Matches documents whose field contains a term within `max_edits` of `term`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuzzyQuery {
+    field: String,
+    term: String,
+    max_edits: usize,
+}
+
+impl FuzzyQuery {
+    /// Creates a fuzzy query with the given edit-distance budget.
+    pub fn new(field: impl Into<String>, term: impl Into<String>, max_edits: usize) -> Self {
+        FuzzyQuery {
+            field: field.into(),
+            term: term.into(),
+            max_edits,
+        }
+    }
+}
+
+impl Query for FuzzyQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let needle: Vec<char> = self.term.chars().collect();
+        let terms: Vec<String> = searcher
+            .reader()
+            .terms(&self.field)
+            .into_iter()
+            .filter(|term| {
+                let candidate: Vec<char> = term.chars().collect();
+                within_edits(&needle, &candidate, self.max_edits)
+            })
+            .collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        format!("{}:{}~{}", self.field, self.term, self.max_edits)
+    }
+}
+
+/// Matches documents whose field contains a term between two bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermRangeQuery {
+    field: String,
+    lower: Option<String>,
+    upper: Option<String>,
+    include_lower: bool,
+    include_upper: bool,
+}
+
+impl TermRangeQuery {
+    /// Creates a range query; `None` bounds are treated as unbounded.
+    pub fn new(
+        field: impl Into<String>,
+        lower: Option<String>,
+        upper: Option<String>,
+        include_lower: bool,
+        include_upper: bool,
+    ) -> Self {
+        TermRangeQuery {
+            field: field.into(),
+            lower,
+            upper,
+            include_lower,
+            include_upper,
+        }
+    }
+}
+
+impl Query for TermRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let terms: Vec<String> = searcher
+            .reader()
+            .terms(&self.field)
+            .into_iter()
+            .filter(|term| {
+                let above = match &self.lower {
+                    None => true,
+                    Some(lower) if self.include_lower => term >= lower,
+                    Some(lower) => term > lower,
+                };
+                let below = match &self.upper {
+                    None => true,
+                    Some(upper) if self.include_upper => term <= upper,
+                    Some(upper) => term < upper,
+                };
+                above && below
+            })
+            .collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        let lower = self.lower.as_deref().unwrap_or("*");
+        let upper = self.upper.as_deref().unwrap_or("*");
+        format!(
+            "{}:{}[{} TO {}]{}",
+            self.field,
+            if self.include_lower { "[" } else { "{" },
+            lower,
+            upper,
+            if self.include_upper { "]" } else { "}" }
+        )
+    }
+}
+
+/// Glob match where `*` matches any run and `?` matches one character.
+fn wildcard_match(pattern: &[char], text: &[char]) -> bool {
+    let mut p = 0;
+    let mut t = 0;
+    let mut star: Option<usize> = None;
+    let mut star_text = 0;
+
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            star_text = t;
+            p += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            star_text += 1;
+            t = star_text;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Whether the Levenshtein distance between `a` and `b` is at most `max_edits`.
+fn within_edits(a: &[char], b: &[char], max_edits: usize) -> bool {
+    if a.len().abs_diff(b.len()) > max_edits {
+        return false;
+    }
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()] <= max_edits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chars(text: &str) -> Vec<char> {
+        text.chars().collect()
+    }
+
+    #[test]
+    fn wildcard_matches_globs() {
+        assert!(wildcard_match(&chars("*"), &chars("anything")));
+        assert!(wildcard_match(&chars("f?x"), &chars("fox")));
+        assert!(wildcard_match(&chars("*ox"), &chars("fox")));
+        assert!(wildcard_match(&chars("fo*"), &chars("fox")));
+        assert!(wildcard_match(&chars("f*x"), &chars("foobarx")));
+        assert!(wildcard_match(&chars("fox"), &chars("fox")));
+        assert!(!wildcard_match(&chars("f?x"), &chars("fx")));
+        assert!(!wildcard_match(&chars("fox"), &chars("foxy")));
+        assert!(!wildcard_match(&chars("b?x"), &chars("fox")));
+    }
+
+    #[test]
+    fn edit_distance_respects_budget() {
+        assert!(within_edits(&chars("fox"), &chars("fox"), 0));
+        assert!(within_edits(&chars("quik"), &chars("quick"), 1));
+        assert!(within_edits(&chars("fox"), &chars("fix"), 1));
+        assert!(!within_edits(&chars("fox"), &chars("fix"), 0));
+        assert!(!within_edits(&chars("fox"), &chars("dog"), 1));
+        // Length difference larger than the budget short-circuits.
+        assert!(!within_edits(&chars("fox"), &chars("foxes"), 1));
+    }
+}

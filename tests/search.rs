@@ -3,7 +3,8 @@
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
-    BooleanQuery, IndexSearcher, MatchAllDocsQuery, Occur, PhraseQuery, Query, TermQuery,
+    BooleanQuery, FuzzyQuery, IndexSearcher, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery,
+    Query, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -115,6 +116,41 @@ fn stored_fields_and_description() {
     let top = searcher.search(&query, 10).unwrap();
     let best = top.score_docs[0].doc;
     assert_eq!(searcher.reader().stored_field(best, "title"), Some("Doc C"));
+}
+
+#[test]
+fn term_expanding_queries() {
+    let searcher = build_searcher();
+
+    let prefix = PrefixQuery::new("body", "bro");
+    let mut docs = searcher.search(&prefix, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+
+    let wildcard = WildcardQuery::new("body", "*ox");
+    let mut docs = searcher.search(&wildcard, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    let one_char = WildcardQuery::new("body", "d?g");
+    assert_eq!(searcher.search(&one_char, 10).unwrap().doc_ids(), vec![1]);
+
+    let fuzzy = FuzzyQuery::new("body", "quik", 1);
+    let mut docs = searcher.search(&fuzzy, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // "fox" to "lazy" inclusive covers fox, jumps and lazy.
+    let range = TermRangeQuery::new(
+        "body",
+        Some("fox".to_string()),
+        Some("lazy".to_string()),
+        true,
+        true,
+    );
+    let mut docs = searcher.search(&range, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 1, 2]);
 }
 
 #[test]

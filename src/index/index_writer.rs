@@ -62,6 +62,13 @@ impl IndexWriter {
             .push((field.to_string(), term.to_string()));
     }
 
+    /// Deletes every document containing `term` in `field`, then indexes
+    /// `document` as its replacement.
+    pub fn update_document(&mut self, field: &str, term: &str, document: Document) -> Result<()> {
+        self.delete_documents(field, term);
+        self.add_document(document)
+    }
+
     /// The number of documents buffered but not yet committed.
     pub fn buffered_documents(&self) -> i32 {
         self.buffer.doc_count()

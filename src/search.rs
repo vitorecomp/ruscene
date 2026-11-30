@@ -9,6 +9,9 @@ pub mod similarity;
 pub mod top_docs;
 
 pub use index_searcher::IndexSearcher;
-pub use query::{BooleanQuery, MatchAllDocsQuery, Occur, PhraseQuery, Query, TermQuery};
+pub use query::{
+    BooleanQuery, FuzzyQuery, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, TermQuery,
+    TermRangeQuery, WildcardQuery,
+};
 pub use similarity::BM25Similarity;
 pub use top_docs::{ScoreDoc, TopDocs};

@@ -248,6 +248,29 @@ fn force_merge_drops_deleted_documents() {
 }
 
 #[test]
+fn update_document_replaces_the_previous_version() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    writer.commit().unwrap();
+
+    let mut replacement = Document::new();
+    replacement.add(Field::text("body", "alpha gamma"));
+    replacement.add(Field::stored("title", "One (updated)"));
+    writer.update_document("body", "beta", replacement).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.max_doc(), 2);
+    assert_eq!(reader.num_docs(), 1);
+    assert!(reader.is_deleted(0));
+    assert_eq!(reader.postings("body", "alpha").unwrap(), vec![1]);
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![]);
+    assert_eq!(reader.stored_field(1, "title"), Some("One (updated)"));
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
