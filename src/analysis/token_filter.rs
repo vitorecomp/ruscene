@@ -149,6 +149,212 @@ impl TokenFilter for LengthFilter {
     }
 }
 
+/// Replaces accented Latin characters with their ASCII equivalents.
+///
+/// Lucene's `ASCIIFoldingFilter`. Non-Latin characters pass through unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ASCIIFoldingFilter;
+
+impl ASCIIFoldingFilter {
+    /// Creates an ASCII folding filter.
+    pub const fn new() -> Self {
+        ASCIIFoldingFilter
+    }
+
+    /// Folds `text` to ASCII where an equivalent exists.
+    pub fn fold(text: &str) -> String {
+        let mut folded = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match fold_char(ch) {
+                Some(replacement) => folded.push_str(replacement),
+                None => folded.push(ch),
+            }
+        }
+        folded
+    }
+}
+
+impl TokenFilter for ASCIIFoldingFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = ASCIIFoldingFilter::fold(&token.term);
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// The ASCII equivalent of one accented Latin character, if any.
+fn fold_char(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'Æ' => "AE",
+        'æ' => "ae",
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'Ð' | 'Ď' | 'Đ' => "D",
+        'ð' | 'ď' | 'đ' => "d",
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => "E",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "G",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'Ĥ' | 'Ħ' => "H",
+        'ĥ' | 'ħ' => "h",
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => "I",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'Ĵ' => "J",
+        'ĵ' => "j",
+        'Ķ' => "K",
+        'ķ' => "k",
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => "N",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => "O",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'Œ' => "OE",
+        'œ' => "oe",
+        'Ŕ' | 'Ŗ' | 'Ř' => "R",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => "S",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'ß' => "ss",
+        'Ţ' | 'Ť' | 'Ŧ' => "T",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'Ŵ' => "W",
+        'ŵ' => "w",
+        'Ý' | 'Ŷ' | 'Ÿ' => "Y",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'Ź' | 'Ż' | 'Ž' => "Z",
+        'ź' | 'ż' | 'ž' => "z",
+        'Þ' => "TH",
+        'þ' => "th",
+        _ => return None,
+    })
+}
+
+/// Expands every token into all its n-grams of length `[min, max]`.
+///
+/// Lucene's `NGramTokenFilter`; all grams of one token share its position.
+#[derive(Clone, Copy, Debug)]
+pub struct NGramTokenFilter {
+    min: usize,
+    max: usize,
+}
+
+impl NGramTokenFilter {
+    /// Creates a filter emitting grams of length `min` to `max` characters.
+    pub const fn new(min: usize, max: usize) -> Self {
+        NGramTokenFilter { min, max }
+    }
+}
+
+impl TokenFilter for NGramTokenFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result = Vec::new();
+        for token in tokens {
+            let chars: Vec<(usize, char)> = token.term.char_indices().collect();
+            for start in 0..chars.len() {
+                for length in self.min..=self.max {
+                    let end = start + length;
+                    if end > chars.len() {
+                        break;
+                    }
+                    let start_offset = token.start_offset + chars[start].0;
+                    let end_offset = if end < chars.len() {
+                        token.start_offset + chars[end].0
+                    } else {
+                        token.end_offset
+                    };
+                    result.push(Token {
+                        term: chars[start..end].iter().map(|&(_, ch)| ch).collect(),
+                        position: token.position,
+                        start_offset,
+                        end_offset,
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Expands a token into n-grams anchored at its start (or end).
+///
+/// Lucene's `EdgeNGramTokenFilter`.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeNGramTokenFilter {
+    min: usize,
+    max: usize,
+    from_end: bool,
+}
+
+impl EdgeNGramTokenFilter {
+    /// Creates a leading-edge n-gram filter of length `[min, max]`.
+    pub const fn new(min: usize, max: usize) -> Self {
+        EdgeNGramTokenFilter {
+            min,
+            max,
+            from_end: false,
+        }
+    }
+
+    /// Anchors the grams at the end of the token instead of the start.
+    pub const fn from_end(min: usize, max: usize) -> Self {
+        EdgeNGramTokenFilter {
+            min,
+            max,
+            from_end: true,
+        }
+    }
+}
+
+impl TokenFilter for EdgeNGramTokenFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result = Vec::new();
+        for token in tokens {
+            let chars: Vec<(usize, char)> = token.term.char_indices().collect();
+            for length in self.min..=self.max {
+                if length > chars.len() {
+                    break;
+                }
+                let (start, end) = if self.from_end {
+                    (chars.len() - length, chars.len())
+                } else {
+                    (0, length)
+                };
+                let start_offset = token.start_offset + chars[start].0;
+                let end_offset = if end < chars.len() {
+                    token.start_offset + chars[end].0
+                } else {
+                    token.end_offset
+                };
+                result.push(Token {
+                    term: chars[start..end].iter().map(|&(_, ch)| ch).collect(),
+                    position: token.position,
+                    start_offset,
+                    end_offset,
+                });
+            }
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +386,33 @@ mod tests {
         assert_eq!(tokens[0].position, 1);
         assert!(filter.contains("the"));
         assert!(!filter.contains("fox"));
+    }
+
+    #[test]
+    fn ascii_folding_maps_accents_and_ligatures() {
+        assert_eq!(ASCIIFoldingFilter::fold("café"), "cafe");
+        assert_eq!(ASCIIFoldingFilter::fold("Æsop Straße"), "AEsop Strasse");
+        assert_eq!(ASCIIFoldingFilter::fold("plain"), "plain");
+    }
+
+    #[test]
+    fn ngram_filter_emits_all_grams() {
+        let tokens = NGramTokenFilter::new(1, 2).filter(vec![token("abc", 0)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a", "ab", "b", "bc", "c"]);
+        // Every gram keeps the source token's position.
+        assert!(tokens.iter().all(|token| token.position == 0));
+    }
+
+    #[test]
+    fn edge_ngram_filter_anchors_grams() {
+        let leading = EdgeNGramTokenFilter::new(1, 2).filter(vec![token("abcd", 0)]);
+        let terms: Vec<&str> = leading.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a", "ab"]);
+
+        let trailing = EdgeNGramTokenFilter::from_end(1, 2).filter(vec![token("abcd", 0)]);
+        let terms: Vec<&str> = trailing.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["d", "cd"]);
     }
 
     #[test]

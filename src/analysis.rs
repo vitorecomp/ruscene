@@ -14,5 +14,8 @@ pub use analyzer::{
 };
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
-pub use token_filter::{LengthFilter, LowerCaseFilter, PorterStemFilter, StopFilter, TokenFilter};
+pub use token_filter::{
+    ASCIIFoldingFilter, EdgeNGramTokenFilter, LengthFilter, LowerCaseFilter, NGramTokenFilter,
+    PorterStemFilter, StopFilter, TokenFilter,
+};
 pub use tokenizer::Token;
