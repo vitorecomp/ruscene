@@ -8,6 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::error::Result;
+use crate::util::Regex;
+
 use super::tokenizer::Token;
 
 /// Transforms a token stream after tokenization.
@@ -836,6 +839,50 @@ impl TokenFilter for HyphenatedWordsFilter {
     }
 }
 
+/// Rewrites each token's term with a regular expression.
+///
+/// Lucene's `PatternReplaceFilter`: every match of `pattern` is replaced with
+/// `replacement`. When `replace_all` is false only the first match in each term
+/// is replaced.
+#[derive(Clone, Debug)]
+pub struct PatternReplaceFilter {
+    pattern: Regex,
+    replacement: String,
+    replace_all: bool,
+}
+
+impl PatternReplaceFilter {
+    /// Creates a filter replacing matches of `pattern` in every term.
+    pub fn new(
+        pattern: &str,
+        replacement: impl Into<String>,
+        replace_all: bool,
+    ) -> Result<PatternReplaceFilter> {
+        Ok(PatternReplaceFilter {
+            pattern: Regex::new(pattern)?,
+            replacement: replacement.into(),
+            replace_all,
+        })
+    }
+}
+
+impl TokenFilter for PatternReplaceFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = if self.replace_all {
+                self.pattern.replace_all(&token.term, &self.replacement)
+            } else {
+                self.pattern.replace_first(&token.term, &self.replacement)
+            };
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,5 +1075,17 @@ mod tests {
         ]);
         let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["wellknown", "term"]);
+    }
+
+    #[test]
+    fn pattern_replace_filter_rewrites_terms() {
+        let filter = PatternReplaceFilter::new("[0-9]+", "#", true).unwrap();
+        let tokens = filter.filter(vec![token("a1b22", 0), token("plain", 1)]);
+        assert_eq!(tokens[0].term, "a#b#");
+        assert_eq!(tokens[1].term, "plain");
+
+        let first_only = PatternReplaceFilter::new("[0-9]+", "#", false).unwrap();
+        let tokens = first_only.filter(vec![token("a1b22", 0)]);
+        assert_eq!(tokens[0].term, "a#b22");
     }
 }

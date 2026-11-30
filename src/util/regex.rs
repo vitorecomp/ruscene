@@ -65,6 +65,17 @@ impl Regex {
     /// Only non-empty matches are replaced; the replacement text is literal
     /// (no backreferences), matching the simplified feature set.
     pub fn replace_all(&self, text: &str, replacement: &str) -> String {
+        self.replace_impl(text, replacement, true)
+    }
+
+    /// Replaces the first leftmost-longest match in `text` with `replacement`.
+    pub fn replace_first(&self, text: &str, replacement: &str) -> String {
+        self.replace_impl(text, replacement, false)
+    }
+
+    /// Shared implementation of [`replace_all`](Regex::replace_all) and
+    /// [`replace_first`](Regex::replace_first).
+    fn replace_impl(&self, text: &str, replacement: &str, all: bool) -> String {
         let chars: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());
         let mut pos = 0;
@@ -83,6 +94,10 @@ impl Regex {
                     out.extend(&chars[pos..start]);
                     out.push_str(replacement);
                     pos = end;
+                    if !all {
+                        out.extend(&chars[pos..]);
+                        break;
+                    }
                 }
                 None => {
                     out.extend(&chars[pos..]);
@@ -407,5 +422,13 @@ mod tests {
         assert_eq!(regex.replace_all("ab", "X"), "X");
         let regex = Regex::new("x").unwrap();
         assert_eq!(regex.replace_all("nothing", "y"), "nothing");
+    }
+
+    #[test]
+    fn replace_first_stops_after_one_match() {
+        let regex = Regex::new("[0-9]+").unwrap();
+        assert_eq!(regex.replace_first("a1b22c333", "#"), "a#b22c333");
+        let regex = Regex::new("x").unwrap();
+        assert_eq!(regex.replace_first("nothing", "y"), "nothing");
     }
 }

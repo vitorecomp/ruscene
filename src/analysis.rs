@@ -22,8 +22,8 @@ pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
     ASCIIFoldingFilter, CommonGramsFilter, EdgeNGramTokenFilter, ElisionFilter,
     HyphenatedWordsFilter, KeepWordFilter, LengthFilter, LimitTokenCountFilter, LowerCaseFilter,
-    NGramTokenFilter, PorterStemFilter, ReverseStringFilter, ShingleFilter, StopFilter,
-    SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, UpperCaseFilter,
+    NGramTokenFilter, PatternReplaceFilter, PorterStemFilter, ReverseStringFilter, ShingleFilter,
+    StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, UpperCaseFilter,
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,
