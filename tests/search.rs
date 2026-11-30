@@ -965,3 +965,53 @@ fn built_in_similarity_models_score_differently() {
     assert_eq!(ranked.score_docs[0].doc, 0);
     assert!(ranked.score_docs[0].score > ranked.score_docs[1].score);
 }
+
+#[test]
+fn boosting_query_demotes_or_promotes_context_matches() {
+    use ruscene::search::BoostingQuery;
+
+    // Two equally scored "fox" documents; the second also matches the context,
+    // and a third document matches only the context.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for body in ["fox brown", "fox quick", "quick brown"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let plain = searcher.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert_eq!(plain.total_hits, 2);
+    assert!((plain.score_docs[0].score - plain.score_docs[1].score).abs() < 1e-6);
+
+    // Demote context matches with a negative boost: doc 1 loses to doc 0.
+    let demote = BoostingQuery::new(
+        Box::new(TermQuery::new("body", "fox")),
+        Box::new(TermQuery::new("body", "quick")),
+    )
+    .with_boost(-2.0);
+    let ranked = searcher.search(&demote, 10).unwrap();
+    assert_eq!(ranked.total_hits, 2);
+    assert_eq!(ranked.score_docs[0].doc, 0);
+
+    // Promote context matches: doc 1 comes out on top.
+    let promote = BoostingQuery::new(
+        Box::new(TermQuery::new("body", "fox")),
+        Box::new(TermQuery::new("body", "quick")),
+    )
+    .with_boost(5.0);
+    let ranked = searcher.search(&promote, 10).unwrap();
+    assert_eq!(ranked.score_docs[0].doc, 1);
+
+    // A document that matches only the context is never returned.
+    let only_context = BoostingQuery::new(
+        Box::new(TermQuery::new("body", "fox")),
+        Box::new(TermQuery::new("body", "quick")),
+    );
+    let ranked = searcher.search(&only_context, 10).unwrap();
+    assert_eq!(ranked.total_hits, 2);
+    assert!(!ranked.doc_ids().contains(&2));
+}

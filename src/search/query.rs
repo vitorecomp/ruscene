@@ -1196,6 +1196,64 @@ impl Query for BoostQuery {
     }
 }
 
+/// Adds a context query's score to documents that match a main query.
+///
+/// Lucene's `BoostingQuery`: a document must match `match_query`, and when it
+/// also matches `context_query` its score gains `boost` times the context
+/// score. A positive `boost` promotes context matches; a negative `boost`
+/// demotes them.
+#[derive(Debug)]
+pub struct BoostingQuery {
+    match_query: Box<dyn Query>,
+    context_query: Box<dyn Query>,
+    boost: f32,
+}
+
+impl BoostingQuery {
+    /// Creates a boosting query with the Lucene default `boost` of `0.5`.
+    pub fn new(match_query: Box<dyn Query>, context_query: Box<dyn Query>) -> Self {
+        BoostingQuery {
+            match_query,
+            context_query,
+            boost: 0.5,
+        }
+    }
+
+    /// Sets the weight applied to documents that match the context.
+    pub fn with_boost(mut self, boost: f32) -> Self {
+        self.boost = boost;
+        self
+    }
+}
+
+impl Query for BoostingQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let mut scores: BTreeMap<i32, f32> =
+            self.match_query.matches(searcher)?.into_iter().collect();
+        for (doc, score) in self.context_query.matches(searcher)? {
+            if let Some(entry) = scores.get_mut(&doc) {
+                *entry += self.boost * score;
+            }
+        }
+        Ok(scores.into_iter().collect())
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "BoostingQuery(match={}, context={}, boost={})",
+            self.match_query.describe(),
+            self.context_query.describe(),
+            self.boost
+        )
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        let mut terms = self.match_query.extract_terms();
+        terms.extend(self.context_query.extract_terms());
+        terms
+    }
+}
+
 /// Scores a document as the maximum across sub-queries, plus a tie-breaker.
 ///
 /// Lucene's `DisjunctionMaxQuery`: for each document, the score is the highest
