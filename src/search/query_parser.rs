@@ -96,8 +96,13 @@ impl QueryParser {
 enum Lexeme {
     /// A bare word, possibly carrying a `field:` prefix.
     Word(String),
-    /// The contents of a `"double quoted"` phrase.
-    Phrase(String),
+    /// The contents of a `"double quoted"` phrase, with any `~slop`.
+    Phrase {
+        /// The raw phrase text, to be analyzed.
+        text: String,
+        /// The phrase slop (0 for exact adjacency).
+        slop: usize,
+    },
     /// A `[lower TO upper]` range with bound inclusivity.
     Range {
         lower: String,
@@ -153,8 +158,18 @@ fn lex(input: &str) -> Result<Vec<Lexeme>> {
                 i += 1;
             }
             '"' => {
-                let (phrase, next) = read_phrase(&chars, i + 1)?;
-                lexemes.push(Lexeme::Phrase(phrase));
+                let (text, mut next) = read_phrase(&chars, i + 1)?;
+                let mut slop = 0;
+                if next < chars.len() && chars[next] == '~' {
+                    next += 1;
+                    let mut digits = String::new();
+                    while next < chars.len() && chars[next].is_ascii_digit() {
+                        digits.push(chars[next]);
+                        next += 1;
+                    }
+                    slop = digits.parse().unwrap_or(2);
+                }
+                lexemes.push(Lexeme::Phrase { text, slop });
                 i = next;
             }
             '[' | '{' => {
@@ -302,7 +317,7 @@ impl Parser {
             self.peek(),
             Some(
                 Lexeme::Word(_)
-                    | Lexeme::Phrase(_)
+                    | Lexeme::Phrase { .. }
                     | Lexeme::Range { .. }
                     | Lexeme::LParen
                     | Lexeme::Plus
@@ -392,7 +407,7 @@ impl Parser {
                     _ => Err(Error::illegal_argument("missing ')' in query")),
                 }
             }
-            Some(Lexeme::Phrase(text)) => Ok(self.phrase_for(field, &text)),
+            Some(Lexeme::Phrase { text, slop }) => Ok(self.phrase_for(field, &text, slop)),
             Some(Lexeme::Range {
                 lower,
                 upper,
@@ -448,12 +463,12 @@ impl Parser {
     }
 
     /// Builds a phrase query from `text`, or an empty query if it has no terms.
-    fn phrase_for(&self, field: &str, text: &str) -> Box<dyn Query> {
+    fn phrase_for(&self, field: &str, text: &str, slop: usize) -> Box<dyn Query> {
         let terms = self.analyzer.terms(field, text);
         if terms.is_empty() {
             empty_query()
         } else {
-            Box::new(PhraseQuery::new(field, terms))
+            Box::new(PhraseQuery::new(field, terms).with_slop(slop))
         }
     }
 
@@ -525,7 +540,10 @@ mod tests {
             vec![
                 Lexeme::Word("fox".to_string()),
                 Lexeme::And,
-                Lexeme::Phrase("brown bear".to_string()),
+                Lexeme::Phrase {
+                    text: "brown bear".to_string(),
+                    slop: 0,
+                },
             ]
         );
         assert_eq!(

@@ -405,3 +405,26 @@ fn numeric_range_query_filters_by_value() {
     docs.sort_unstable();
     assert_eq!(docs, vec![1, 2]);
 }
+
+#[test]
+fn phrase_slop_allows_gaps() {
+    let searcher = build_searcher();
+    let terms = vec!["quick".to_string(), "jumps".to_string()];
+
+    // "quick" and "jumps" are three positions apart in Doc A.
+    let exact = PhraseQuery::new("body", terms.clone());
+    assert_eq!(searcher.count(&exact).unwrap(), 0);
+
+    let sloppy = PhraseQuery::new("body", terms).with_slop(2);
+    assert_eq!(searcher.search(&sloppy, 10).unwrap().doc_ids(), vec![0]);
+
+    // The query parser accepts the same syntax.
+    let parser = QueryParser::new();
+    let parsed = parser.parse("\"quick jumps\"~2").unwrap();
+    assert_eq!(
+        searcher.search(parsed.as_ref(), 10).unwrap().doc_ids(),
+        vec![0]
+    );
+    let adjacent = parser.parse("\"quick jumps\"").unwrap();
+    assert_eq!(searcher.count(adjacent.as_ref()).unwrap(), 0);
+}

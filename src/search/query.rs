@@ -141,20 +141,31 @@ impl Query for TermQuery {
     }
 }
 
-/// Matches documents containing an ordered sequence of adjacent terms.
+/// Matches documents containing an ordered sequence of terms.
+///
+/// With a slop of `0` the terms must be adjacent; a larger slop allows them to
+/// be separated or transposed by up to that many positions, as in Lucene.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhraseQuery {
     field: String,
     terms: Vec<String>,
+    slop: usize,
 }
 
 impl PhraseQuery {
-    /// Creates a phrase query for already-analyzed `terms`.
+    /// Creates a phrase query for already-analyzed `terms`, requiring adjacency.
     pub fn new(field: impl Into<String>, terms: Vec<String>) -> Self {
         PhraseQuery {
             field: field.into(),
             terms,
+            slop: 0,
         }
+    }
+
+    /// Allows the terms to be up to `slop` positions apart.
+    pub fn with_slop(mut self, slop: usize) -> Self {
+        self.slop = slop;
+        self
     }
 
     /// The field being searched.
@@ -165,6 +176,11 @@ impl PhraseQuery {
     /// The phrase terms, in order.
     pub fn terms(&self) -> &[String] {
         &self.terms
+    }
+
+    /// The maximum allowed positional gap.
+    pub fn slop(&self) -> usize {
+        self.slop
     }
 }
 
@@ -209,12 +225,7 @@ impl Query for PhraseQuery {
 
             let mut phrase_freq = 0i32;
             for &start in first_positions {
-                let ordered = positions_by_term
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .all(|(offset, map)| map[&doc].binary_search(&(start + offset as i32)).is_ok());
-                if ordered {
+                if phrase_matches(&positions_by_term, &doc, start, self.slop) {
                     phrase_freq += 1;
                 }
             }
@@ -236,8 +247,35 @@ impl Query for PhraseQuery {
     }
 
     fn describe(&self) -> String {
-        format!("{}:\"{}\"", self.field, self.terms.join(" "))
+        if self.slop == 0 {
+            format!("{}:\"{}\"", self.field, self.terms.join(" "))
+        } else {
+            format!("{}:\"{}\"~{}", self.field, self.terms.join(" "), self.slop)
+        }
     }
+}
+
+/// Whether the phrase terms after the first fit within `slop` of `start`.
+fn phrase_matches(
+    positions_by_term: &[BTreeMap<i32, Vec<i32>>],
+    doc: &i32,
+    start: i32,
+    slop: usize,
+) -> bool {
+    let mut previous = start;
+    let mut cost = 0i32;
+    for (offset, positions) in positions_by_term.iter().enumerate().skip(1) {
+        let expected = start + offset as i32;
+        let Some(next) = positions[doc].iter().copied().find(|&p| p > previous) else {
+            return false;
+        };
+        cost += (next - expected).max(0);
+        if cost as usize > slop {
+            return false;
+        }
+        previous = next;
+    }
+    true
 }
 
 /// How a boolean clause must, may, or must not match.
