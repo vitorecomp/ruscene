@@ -27,6 +27,10 @@ pub const MAX_DIMS: usize = 16;
 /// Matches `BKDConfig.DEFAULT_MAX_POINTS_IN_LEAF_NODE`.
 pub const DEFAULT_MAX_POINTS_IN_LEAF_NODE: usize = 1024;
 
+/// Maximum depth the reader will descend, guarding against a crafted tree with
+/// cyclic child offsets. Median splits keep real trees far below this.
+const MAX_DEPTH: usize = 512;
+
 /// The shape of a BKD tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BKDConfig {
@@ -367,7 +371,7 @@ impl BKDReader {
             self.config.bytes_per_point(),
             "max length mismatch"
         );
-        let _ = self.visit(self.root, min, max, visitor);
+        let _ = self.visit(self.root, 0, min, max, visitor);
     }
 
     /// Visits every point in the tree.
@@ -382,12 +386,14 @@ impl BKDReader {
     fn visit(
         &self,
         offset: usize,
+        depth: usize,
         min: &[u8],
         max: &[u8],
         visitor: &mut impl FnMut(i32, &[u8]) -> bool,
     ) -> bool {
-        // Guard against a truncated or malformed tree rather than panicking.
-        if offset >= self.data.len() {
+        // Guard against a truncated or malformed tree, and cap the depth so a
+        // crafted tree with cyclic child offsets cannot overflow the stack.
+        if depth > MAX_DEPTH || offset >= self.data.len() {
             return true;
         }
         let bpd = self.config.bytes_per_dim;
@@ -401,16 +407,21 @@ impl BKDReader {
             }
             let left = u64::from_le_bytes(self.data[offset + 2..offset + 10].try_into().unwrap());
             let right = u64::from_le_bytes(self.data[offset + 10..offset + 18].try_into().unwrap());
+            // Children are always written after their parent, and the left child
+            // before the right; a child that does not advance is a cycle.
+            if left as usize <= offset || right <= left {
+                return true;
+            }
             let split = &self.data[offset + 18..offset + 18 + bpd];
             let qmin = &min[dim * bpd..(dim + 1) * bpd];
             let qmax = &max[dim * bpd..(dim + 1) * bpd];
             if qmax <= split {
-                self.visit(left as usize, min, max, visitor)
+                self.visit(left as usize, depth + 1, min, max, visitor)
             } else if qmin > split {
-                self.visit(right as usize, min, max, visitor)
+                self.visit(right as usize, depth + 1, min, max, visitor)
             } else {
-                self.visit(left as usize, min, max, visitor)
-                    && self.visit(right as usize, min, max, visitor)
+                self.visit(left as usize, depth + 1, min, max, visitor)
+                    && self.visit(right as usize, depth + 1, min, max, visitor)
             }
         } else {
             if offset + 5 > self.data.len() {
@@ -650,5 +661,38 @@ mod tests {
         assert!(BKDWriter::new(BKDConfig::new(MAX_DIMS + 1, 4)).is_err());
         assert!(BKDWriter::new(BKDConfig::new(1, 0)).is_err());
         assert!(BKDWriter::new(BKDConfig::new(1, 4).with_max_points_in_leaf(0)).is_err());
+    }
+
+    #[test]
+    fn cyclic_child_offsets_are_guarded() {
+        // An inner node whose left and right offsets point back at itself.
+        let mut data = vec![0u8]; // inner node
+        data.push(0); // split dimension
+        data.extend_from_slice(&0u64.to_le_bytes()); // left = 0 (self)
+        data.extend_from_slice(&0u64.to_le_bytes()); // right = 0 (self)
+        data.extend_from_slice(&[0u8; 4]); // split value
+        let reader = BKDReader::from_bytes(data, BKDConfig::new(1, 4), 0, 0);
+
+        // A range straddling the split takes the "both" branch; the guard must
+        // stop the cycle instead of recursing forever.
+        let mut seen = 0;
+        reader.intersect(&[0, 0, 0, 0], &[0xFF, 0xFF, 0xFF, 0xFF], &mut |_, _| {
+            seen += 1;
+            true
+        });
+        assert_eq!(seen, 0);
+    }
+
+    #[test]
+    fn truncated_tree_does_not_panic() {
+        // An inner header cut off before its child offsets.
+        let reader = BKDReader::from_bytes(vec![0u8, 0, 1, 2], BKDConfig::new(1, 4), 0, 0);
+        reader.intersect(&[0; 4], &[0xFF; 4], &mut |_, _| true);
+
+        // A leaf whose declared count runs past the buffer.
+        let mut data = vec![1u8];
+        data.extend_from_slice(&9u32.to_le_bytes());
+        let reader = BKDReader::from_bytes(data, BKDConfig::new(1, 4), 0, 0);
+        reader.intersect(&[0; 4], &[0xFF; 4], &mut |_, _| true);
     }
 }

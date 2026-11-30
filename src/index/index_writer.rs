@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, doc_values, live_docs, norms,
-    postings, stored_fields, term_vectors, write_compound_file, write_footer, write_index_header,
+    points, postings, stored_fields, term_vectors, write_compound_file, write_footer,
+    write_index_header,
 };
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -498,6 +499,31 @@ impl IndexWriter {
                 |out| doc_values::write(out, &data.doc_values),
             )?;
             files.insert(doc_values_file);
+        }
+
+        if !data.points.is_empty() {
+            let written = points::write_all(&data.points)?;
+            let dim_file = format!("{name}.dim");
+            write_index_file(
+                &*self.directory,
+                &dim_file,
+                points::POINTS_CODEC,
+                points::POINTS_VERSION,
+                &id,
+                |out| out.write_bytes(&written.dim),
+            )?;
+            files.insert(dim_file);
+
+            let dii_file = format!("{name}.dii");
+            write_index_file(
+                &*self.directory,
+                &dii_file,
+                points::POINTS_CODEC,
+                points::POINTS_VERSION,
+                &id,
+                |out| out.write_bytes(&written.dii),
+            )?;
+            files.insert(dii_file);
         }
 
         let stored_file = format!("{name}.stf");

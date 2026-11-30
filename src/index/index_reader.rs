@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
     CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
-    POSTINGS_CODEC, POSTINGS_VERSION, PostingsEnum, PostingsReader, TERMS_CODEC, TERMS_VERSION,
-    TermVector, TermsDictReader, check_footer, check_index_header, compound_entries_file_name,
-    doc_values, live_docs, norms, stored_fields, term_vectors,
+    POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, PostingsEnum,
+    PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, check_footer,
+    check_index_header, compound_entries_file_name, doc_values, live_docs, norms, stored_fields,
+    term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
+use crate::util::bkd::BKDConfig;
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
@@ -21,20 +23,24 @@ use super::{FieldInfo, FieldInfos, SegmentInfo, SegmentInfos};
 
 /// Reads a terms file's payload bytes, verifying its header and CRC footer.
 fn read_terms_payload(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
+    read_framed_payload(directory, name, id, TERMS_CODEC, TERMS_VERSION)
+}
+
+/// Reads a codec file's payload bytes, verifying its header and CRC footer.
+fn read_framed_payload(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8],
+    codec: &str,
+    version: i32,
+) -> Result<Vec<u8>> {
     let mut input = ChecksumIndexInput::new(directory.open_input(name, IOContext::DEFAULT)?);
-    check_index_header(
-        &mut input,
-        TERMS_CODEC,
-        TERMS_VERSION,
-        TERMS_VERSION,
-        id,
-        "",
-    )?;
+    check_index_header(&mut input, codec, version, version, id, "")?;
     let remaining = input
         .length()
         .checked_sub(input.file_pointer())
         .and_then(|bytes| bytes.checked_sub(FOOTER_LENGTH))
-        .ok_or_else(|| Error::corrupt(format!("terms file {name} is shorter than its footer")))?;
+        .ok_or_else(|| Error::corrupt(format!("{name} is shorter than its footer")))?;
     let mut payload = vec![0u8; remaining as usize];
     input.read_bytes(&mut payload)?;
     check_footer(&mut input)?;
@@ -51,6 +57,7 @@ struct SegmentReader {
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermVector>>,
     doc_values: BTreeMap<i32, DocValuesColumn>,
+    points: Option<PointsReader>,
     live: Vec<bool>,
     doc_base: i32,
 }
@@ -179,6 +186,26 @@ impl SegmentReader {
             BTreeMap::new()
         };
 
+        let points = if directory.file_exists(&format!("{name}.dii")) {
+            let dii = read_framed_payload(
+                directory,
+                &format!("{name}.dii"),
+                id,
+                POINTS_CODEC,
+                POINTS_VERSION,
+            )?;
+            let dim = read_framed_payload(
+                directory,
+                &format!("{name}.dim"),
+                id,
+                POINTS_CODEC,
+                POINTS_VERSION,
+            )?;
+            Some(PointsReader::open(&dii, &dim)?)
+        } else {
+            None
+        };
+
         let live = match info.live_docs_file() {
             Some(file) => {
                 let mut input =
@@ -214,6 +241,7 @@ impl SegmentReader {
             norms,
             term_vectors,
             doc_values,
+            points,
             live,
             doc_base,
         })
@@ -356,6 +384,70 @@ impl IndexReader {
             }
         }
         names.into_iter().collect()
+    }
+
+    /// The BKD configuration of a points field, if the index has one.
+    pub fn points_config(&self, field: &str) -> Option<BKDConfig> {
+        for segment in &self.segments {
+            let Some(points) = &segment.points else {
+                continue;
+            };
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            if let Some(reader) = points.reader(info.number()) {
+                return Some(reader.config());
+            }
+        }
+        None
+    }
+
+    /// Visits every point of `field` inside the inclusive packed range
+    /// `[min, max]`, passing global document ids to `visitor`.
+    ///
+    /// `min` and `max` are packed points `num_dims * bytes_per_dim` bytes long
+    /// (see [`points_config`](IndexReader::points_config)). Deleted documents
+    /// are skipped, and the visitor returns `false` to stop.
+    pub fn points_intersect(
+        &self,
+        field: &str,
+        min: &[u8],
+        max: &[u8],
+        visitor: &mut impl FnMut(i32, &[u8]) -> bool,
+    ) {
+        for segment in &self.segments {
+            let Some(points) = &segment.points else {
+                continue;
+            };
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let base = segment.doc_base;
+            points.intersect(info.number(), min, max, &mut |local, value| {
+                if segment.is_live(local as usize) {
+                    visitor(base + local, value)
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// Every `(global doc, packed value)` point of `field`, sorted by document.
+    pub fn points(&self, field: &str) -> Vec<(i32, Vec<u8>)> {
+        let Some(config) = self.points_config(field) else {
+            return Vec::new();
+        };
+        let bytes = config.bytes_per_point();
+        let min = vec![0u8; bytes];
+        let max = vec![0xFFu8; bytes];
+        let mut points = Vec::new();
+        self.points_intersect(field, &min, &max, &mut |doc, value| {
+            points.push((doc, value.to_vec()));
+            true
+        });
+        points.sort_by_key(|(doc, _)| *doc);
+        points
     }
 
     /// Every distinct term indexed for `field`, sorted.

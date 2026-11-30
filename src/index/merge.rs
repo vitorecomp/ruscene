@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 
 use crate::codecs::{
-    DocValuesColumn, FieldPostings, Posting, TermVector, sorted_column, sorted_set_column,
+    DocValuesColumn, FieldPoints, FieldPostings, Posting, TermVector, sorted_column,
+    sorted_set_column,
 };
 use crate::error::Result;
 
@@ -46,6 +47,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
     let mut norms = BTreeMap::new();
     let mut term_vectors = BTreeMap::new();
     let mut doc_values = BTreeMap::new();
+    let mut points = Vec::new();
     for name in &names {
         let info = reader
             .field_info(name)
@@ -170,6 +172,24 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
                 doc_values.insert(number, sorted_set_column(values));
             }
         }
+
+        if let Some(config) = reader.points_config(name) {
+            // `reader.points` is sorted by global doc, so the remapped points
+            // stay in ascending order for the merged BKD writer.
+            let field_points = reader
+                .points(name)
+                .into_iter()
+                .filter_map(|(doc, value)| {
+                    let merged = doc_map[doc as usize];
+                    (merged >= 0).then_some((value, merged))
+                })
+                .collect();
+            points.push(FieldPoints {
+                field_number: number,
+                config,
+                points: field_points,
+            });
+        }
     }
 
     let stored = (0..max_doc)
@@ -189,6 +209,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         norms,
         term_vectors,
         doc_values,
+        points,
         max_doc: merged_max_doc,
     })
 }

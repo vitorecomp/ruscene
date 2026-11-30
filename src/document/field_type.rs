@@ -18,6 +18,8 @@ pub struct FieldType {
     store_term_vectors: bool,
     index_options: IndexOptions,
     doc_values_type: DocValuesType,
+    point_num_dims: usize,
+    point_bytes_per_dim: usize,
 }
 
 impl Default for FieldType {
@@ -37,6 +39,8 @@ impl FieldType {
             store_term_vectors: false,
             index_options: IndexOptions::None,
             doc_values_type: DocValuesType::None,
+            point_num_dims: 0,
+            point_bytes_per_dim: 0,
         }
     }
 
@@ -60,6 +64,38 @@ impl FieldType {
     /// The default for a field that is only stored, never indexed.
     pub const fn stored() -> Self {
         FieldType::new().set_stored(true)
+    }
+
+    /// The default for a 32-bit integer points field.
+    pub const fn int_point() -> Self {
+        FieldType::new().set_point_dimensions(1, 4)
+    }
+
+    /// The default for a 64-bit integer points field.
+    pub const fn long_point() -> Self {
+        FieldType::new().set_point_dimensions(1, 8)
+    }
+
+    /// Whether the field is indexed as points.
+    pub const fn has_points(&self) -> bool {
+        self.point_num_dims > 0
+    }
+
+    /// The number of point dimensions (0 when the field has no points).
+    pub const fn point_num_dims(&self) -> usize {
+        self.point_num_dims
+    }
+
+    /// The bytes stored per point dimension.
+    pub const fn point_bytes_per_dim(&self) -> usize {
+        self.point_bytes_per_dim
+    }
+
+    /// Sets the point dimensions, Lucene's `setDimensions`.
+    pub const fn set_point_dimensions(mut self, num_dims: usize, bytes_per_dim: usize) -> Self {
+        self.point_num_dims = num_dims;
+        self.point_bytes_per_dim = bytes_per_dim;
+        self
     }
 
     /// Whether the field is indexed.

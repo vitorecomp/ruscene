@@ -9,16 +9,21 @@ use std::collections::BTreeMap;
 
 use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::codecs::{
-    DocValuesColumn, FieldPostings, Posting, TermVector, TermVectorTerm, sorted_column,
-    sorted_set_column,
+    DocValuesColumn, FieldPoints, FieldPostings, Posting, TermVector, TermVectorTerm,
+    sorted_column, sorted_set_column,
 };
 use crate::document::{Document, Field, FieldType};
 use crate::error::{Error, Result};
+use crate::util::bkd::BKDConfig;
+use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
 
 use super::{DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions};
 
 /// Per-document term frequencies and positions, keyed by term text.
 type TermFrequencies = BTreeMap<String, (i32, Vec<i32>)>;
+
+/// Packed points buffered for one field, with their configuration and docs.
+type PointsBuffer = BTreeMap<i32, (BKDConfig, Vec<(Vec<u8>, i32)>)>;
 
 /// In-memory doc values for one field while a segment is being built.
 enum DocValuesBuffer {
@@ -44,6 +49,8 @@ pub struct SegmentData {
     pub term_vectors: BTreeMap<i32, Vec<TermVector>>,
     /// Doc values per field number.
     pub doc_values: BTreeMap<i32, DocValuesColumn>,
+    /// Points per field, ready for the BKD-backed points format.
+    pub points: Vec<FieldPoints>,
     /// The number of documents buffered.
     pub max_doc: i32,
 }
@@ -58,6 +65,7 @@ pub struct SegmentWriter {
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermFrequencies>>,
     doc_values: BTreeMap<i32, DocValuesBuffer>,
+    points: PointsBuffer,
     doc_count: i32,
 }
 
@@ -84,6 +92,7 @@ impl SegmentWriter {
             norms: BTreeMap::new(),
             term_vectors: BTreeMap::new(),
             doc_values: BTreeMap::new(),
+            points: BTreeMap::new(),
             doc_count: 0,
         }
     }
@@ -118,6 +127,9 @@ impl SegmentWriter {
         if field_type.doc_values_type() != DocValuesType::None {
             self.add_doc_values(number, field, field_type.doc_values_type())?;
         }
+        if field_type.has_points() {
+            self.add_point(number, field, field_type)?;
+        }
         if field_type.is_stored() {
             self.stored[self.doc_count as usize]
                 .push((field.name().to_string(), field.value().to_string()));
@@ -140,6 +152,10 @@ impl SegmentWriter {
             if field_type.stores_term_vectors() {
                 info.set_store_term_vectors()?;
             }
+        }
+        if field_type.has_points() {
+            info.put_attribute("points_dims", field_type.point_num_dims().to_string());
+            info.put_attribute("points_bytes", field_type.point_bytes_per_dim().to_string());
         }
         self.infos.push(info);
         Ok(number)
@@ -271,6 +287,26 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// Records one document's point value for a field.
+    fn add_point(&mut self, number: i32, field: &Field, field_type: FieldType) -> Result<()> {
+        let dims = field_type.point_num_dims();
+        let bytes_per_dim = field_type.point_bytes_per_dim();
+        let value = pack_point(field, dims, bytes_per_dim)?;
+        let doc = self.doc_count;
+        let entry = self
+            .points
+            .entry(number)
+            .or_insert_with(|| (BKDConfig::new(dims, bytes_per_dim), Vec::new()));
+        if entry.0.num_dims != dims || entry.0.bytes_per_dim != bytes_per_dim {
+            return Err(Error::illegal_argument(format!(
+                "inconsistent point dimensions for field \"{}\"",
+                field.name()
+            )));
+        }
+        entry.1.push((value, doc));
+        Ok(())
+    }
+
     /// Consumes the buffer, returning its data and resetting the writer.
     pub fn take(&mut self) -> Result<SegmentData> {
         let max_doc = self.doc_count;
@@ -354,6 +390,15 @@ impl SegmentWriter {
             })
             .collect();
 
+        let points = std::mem::take(&mut self.points)
+            .into_iter()
+            .map(|(field_number, (config, points))| FieldPoints {
+                field_number,
+                config,
+                points,
+            })
+            .collect();
+
         self.numbers = FieldNumbers::new();
         self.doc_count = 0;
 
@@ -364,8 +409,45 @@ impl SegmentWriter {
             norms,
             term_vectors,
             doc_values,
+            points,
             max_doc,
         })
+    }
+}
+
+/// Packs a points field's value into the sortable bytes the BKD tree stores.
+fn pack_point(field: &Field, num_dims: usize, bytes_per_dim: usize) -> Result<Vec<u8>> {
+    if num_dims != 1 {
+        return Err(Error::illegal_argument(format!(
+            "field \"{}\" must have exactly one point dimension, got {num_dims}",
+            field.name()
+        )));
+    }
+    match bytes_per_dim {
+        4 => {
+            let value = field.value().parse::<i32>().map_err(|_| {
+                Error::illegal_argument(format!(
+                    "int points field \"{}\" has a non-integer value \"{}\"",
+                    field.name(),
+                    field.value()
+                ))
+            })?;
+            Ok(int_to_sortable_bytes(value).to_vec())
+        }
+        8 => {
+            let value = field.value().parse::<i64>().map_err(|_| {
+                Error::illegal_argument(format!(
+                    "long points field \"{}\" has a non-integer value \"{}\"",
+                    field.name(),
+                    field.value()
+                ))
+            })?;
+            Ok(long_to_sortable_bytes(value).to_vec())
+        }
+        other => Err(Error::illegal_argument(format!(
+            "unsupported point width {other} for field \"{}\"",
+            field.name()
+        ))),
     }
 }
 

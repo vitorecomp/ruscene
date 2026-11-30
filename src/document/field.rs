@@ -58,6 +58,20 @@ impl Field {
         )
     }
 
+    /// Creates a 32-bit integer points field.
+    ///
+    /// The value is indexed into a BKD tree so range queries can run off the
+    /// points index (see
+    /// [`IndexReader::points_intersect`](crate::index::IndexReader::points_intersect)).
+    pub fn int_point(name: impl Into<String>, value: i32) -> Self {
+        Field::with_type(name, value.to_string(), FieldType::int_point())
+    }
+
+    /// Creates a 64-bit integer points field.
+    pub fn long_point(name: impl Into<String>, value: i64) -> Self {
+        Field::with_type(name, value.to_string(), FieldType::long_point())
+    }
+
     /// Creates a sorted doc values field.
     pub fn sorted(name: impl Into<String>, value: impl Into<String>) -> Self {
         Field::with_type(

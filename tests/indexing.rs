@@ -5,6 +5,7 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, OpenMode};
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
 use ruscene::store::{Directory, IOContext, RamDirectory};
+use ruscene::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
 
 fn add_document(writer: &mut IndexWriter, title: &str, body: &str, tag: Option<&str>) {
     let mut document = Document::new();
@@ -989,4 +990,99 @@ fn merged_postings_enum_skips_deleted_documents() {
         streamed.push((doc, freq, positions));
     }
     assert_eq!(streamed, expected);
+}
+
+#[test]
+fn points_round_trip_through_the_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [10i32, -5, 100, 42, 7] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "doc"));
+        document.add(Field::int_point("age", value));
+        writer.add_document(document).unwrap();
+    }
+    // A long points field alongside the int one.
+    let mut document = Document::new();
+    document.add(Field::long_point("stamp", 1_700_000_000_000i64));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let config = reader.points_config("age").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (1, 4));
+    let long_config = reader.points_config("stamp").unwrap();
+    assert_eq!((long_config.num_dims, long_config.bytes_per_dim), (1, 8));
+
+    // Docs 0, 1, 3 and 4 hold values 10, -5, 42 and 7 — all inside [-5, 42].
+    let min = int_to_sortable_bytes(-5);
+    let max = int_to_sortable_bytes(42);
+    let mut docs = Vec::new();
+    reader.points_intersect("age", &min, &max, &mut |doc, _| {
+        docs.push(doc);
+        true
+    });
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 1, 3, 4]);
+
+    // The full point set enumerates in document order.
+    let all = reader.points("age");
+    assert_eq!(
+        all.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+
+    // The long field round-trips too.
+    let all_stamps = reader.points("stamp");
+    assert_eq!(all_stamps.len(), 1);
+    assert_eq!(
+        all_stamps[0].1,
+        long_to_sortable_bytes(1_700_000_000_000i64).to_vec()
+    );
+
+    // A field with no points index yields nothing.
+    assert!(reader.points("missing").is_empty());
+    assert!(reader.points_config("missing").is_none());
+}
+
+#[test]
+fn points_survive_a_merge() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [3i32, 1, 4] {
+        let mut document = Document::new();
+        document.add(Field::int_point("age", value));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    for value in [1i32, 5, 9] {
+        let mut document = Document::new();
+        document.add(Field::int_point("age", value));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+
+    {
+        let before = IndexReader::open(Box::new(directory.clone())).unwrap();
+        assert_eq!(before.num_segments(), 2);
+    }
+
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    assert_eq!(reader.num_docs(), 6);
+
+    // Values in [1, 4] after the merge: 3, 1, 4 from the first segment and the
+    // 1 from the second.
+    let min = int_to_sortable_bytes(1);
+    let max = int_to_sortable_bytes(4);
+    let mut docs = Vec::new();
+    reader.points_intersect("age", &min, &max, &mut |doc, _| {
+        docs.push(doc);
+        true
+    });
+    assert_eq!(docs.len(), 4);
 }
