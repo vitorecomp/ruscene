@@ -105,13 +105,24 @@ pub trait DataInput {
     }
 
     /// Reads a UTF-8 string prefixed by its byte length.
+    ///
+    /// The bytes are read in bounded chunks so a corrupt length prefix cannot
+    /// trigger a huge allocation before the bytes are actually available.
     fn read_string(&mut self) -> Result<String> {
         let length = self.read_vint()?;
         if length < 0 {
             return Err(Error::corrupt(format!("negative string length: {length}")));
         }
-        let mut buf = vec![0u8; length as usize];
-        self.read_bytes(&mut buf)?;
+        const CHUNK: usize = 8192;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut remaining = length as usize;
+        while remaining > 0 {
+            let take = remaining.min(CHUNK);
+            let start = buf.len();
+            buf.resize(start + take, 0);
+            self.read_bytes(&mut buf[start..])?;
+            remaining -= take;
+        }
         String::from_utf8(buf).map_err(|e| Error::corrupt(format!("invalid UTF-8 string: {e}")))
     }
 
