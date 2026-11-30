@@ -7,22 +7,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, POSTINGS_CODEC,
-    POSTINGS_VERSION, PostingsReader, TermVector, check_footer, check_index_header,
-    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
+    CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
+    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector,
+    TermsDictReader, check_footer, check_index_header, compound_entries_file_name, doc_values,
+    live_docs, norms, stored_fields, term_vectors,
 };
-use crate::error::Result;
-use crate::store::{ChecksumIndexInput, Directory, IOContext};
+use crate::error::{Error, Result};
+use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
 use super::{FieldInfo, FieldInfos, SegmentInfo, SegmentInfos};
+
+/// Reads a terms file's payload bytes, verifying its header and CRC footer.
+fn read_terms_payload(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
+    let mut input = ChecksumIndexInput::new(directory.open_input(name, IOContext::DEFAULT)?);
+    check_index_header(
+        &mut input,
+        TERMS_CODEC,
+        TERMS_VERSION,
+        TERMS_VERSION,
+        id,
+        "",
+    )?;
+    let remaining = input
+        .length()
+        .checked_sub(input.file_pointer())
+        .and_then(|bytes| bytes.checked_sub(FOOTER_LENGTH))
+        .ok_or_else(|| Error::corrupt(format!("terms file {name} is shorter than its footer")))?;
+    let mut payload = vec![0u8; remaining as usize];
+    input.read_bytes(&mut payload)?;
+    check_footer(&mut input)?;
+    Ok(payload)
+}
 
 /// One open segment, with its metadata and decoded file structures.
 struct SegmentReader {
     info: SegmentInfo,
     field_infos: FieldInfos,
     postings: PostingsReader,
+    terms: TermsDictReader,
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermVector>>,
@@ -102,6 +126,13 @@ impl SegmentReader {
             PostingsReader::open(Box::new(input))?
         };
 
+        let terms = {
+            let tim = read_terms_payload(directory, &format!("{name}.tim"), id)?;
+            let tmd = read_terms_payload(directory, &format!("{name}.tmd"), id)?;
+            let tip = read_terms_payload(directory, &format!("{name}.tip"), id)?;
+            TermsDictReader::open(tim, &tmd, &tip)?
+        };
+
         let term_vectors = if field_infos
             .as_slice()
             .iter()
@@ -178,6 +209,7 @@ impl SegmentReader {
             info: info.clone(),
             field_infos,
             postings,
+            terms,
             stored,
             norms,
             term_vectors,
@@ -331,12 +363,36 @@ impl IndexReader {
         let mut terms = BTreeSet::new();
         for segment in &self.segments {
             if let Some(info) = segment.field_infos.field_info(field)
-                && let Some(dictionary) = segment.postings.terms(info.number())
+                && let Some(mut iter) = segment.terms.terms_enum(info.number())
             {
-                terms.extend(dictionary.keys().cloned());
+                while let Ok(Some((term, _))) = iter.next() {
+                    terms.insert(term);
+                }
             }
         }
         terms.into_iter().collect()
+    }
+
+    /// The smallest term of `field` at or after `term` in byte order, across
+    /// every segment, or `None` when no such term exists.
+    pub fn seek_ceil(&self, field: &str, term: &str) -> Option<String> {
+        let mut best: Option<String> = None;
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let Some(mut iter) = segment.terms.terms_enum(info.number()) else {
+                continue;
+            };
+            if let Ok(Some((found, _))) = iter.seek_ceil(term)
+                && best
+                    .as_deref()
+                    .is_none_or(|current| found.as_str() < current)
+            {
+                best = Some(found);
+            }
+        }
+        best
     }
 
     fn segment_for(&self, doc_id: i32) -> Option<&SegmentReader> {
@@ -371,13 +427,13 @@ impl IndexReader {
                 continue;
             };
             let number = info.number();
-            if let Some(postings) = segment.postings.postings(number, term)? {
-                docs.extend(
-                    postings
-                        .iter()
-                        .filter(|posting| segment.is_live(posting.doc as usize))
-                        .map(|posting| segment.doc_base + posting.doc),
-                );
+            let Some(term_info) = segment.terms.term_info(number, term) else {
+                continue;
+            };
+            for posting in &segment.postings.postings(number, term_info)? {
+                if segment.is_live(posting.doc as usize) {
+                    docs.push(segment.doc_base + posting.doc);
+                }
             }
         }
         docs.sort_unstable();
@@ -392,13 +448,13 @@ impl IndexReader {
                 continue;
             };
             let number = info.number();
-            if let Some(postings) = segment.postings.postings(number, term)? {
-                entries.extend(
-                    postings
-                        .iter()
-                        .filter(|posting| segment.is_live(posting.doc as usize))
-                        .map(|posting| (segment.doc_base + posting.doc, posting.freq)),
-                );
+            let Some(term_info) = segment.terms.term_info(number, term) else {
+                continue;
+            };
+            for posting in &segment.postings.postings(number, term_info)? {
+                if segment.is_live(posting.doc as usize) {
+                    entries.push((segment.doc_base + posting.doc, posting.freq));
+                }
             }
         }
         entries.sort_unstable_by_key(|&(doc, _)| doc);
@@ -413,15 +469,16 @@ impl IndexReader {
                 continue;
             };
             let number = info.number();
-            if let Some(postings) = segment.postings.postings(number, term)? {
-                for posting in postings {
-                    if segment.is_live(posting.doc as usize) {
-                        entries.push((
-                            segment.doc_base + posting.doc,
-                            posting.freq,
-                            posting.positions,
-                        ));
-                    }
+            let Some(term_info) = segment.terms.term_info(number, term) else {
+                continue;
+            };
+            for posting in segment.postings.postings(number, term_info)? {
+                if segment.is_live(posting.doc as usize) {
+                    entries.push((
+                        segment.doc_base + posting.doc,
+                        posting.freq,
+                        posting.positions,
+                    ));
                 }
             }
         }
@@ -434,7 +491,7 @@ impl IndexReader {
         let mut total = 0;
         for segment in &self.segments {
             if let Some(info) = segment.field_infos.field_info(field)
-                && let Some(term_info) = segment.postings.term_info(info.number(), term)
+                && let Some(term_info) = segment.terms.term_info(info.number(), term)
             {
                 total += term_info.doc_freq;
             }

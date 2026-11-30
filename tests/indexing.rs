@@ -425,6 +425,11 @@ fn stop_analyzer_drops_stop_words_when_indexing() {
     assert_eq!(reader.postings("body", "quick").unwrap(), vec![0]);
     assert_eq!(reader.postings("body", "the").unwrap(), vec![]);
     assert_eq!(reader.terms("body"), vec!["brown", "fox", "quick"]);
+    assert_eq!(reader.doc_freq("body", "fox"), 1);
+    // `seek_ceil` runs off the FST terms dictionary.
+    assert_eq!(reader.seek_ceil("body", "e"), Some("fox".to_string()));
+    assert_eq!(reader.seek_ceil("body", "quick"), Some("quick".to_string()));
+    assert_eq!(reader.seek_ceil("body", "zzz"), None);
 }
 
 #[test]

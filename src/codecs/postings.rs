@@ -1,30 +1,32 @@
 //! The postings file format.
 //!
 //! This is a ruscene-native format (not yet byte-compatible with Lucene). It
-//! stores, per indexed field, an in-memory-loadable term dictionary alongside a
-//! postings section:
+//! stores each indexed field's postings in one section preceded by a small
+//! per-field header; the term dictionary that indexes into that section lives in
+//! the separate [`terms_dict`](super::terms_dict) files (`.tim`/`.tmd`/`.tip`):
 //!
 //! ```text
-//! payload  --> FieldCount, Field*, PostingsSection
-//! Field    --> FieldNumber, HasPositions, TermCount, Term*
-//! Term     --> Term, DocFreq, Offset, Length
+//! payload     --> FieldCount, FieldHeader*, PostingsSection
+//! FieldHeader --> FieldNumber, HasPositions
 //! ```
 //!
-//! `Offset` is relative to the start of `PostingsSection`, so a reader can seek
-//! straight to one term's postings. Within a term, document ids are
-//! delta-encoded, followed by per-document frequencies and (when the field has
-//! positions) delta-encoded positions.
+//! The offsets recorded in a term's [`TermInfo`] are relative to the start of
+//! `PostingsSection`, so a reader can seek straight to one term's postings.
+//! Within a term, document ids are delta-encoded, followed by per-document
+//! frequencies and (when the field has positions) delta-encoded positions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::store::{ByteArrayDataOutput, DataOutput, IndexInput};
 
+use super::terms_dict::{FieldTerms, TermsFiles, TermsWriter};
+
 /// Codec name written into a postings file header.
 pub const POSTINGS_CODEC: &str = "RuscenePostings";
 
 /// On-disk version of the postings layout.
-pub const POSTINGS_VERSION: i32 = 1;
+pub const POSTINGS_VERSION: i32 = 2;
 
 /// One document's entry for a term.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,33 +61,62 @@ pub struct TermInfo {
     pub length: i32,
 }
 
-/// Writes the postings payload (framing excluded).
-pub fn write(out: &mut dyn DataOutput, fields: &[FieldPostings]) -> Result<()> {
-    // Encode each term's postings first so offsets are known before the
-    // dictionary that points at them is written.
-    let mut dictionary = ByteArrayDataOutput::new();
+/// The two payloads a postings write produces.
+#[derive(Clone, Debug)]
+pub struct PostingsFiles {
+    /// The `.pst` payload (framing excluded).
+    pub pst: Vec<u8>,
+    /// The `.tim`/`.tmd`/`.tip` payloads.
+    pub terms: TermsFiles,
+}
+
+/// Encodes `fields` into a postings payload and its term dictionary.
+pub fn write_all(fields: &[FieldPostings]) -> Result<PostingsFiles> {
+    // Encode each term's postings first so the offsets are known before the
+    // dictionary that points at them is built.
+    let mut headers = ByteArrayDataOutput::new();
     let mut section = ByteArrayDataOutput::new();
+    let mut dictionaries: Vec<FieldTerms> = Vec::with_capacity(fields.len());
 
-    dictionary.write_vint(fields.len() as i32)?;
+    headers.write_vint(fields.len() as i32)?;
     for field in fields {
-        dictionary.write_vint(field.field_number)?;
-        dictionary.write_byte(field.has_positions as u8)?;
-        dictionary.write_vint(field.terms.len() as i32)?;
+        headers.write_vint(field.field_number)?;
+        headers.write_byte(field.has_positions as u8)?;
 
+        let mut terms = BTreeMap::new();
         for (term, postings) in &field.terms {
             let offset = section.len() as u64;
             let encoded = encode_term(postings, field.has_positions);
             section.write_bytes(&encoded)?;
-
-            dictionary.write_string(term)?;
-            dictionary.write_vint(postings.len() as i32)?;
-            dictionary.write_vlong(offset as i64)?;
-            dictionary.write_vint(encoded.len() as i32)?;
+            terms.insert(
+                term.clone(),
+                TermInfo {
+                    doc_freq: postings.len() as i32,
+                    offset,
+                    length: encoded.len() as i32,
+                },
+            );
         }
+        dictionaries.push(FieldTerms {
+            field_number: field.field_number,
+            terms,
+        });
     }
 
-    out.write_bytes(&dictionary.into_bytes())?;
-    out.write_bytes(&section.into_bytes())
+    let mut pst = ByteArrayDataOutput::new();
+    pst.write_bytes(&headers.into_bytes())?;
+    pst.write_bytes(&section.into_bytes())?;
+
+    let mut writer = TermsWriter::new();
+    for field in dictionaries {
+        writer.add_field(field);
+    }
+    let terms = writer.write()?;
+
+    Ok(PostingsFiles {
+        pst: pst.into_bytes(),
+        terms,
+    })
 }
 
 /// Encodes one term's postings.
@@ -115,18 +146,17 @@ fn encode_term(postings: &[Posting], has_positions: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Reads a postings file payload that [`write()`] produced.
+/// Reads a postings file payload that [`write_all()`] produced.
 pub struct PostingsReader {
     /// Positioned at the start of the postings section and used as a template:
     /// each lookup clones it so repeated lookups can seek forward independently.
     input: Box<dyn IndexInput>,
     postings_start: u64,
-    dictionary: BTreeMap<i32, BTreeMap<String, TermInfo>>,
     position_fields: BTreeSet<i32>,
 }
 
 impl PostingsReader {
-    /// Loads the term dictionary from `input`, which must be positioned at the
+    /// Loads the per-field headers from `input`, which must be positioned at the
     /// start of the postings payload.
     pub fn open(mut input: Box<dyn IndexInput>) -> Result<PostingsReader> {
         let field_count = input.read_vint()?;
@@ -136,57 +166,20 @@ impl PostingsReader {
             )));
         }
 
-        let mut dictionary = BTreeMap::new();
         let mut position_fields = BTreeSet::new();
         for _ in 0..field_count {
             let field_number = input.read_vint()?;
-            let has_positions = input.read_byte()? != 0;
-            if has_positions {
+            if input.read_byte()? != 0 {
                 position_fields.insert(field_number);
             }
-            let term_count = input.read_vint()?;
-            if term_count < 0 {
-                return Err(Error::corrupt(format!("negative term count: {term_count}")));
-            }
-
-            let mut terms = BTreeMap::new();
-            for _ in 0..term_count {
-                let term = input.read_string()?;
-                let doc_freq = input.read_vint()?;
-                let offset = input.read_vlong()? as u64;
-                let length = input.read_vint()?;
-                terms.insert(
-                    term,
-                    TermInfo {
-                        doc_freq,
-                        offset,
-                        length,
-                    },
-                );
-            }
-            dictionary.insert(field_number, terms);
         }
 
         let postings_start = input.file_pointer();
         Ok(PostingsReader {
             input,
             postings_start,
-            dictionary,
             position_fields,
         })
-    }
-
-    /// The term dictionary for `field_number`, if the field is indexed.
-    pub fn terms(&self, field_number: i32) -> Option<&BTreeMap<String, TermInfo>> {
-        self.dictionary.get(&field_number)
-    }
-
-    /// Looks up a term's dictionary entry.
-    pub fn term_info(&self, field_number: i32, term: &str) -> Option<TermInfo> {
-        self.dictionary
-            .get(&field_number)
-            .and_then(|terms| terms.get(term))
-            .copied()
     }
 
     /// Whether positions are stored for `field_number`.
@@ -194,11 +187,8 @@ impl PostingsReader {
         self.position_fields.contains(&field_number)
     }
 
-    /// Decodes the postings for `term`, or `None` if the term is absent.
-    pub fn postings(&self, field_number: i32, term: &str) -> Result<Option<Vec<Posting>>> {
-        let Some(info) = self.term_info(field_number, term) else {
-            return Ok(None);
-        };
+    /// Decodes the postings that `info` points at.
+    pub fn postings(&self, field_number: i32, info: TermInfo) -> Result<Vec<Posting>> {
         let mut input = self.input.clone_box();
         input.seek(self.postings_start + info.offset)?;
 
@@ -240,13 +230,14 @@ impl PostingsReader {
             });
         }
 
-        Ok(Some(postings))
+        Ok(postings)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::store::{ByteArrayDataInput, ByteArrayDataOutput};
+    use crate::codecs::terms_dict::TermsDictReader;
+    use crate::store::ByteArrayDataInput;
 
     use super::*;
 
@@ -303,26 +294,33 @@ mod tests {
     #[test]
     fn roundtrip_preserves_postings() {
         let fields = sample();
-        let mut out = ByteArrayDataOutput::new();
-        write(&mut out, &fields).unwrap();
+        let written = write_all(&fields).unwrap();
 
-        let reader =
-            PostingsReader::open(Box::new(ByteArrayDataInput::new(out.into_bytes()))).unwrap();
+        let reader = PostingsReader::open(Box::new(ByteArrayDataInput::new(written.pst))).unwrap();
+        let terms =
+            TermsDictReader::open(written.terms.tim, &written.terms.tmd, &written.terms.tip)
+                .unwrap();
 
-        let fox = reader.postings(0, "fox").unwrap().unwrap();
+        let fox = reader
+            .postings(0, terms.term_info(0, "fox").unwrap())
+            .unwrap();
         assert_eq!(fox.len(), 2);
         assert_eq!(fox[0].doc, 0);
         assert_eq!(fox[1].positions, vec![1, 4]);
         assert!(reader.has_positions(0));
 
-        let quick = reader.postings(0, "quick").unwrap().unwrap();
+        let quick = reader
+            .postings(0, terms.term_info(0, "quick").unwrap())
+            .unwrap();
         assert_eq!(quick[0].freq, 1);
 
-        let rust = reader.postings(1, "rust").unwrap().unwrap();
+        let rust = reader
+            .postings(1, terms.term_info(1, "rust").unwrap())
+            .unwrap();
         assert_eq!(rust[0].doc, 1);
         assert!(rust[0].positions.is_empty());
         assert!(!reader.has_positions(1));
 
-        assert!(reader.postings(0, "missing").unwrap().is_none());
+        assert!(terms.term_info(0, "missing").is_none());
     }
 }

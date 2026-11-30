@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, doc_values, live_docs, norms, postings, stored_fields,
-    term_vectors, write_compound_file, write_footer, write_index_header,
+    POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, doc_values, live_docs, norms,
+    postings, stored_fields, term_vectors, write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::Result;
@@ -404,6 +404,8 @@ impl IndexWriter {
         )?;
         files.insert(field_infos_file);
 
+        let written = postings::write_all(&data.postings)?;
+
         let postings_file = format!("{name}.pst");
         write_index_file(
             &*self.directory,
@@ -411,9 +413,42 @@ impl IndexWriter {
             POSTINGS_CODEC,
             POSTINGS_VERSION,
             &id,
-            |out| postings::write(out, &data.postings),
+            |out| out.write_bytes(&written.pst),
         )?;
         files.insert(postings_file);
+
+        let tim_file = format!("{name}.tim");
+        write_index_file(
+            &*self.directory,
+            &tim_file,
+            TERMS_CODEC,
+            TERMS_VERSION,
+            &id,
+            |out| out.write_bytes(&written.terms.tim),
+        )?;
+        files.insert(tim_file);
+
+        let tmd_file = format!("{name}.tmd");
+        write_index_file(
+            &*self.directory,
+            &tmd_file,
+            TERMS_CODEC,
+            TERMS_VERSION,
+            &id,
+            |out| out.write_bytes(&written.terms.tmd),
+        )?;
+        files.insert(tmd_file);
+
+        let tip_file = format!("{name}.tip");
+        write_index_file(
+            &*self.directory,
+            &tip_file,
+            TERMS_CODEC,
+            TERMS_VERSION,
+            &id,
+            |out| out.write_bytes(&written.terms.tip),
+        )?;
+        files.insert(tip_file);
 
         let norms_file = format!("{name}.nrm");
         write_index_file(

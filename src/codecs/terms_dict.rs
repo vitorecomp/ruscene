@@ -30,6 +30,12 @@ use crate::util::fst::{ByteSequenceOutputs, Fst, FstCompiler, FstEnum};
 
 use super::postings::TermInfo;
 
+/// Codec name written into each terms file header.
+pub const TERMS_CODEC: &str = "RusceneTerms";
+
+/// On-disk version of the terms dictionary layout.
+pub const TERMS_VERSION: i32 = 1;
+
 /// The most terms one block holds, bounding the scan a seek may perform.
 const BLOCK_MAX_TERMS: usize = 24;
 
@@ -311,6 +317,15 @@ impl TermsDictReader {
         self.fields
             .get(&field_number)
             .map(|(meta, _)| (meta.min_term.as_str(), meta.max_term.as_str()))
+    }
+
+    /// Looks up a single term's dictionary entry, or `None` when it is absent.
+    pub fn term_info(&self, field_number: i32, term: &str) -> Option<TermInfo> {
+        let mut iter = self.terms_enum(field_number)?;
+        match iter.seek_ceil(term) {
+            Ok(Some((found, info))) if found.as_str() == term => Some(info),
+            _ => None,
+        }
     }
 
     /// Opens a cursor over `field_number`'s terms, or `None` if it is absent.
