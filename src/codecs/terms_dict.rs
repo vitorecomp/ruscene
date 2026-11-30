@@ -283,8 +283,8 @@ impl TermsDictReader {
         for _ in 0..tip_field_count {
             let field_number = tip_input.read_vint()?;
             let tip_len = tip_input.read_vint()?;
-            if tip_len < 0 {
-                return Err(Error::corrupt("negative terms FST length"));
+            if tip_len < 0 || tip_len as usize > tip_input.remaining() {
+                return Err(Error::corrupt("implausible terms FST length"));
             }
             let mut fst_bytes = vec![0u8; tip_len as usize];
             tip_input.read_bytes(&mut fst_bytes)?;
@@ -329,20 +329,23 @@ impl TermsDictReader {
         let mut input = ByteArrayDataInput::from_slice(&self.tim);
         input.seek(fp)?;
         let prefix_len = input.read_vint()?;
-        if prefix_len < 0 {
-            return Err(Error::corrupt("negative block prefix length"));
+        if prefix_len < 0 || prefix_len as usize > input.remaining() {
+            return Err(Error::corrupt("implausible block prefix length"));
         }
         let mut prefix = vec![0u8; prefix_len as usize];
         input.read_bytes(&mut prefix)?;
         let num_terms = input.read_vint()?;
-        if num_terms < 0 {
-            return Err(Error::corrupt("negative block term count"));
+        // Each term needs at least a suffix-length vint, a doc-freq vint, an
+        // offset vlong and a length vint, so a count above the remaining byte
+        // count cannot be honest — bound the reservation before allocating.
+        if num_terms < 0 || num_terms as usize > input.remaining() {
+            return Err(Error::corrupt("implausible block term count"));
         }
         let mut terms = Vec::with_capacity(num_terms as usize);
         for _ in 0..num_terms {
             let suffix_len = input.read_vint()?;
-            if suffix_len < 0 {
-                return Err(Error::corrupt("negative block suffix length"));
+            if suffix_len < 0 || suffix_len as usize > input.remaining() {
+                return Err(Error::corrupt("implausible block suffix length"));
             }
             let mut bytes = prefix.clone();
             let mut suffix = vec![0u8; suffix_len as usize];
@@ -416,8 +419,14 @@ impl TermsEnum<'_> {
                 self.index = index + 1;
                 Ok(Some(entry))
             }
-            // Every term in the block is below `target`; continue from the next.
+            // Unreachable for writer-produced dictionaries: the FST selects the
+            // block whose last term is >= `target`, so that block always holds a
+            // term >= `target`. Guard the invariant rather than trust it.
             None => {
+                debug_assert!(
+                    false,
+                    "terms FST selected a block with no term >= the target"
+                );
                 self.index = self.current.len();
                 self.next()
             }
@@ -568,6 +577,37 @@ mod tests {
         let mut two = reader.terms_enum(2).unwrap();
         assert_eq!(two.next().unwrap().unwrap().0, "beta");
         assert!(two.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn implausible_lengths_are_rejected_not_allocated() {
+        // An implausible .tip FST length must be rejected without allocating it.
+        let mut tmd = ByteArrayDataOutput::new();
+        tmd.write_vint(1).unwrap();
+        tmd.write_vint(0).unwrap();
+        tmd.write_vlong(0).unwrap();
+        tmd.write_string("").unwrap();
+        tmd.write_string("").unwrap();
+        tmd.write_vlong(0).unwrap();
+        let mut tip = ByteArrayDataOutput::new();
+        tip.write_vint(1).unwrap();
+        tip.write_vint(0).unwrap();
+        tip.write_vint(i32::MAX).unwrap();
+        assert!(TermsDictReader::open(Vec::new(), &tmd.into_bytes(), &tip.into_bytes()).is_err());
+
+        // An implausible block prefix length must be rejected on read.
+        let mut writer = TermsWriter::new();
+        writer.add_field(FieldTerms {
+            field_number: 0,
+            terms: sample_terms(),
+        });
+        let files = writer.write().unwrap();
+        let mut tim = files.tim.clone();
+        // Overwrite the first block's prefix-length vint with `i32::MAX`.
+        tim[..5].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x07]);
+        let reader = TermsDictReader::open(tim, &files.tmd, &files.tip).unwrap();
+        let mut iter = reader.terms_enum(0).unwrap();
+        assert!(iter.next().is_err());
     }
 
     #[test]
