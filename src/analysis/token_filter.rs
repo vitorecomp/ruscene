@@ -883,6 +883,69 @@ impl TokenFilter for PatternReplaceFilter {
     }
 }
 
+/// Collapses all tokens into one sorted, deduplicated fingerprint.
+///
+/// Lucene's `FingerprintFilter`: the terms are sorted, deduplicated and joined
+/// with `separator`, and the result is truncated at a separator boundary so it
+/// never exceeds `max_output_size` bytes. The single output token sits at
+/// position `0` with empty offsets.
+#[derive(Clone, Debug)]
+pub struct FingerprintFilter {
+    separator: char,
+    max_output_size: usize,
+}
+
+impl FingerprintFilter {
+    /// Creates a fingerprint filter using `separator` between terms.
+    pub fn new(separator: char, max_output_size: usize) -> Self {
+        FingerprintFilter {
+            separator,
+            max_output_size,
+        }
+    }
+}
+
+impl Default for FingerprintFilter {
+    fn default() -> Self {
+        FingerprintFilter::new(' ', 255)
+    }
+}
+
+impl TokenFilter for FingerprintFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut terms: Vec<String> = tokens.into_iter().map(|token| token.term).collect();
+        terms.sort();
+        terms.dedup();
+
+        let mut fingerprint = String::new();
+        for term in terms {
+            let mut candidate = fingerprint.clone();
+            if !candidate.is_empty() {
+                candidate.push(self.separator);
+            }
+            candidate.push_str(&term);
+            if candidate.len() > self.max_output_size {
+                break;
+            }
+            fingerprint = candidate;
+        }
+
+        if fingerprint.is_empty() {
+            return Vec::new();
+        }
+        vec![Token {
+            term: fingerprint,
+            position: 0,
+            start_offset: 0,
+            end_offset: 0,
+        }]
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,5 +1150,27 @@ mod tests {
         let first_only = PatternReplaceFilter::new("[0-9]+", "#", false).unwrap();
         let tokens = first_only.filter(vec![token("a1b22", 0)]);
         assert_eq!(tokens[0].term, "a#b22");
+    }
+
+    #[test]
+    fn fingerprint_filter_sorts_dedupes_and_truncates() {
+        let filter = FingerprintFilter::new(' ', 255);
+        let tokens = filter.filter(vec![
+            token("fox", 0),
+            token("brown", 1),
+            token("fox", 2),
+            token("dog", 3),
+        ]);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].term, "brown dog fox");
+        assert_eq!(tokens[0].position, 0);
+
+        // A tight budget truncates at a separator boundary.
+        let tight = FingerprintFilter::new(' ', 10);
+        let tokens = tight.filter(vec![token("brown", 0), token("dog", 1), token("fox", 2)]);
+        assert_eq!(tokens[0].term, "brown dog");
+
+        // No tokens, no fingerprint.
+        assert!(FingerprintFilter::default().filter(Vec::new()).is_empty());
     }
 }
