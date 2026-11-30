@@ -936,3 +936,32 @@ fn field_exists_query_matches_indexed_and_doc_value_fields() {
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 2]);
 }
+
+#[test]
+fn built_in_similarity_models_score_differently() {
+    use ruscene::search::{BooleanSimilarity, ClassicSimilarity};
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for body in ["fox fox fox", "fox once"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+
+    // Boolean scoring ignores term frequency: both docs score the same.
+    let boolean =
+        IndexSearcher::with_similarity(reader.reopen().unwrap(), BooleanSimilarity::new());
+    let flat = boolean.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert_eq!(flat.total_hits, 2);
+    assert!(flat.score_docs.iter().all(|hit| hit.score == 1.0));
+
+    // Classic scoring favors the higher term frequency.
+    let classic = IndexSearcher::with_similarity(reader, ClassicSimilarity::new());
+    let ranked = classic.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert_eq!(ranked.score_docs[0].doc, 0);
+    assert!(ranked.score_docs[0].score > ranked.score_docs[1].score);
+}

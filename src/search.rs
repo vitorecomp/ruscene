@@ -36,7 +36,7 @@ pub use query::{
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
-pub use similarity::{BM25Similarity, Similarity};
+pub use similarity::{BM25Similarity, BooleanSimilarity, ClassicSimilarity, Similarity};
 pub use sort::{Sort, SortField};
 pub use spans::{Span, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery};
 pub use spell::DirectSpellChecker;
