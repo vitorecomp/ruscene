@@ -564,6 +564,22 @@ fn top_score_collector_matches_search() {
 }
 
 #[test]
+fn query_parser_applies_boosts() {
+    let searcher = build_searcher();
+    let parser = QueryParser::new();
+
+    let plain = parser.parse("body:brown").unwrap();
+    let boosted = parser.parse("body:brown^10").unwrap();
+    let plain_hits = searcher.search(plain.as_ref(), 10).unwrap();
+    let boosted_hits = searcher.search(boosted.as_ref(), 10).unwrap();
+
+    assert_eq!(plain_hits.doc_ids(), boosted_hits.doc_ids());
+    assert!(
+        (boosted_hits.score_docs[0].score - plain_hits.score_docs[0].score * 10.0).abs() < 1e-4
+    );
+}
+
+#[test]
 fn term_in_set_query_matches_any_of_the_terms() {
     let searcher = build_searcher();
 

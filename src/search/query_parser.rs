@@ -9,6 +9,7 @@
 //! * `pre*`, `*mid*`, `t?rm` — prefix and wildcard queries
 //! * `term~` and `term~2` — fuzzy queries (default edit distance 2)
 //! * `/a.*z/` and `field:/a.*z/` — regular expression queries
+//! * `term^2` and `"a phrase"^2` — boosts
 //! * `[a TO z]`, `{a TO z]` — term range queries
 //! * `+term` (must), `-term` (must not), `NOT term`
 //! * `AND`, `OR` and parentheses for grouping
@@ -21,8 +22,8 @@ use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::error::{Error, Result};
 
 use super::{
-    BooleanQuery, FuzzyQuery, MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery,
-    Query, RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    BooleanQuery, BoostQuery, FuzzyQuery, MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery,
+    PrefixQuery, Query, RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 
 /// Parses query strings into [`Query`] trees.
@@ -426,40 +427,65 @@ impl Parser {
 
     /// Parses the next atom using `field` as its default field.
     fn parse_atom_for_field(&mut self, field: &str) -> Result<Box<dyn Query>> {
-        match self.advance() {
+        let query = match self.advance() {
             Some(Lexeme::LParen) => {
                 let saved = std::mem::replace(&mut self.field, field.to_string());
                 let parsed = self.parse_or();
                 self.field = saved;
                 let clauses = parsed?;
                 match self.advance() {
-                    Some(Lexeme::RParen) => Ok(combine(clauses)),
-                    _ => Err(Error::illegal_argument("missing ')' in query")),
+                    Some(Lexeme::RParen) => combine(clauses),
+                    _ => return Err(Error::illegal_argument("missing ')' in query")),
                 }
             }
-            Some(Lexeme::Phrase { text, slop }) => Ok(self.phrase_for(field, &text, slop)),
+            Some(Lexeme::Phrase { text, slop }) => self.phrase_for(field, &text, slop),
             Some(Lexeme::Range {
                 lower,
                 upper,
                 include_lower,
                 include_upper,
-            }) => Ok(Box::new(TermRangeQuery::new(
+            }) => Box::new(TermRangeQuery::new(
                 field,
                 self.range_bound(field, &lower),
                 self.range_bound(field, &upper),
                 include_lower,
                 include_upper,
-            ))),
-            Some(Lexeme::Word(word)) => self.parse_item(field, &word),
-            Some(Lexeme::Regex(pattern)) => Ok(Box::new(RegexpQuery::new(field, pattern)?)),
-            other => Err(Error::illegal_argument(format!(
-                "unexpected token in query: {other:?}"
-            ))),
+            )),
+            Some(Lexeme::Word(word)) => self.parse_item(field, &word)?,
+            Some(Lexeme::Regex(pattern)) => Box::new(RegexpQuery::new(field, pattern)?),
+            other => {
+                return Err(Error::illegal_argument(format!(
+                    "unexpected token in query: {other:?}"
+                )));
+            }
+        };
+        self.apply_trailing_boost(query)
+    }
+
+    /// Wraps `query` in a [`BoostQuery`] when a `^boost` lexeme follows.
+    fn apply_trailing_boost(&mut self, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
+        if let Some(Lexeme::Word(word)) = self.peek()
+            && let Some(rest) = word.strip_prefix('^')
+            && let Ok(boost) = rest.parse::<f32>()
+        {
+            self.advance();
+            return Ok(Box::new(BoostQuery::new(query, boost)));
         }
+        Ok(query)
     }
 
     /// Builds the query for a bare word: wildcard, prefix, fuzzy or term.
     fn parse_item(&self, field: &str, word: &str) -> Result<Box<dyn Query>> {
+        let (word, boost) = split_boost(word);
+        let base = self.parse_unboosted_item(field, word)?;
+        Ok(match boost {
+            Some(boost) => Box::new(BoostQuery::new(base, boost)),
+            None => base,
+        })
+    }
+
+    /// Builds the query for a bare word, ignoring any `^boost` suffix.
+    fn parse_unboosted_item(&self, field: &str, word: &str) -> Result<Box<dyn Query>> {
         if word == "*" {
             return Ok(Box::new(MatchAllDocsQuery));
         }
@@ -541,6 +567,21 @@ fn split_fuzzy(word: &str) -> Option<(String, usize)> {
         digits.parse::<usize>().ok()?
     };
     Some((base.to_string(), edits))
+}
+
+/// Splits a `term^2` word into its term and boost, if the suffix is a number.
+fn split_boost(word: &str) -> (&str, Option<f32>) {
+    let Some(index) = word.rfind('^') else {
+        return (word, None);
+    };
+    let base = &word[..index];
+    if base.is_empty() {
+        return (word, None);
+    }
+    match word[index + 1..].parse::<f32>() {
+        Ok(boost) => (base, Some(boost)),
+        Err(_) => (word, None),
+    }
 }
 
 /// A query matching no documents.
@@ -642,5 +683,30 @@ mod tests {
         assert_eq!(split_fuzzy("quick~"), Some(("quick".to_string(), 2)));
         assert_eq!(split_fuzzy("quick~1"), Some(("quick".to_string(), 1)));
         assert_eq!(split_fuzzy("quick"), None);
+    }
+
+    #[test]
+    fn splits_and_parses_boosts() {
+        assert_eq!(split_boost("fox^2"), ("fox", Some(2.0)));
+        assert_eq!(split_boost("fox^"), ("fox^", None));
+        assert_eq!(split_boost("fox^bar"), ("fox^bar", None));
+        assert_eq!(split_boost("fox"), ("fox", None));
+
+        let parser = QueryParser::new();
+        assert!(parser.parse("fox^2").unwrap().describe().contains('^'));
+        assert!(
+            parser
+                .parse("\"quick fox\"^3")
+                .unwrap()
+                .describe()
+                .contains('^')
+        );
+        assert!(
+            parser
+                .parse("body:fox^0.5")
+                .unwrap()
+                .describe()
+                .contains("^ 0.5")
+        );
     }
 }
