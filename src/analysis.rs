@@ -20,7 +20,8 @@ pub use char_filter::{
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
-    ASCIIFoldingFilter, EdgeNGramTokenFilter, LengthFilter, LowerCaseFilter, NGramTokenFilter,
-    PorterStemFilter, ShingleFilter, StopFilter, SynonymFilter, TokenFilter,
+    ASCIIFoldingFilter, CommonGramsFilter, EdgeNGramTokenFilter, ElisionFilter, LengthFilter,
+    LimitTokenCountFilter, LowerCaseFilter, NGramTokenFilter, PorterStemFilter,
+    ReverseStringFilter, ShingleFilter, StopFilter, SynonymFilter, TokenFilter, TrimFilter,
 };
 pub use tokenizer::Token;

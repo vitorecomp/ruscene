@@ -488,6 +488,226 @@ impl TokenFilter for SynonymFilter {
     }
 }
 
+/// Reverses each token's characters.
+///
+/// Lucene's `ReverseStringFilter`; indexing reversed terms lets a prefix query
+/// match suffixes of the original words.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReverseStringFilter;
+
+impl ReverseStringFilter {
+    /// Creates a reversing filter.
+    pub const fn new() -> Self {
+        ReverseStringFilter
+    }
+}
+
+impl TokenFilter for ReverseStringFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = token.term.chars().rev().collect();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Trims leading and trailing whitespace from each token's term.
+///
+/// Lucene's `TrimFilter`; tokens that become empty are dropped. Offsets are
+/// adjusted so highlighting still points at the trimmed text.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrimFilter;
+
+impl TrimFilter {
+    /// Creates a trimming filter.
+    pub const fn new() -> Self {
+        TrimFilter
+    }
+}
+
+impl TokenFilter for TrimFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        tokens
+            .into_iter()
+            .filter_map(|token| {
+                let trimmed = token.term.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let leading = token.term.len() - token.term.trim_start().len();
+                let trailing = token.term.len() - token.term.trim_end().len();
+                Some(Token {
+                    term: trimmed.to_string(),
+                    position: token.position,
+                    start_offset: token.start_offset + leading,
+                    end_offset: token.end_offset.saturating_sub(trailing),
+                })
+            })
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Strips a leading article before an apostrophe, as in French elision.
+///
+/// Lucene's `ElisionFilter`: `"l'avion"` becomes `"avion"` when `l` is in the
+/// article set. The default set is Lucene's French one.
+#[derive(Clone, Debug)]
+pub struct ElisionFilter {
+    articles: BTreeSet<String>,
+    delimiter: char,
+}
+
+impl Default for ElisionFilter {
+    fn default() -> Self {
+        ElisionFilter::new(["l", "d", "j", "qu", "n", "m", "t", "s", "c"])
+    }
+}
+
+impl ElisionFilter {
+    /// Creates a filter removing the given articles before an apostrophe.
+    pub fn new<I, S>(articles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        ElisionFilter {
+            articles: articles.into_iter().map(Into::into).collect(),
+            delimiter: '\'',
+        }
+    }
+
+    /// Sets the character that separates the article from the word.
+    pub fn with_delimiter(mut self, delimiter: char) -> Self {
+        self.delimiter = delimiter;
+        self
+    }
+}
+
+impl TokenFilter for ElisionFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        tokens
+            .into_iter()
+            .map(|token| {
+                let Some((prefix, rest)) = token.term.split_once(self.delimiter) else {
+                    return token;
+                };
+                if !self.articles.contains(prefix) || rest.is_empty() {
+                    return token;
+                }
+                let removed = prefix.len() + self.delimiter.len_utf8();
+                Token {
+                    term: rest.to_string(),
+                    position: token.position,
+                    start_offset: token.start_offset + removed,
+                    end_offset: token.end_offset,
+                }
+            })
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Keeps only the first `max` tokens of the stream.
+///
+/// Lucene's `LimitTokenCountFilter`.
+#[derive(Clone, Copy, Debug)]
+pub struct LimitTokenCountFilter {
+    max: usize,
+}
+
+impl LimitTokenCountFilter {
+    /// Creates a filter keeping at most `max` tokens.
+    pub const fn new(max: usize) -> Self {
+        LimitTokenCountFilter { max }
+    }
+}
+
+impl TokenFilter for LimitTokenCountFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        tokens.truncate(self.max);
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Emits bigrams around common words, keeping the original tokens.
+///
+/// Lucene's `CommonGramsFilter`. A bigram `"common next"` is produced whenever
+/// the token before it is a common word. The bigram shares the second word's
+/// position, and offsets span both words.
+#[derive(Clone, Debug, Default)]
+pub struct CommonGramsFilter {
+    words: BTreeSet<String>,
+    output_unigrams: bool,
+}
+
+impl CommonGramsFilter {
+    /// Creates a filter treating `words` as the common grams.
+    pub fn new<I, S>(words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        CommonGramsFilter {
+            words: words.into_iter().map(Into::into).collect(),
+            output_unigrams: true,
+        }
+    }
+
+    /// Sets whether the original single tokens are also emitted.
+    pub fn with_output_unigrams(mut self, output_unigrams: bool) -> Self {
+        self.output_unigrams = output_unigrams;
+        self
+    }
+
+    /// Whether `word` is a common gram.
+    pub fn is_common(&self, word: &str) -> bool {
+        self.words.contains(word)
+    }
+}
+
+impl TokenFilter for CommonGramsFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            if self.output_unigrams {
+                result.push(token.clone());
+            }
+            if index == 0 {
+                continue;
+            }
+            let previous = &tokens[index - 1];
+            if self.words.contains(&previous.term) {
+                result.push(Token {
+                    term: format!("{} {}", previous.term, token.term),
+                    position: token.position,
+                    start_offset: previous.start_offset,
+                    end_offset: token.end_offset,
+                });
+            }
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +821,49 @@ mod tests {
         ]);
         let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["ab", "abc"]);
+    }
+
+    #[test]
+    fn reverse_filter_reverses_terms() {
+        let tokens = ReverseStringFilter::new().filter(vec![token("lucene", 0)]);
+        assert_eq!(tokens[0].term, "enecul");
+    }
+
+    #[test]
+    fn trim_filter_trims_and_drops_empty() {
+        let tokens =
+            TrimFilter::new().filter(vec![token("  fox  ", 0), token("   ", 1), token("dog", 2)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["fox", "dog"]);
+        assert_eq!(tokens[0].start_offset, 2);
+    }
+
+    #[test]
+    fn elision_filter_strips_french_articles() {
+        let filter = ElisionFilter::default();
+        let tokens = filter.filter(vec![token("l'avion", 0), token("lune", 1)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["avion", "lune"]);
+        assert_eq!(tokens[0].start_offset, 2);
+    }
+
+    #[test]
+    fn limit_filter_keeps_the_first_tokens() {
+        let tokens =
+            LimitTokenCountFilter::new(2).filter(vec![token("a", 0), token("b", 1), token("c", 2)]);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[1].term, "b");
+    }
+
+    #[test]
+    fn common_grams_filter_emits_bigrams_around_common_words() {
+        let filter = CommonGramsFilter::new(["the", "and"]);
+        let tokens = filter.filter(vec![token("the", 0), token("quick", 1), token("fox", 2)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["the", "quick", "the quick", "fox"]);
+        // The bigram shares the second word's position.
+        assert_eq!(tokens[2].position, 1);
+        assert!(filter.is_common("the"));
+        assert!(!filter.is_common("quick"));
     }
 }
