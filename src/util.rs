@@ -19,6 +19,7 @@ pub mod packed;
 pub mod priority_queue;
 pub mod regex;
 pub mod regexp;
+pub mod small_float;
 pub mod sparse_bitset;
 pub mod string_helper;
 
