@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, check_footer, check_index_header, live_docs,
-    norms, stored_fields,
+    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, TermVector, check_footer, check_index_header,
+    live_docs, norms, stored_fields, term_vectors,
 };
 use crate::error::Result;
 use crate::store::{ChecksumIndexInput, Directory, IOContext};
@@ -24,6 +24,7 @@ struct SegmentReader {
     postings: PostingsReader,
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
+    term_vectors: BTreeMap<i32, Vec<TermVector>>,
     live: Vec<bool>,
     doc_base: i32,
 }
@@ -99,6 +100,29 @@ impl SegmentReader {
             PostingsReader::open(Box::new(input))?
         };
 
+        let term_vectors = if field_infos
+            .as_slice()
+            .iter()
+            .any(FieldInfo::has_term_vectors)
+        {
+            let mut input = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.tvd"), IOContext::DEFAULT)?,
+            );
+            check_index_header(
+                &mut input,
+                term_vectors::TERM_VECTORS_CODEC,
+                term_vectors::TERM_VECTORS_VERSION,
+                term_vectors::TERM_VECTORS_VERSION,
+                id,
+                "",
+            )?;
+            let vectors = term_vectors::read(&mut input)?;
+            check_footer(&mut input)?;
+            vectors
+        } else {
+            BTreeMap::new()
+        };
+
         let live = match info.live_docs_file() {
             Some(file) => {
                 let mut input =
@@ -131,6 +155,7 @@ impl SegmentReader {
             postings,
             stored,
             norms,
+            term_vectors,
             live,
             doc_base,
         })
@@ -409,6 +434,20 @@ impl IndexReader {
             .get(&number)
             .and_then(|bytes| bytes.get(local))
             .copied()
+    }
+
+    /// A live document's term vector for `field`, if the field has term vectors.
+    pub fn term_vector(&self, doc_id: i32, field: &str) -> Option<&TermVector> {
+        let segment = self.segment_for(doc_id)?;
+        let local = (doc_id - segment.doc_base) as usize;
+        if !segment.is_live(local) {
+            return None;
+        }
+        let number = segment.field_infos.field_info(field)?.number();
+        segment
+            .term_vectors
+            .get(&number)
+            .and_then(|docs| docs.get(local))
     }
 
     /// Releases the directory.

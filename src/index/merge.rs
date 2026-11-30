@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::codecs::{FieldPostings, Posting};
+use crate::codecs::{FieldPostings, Posting, TermVector};
 use crate::error::Result;
 
 use super::{FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData};
@@ -42,6 +42,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
 
     let mut postings = Vec::new();
     let mut norms = BTreeMap::new();
+    let mut term_vectors = BTreeMap::new();
     for name in &names {
         let info = reader
             .field_info(name)
@@ -89,6 +90,19 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
             }
             norms.insert(number, bytes);
         }
+
+        if info.has_term_vectors() {
+            let mut docs = vec![TermVector::default(); merged_max_doc as usize];
+            for doc in 0..max_doc {
+                let merged = doc_map[doc as usize];
+                if merged >= 0
+                    && let Some(vector) = reader.term_vector(doc, name)
+                {
+                    docs[merged as usize] = vector.clone();
+                }
+            }
+            term_vectors.insert(number, docs);
+        }
     }
 
     let stored = (0..max_doc)
@@ -106,6 +120,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         postings,
         stored,
         norms,
+        term_vectors,
         max_doc: merged_max_doc,
     })
 }

@@ -29,6 +29,11 @@ impl Field {
         Field::with_type(name, value, FieldType::text())
     }
 
+    /// Creates a tokenized, indexed text field that also stores term vectors.
+    pub fn text_with_vectors(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(name, value, FieldType::text().set_store_term_vectors(true))
+    }
+
     /// Creates an exact-value field indexed as a single term.
     pub fn string(name: impl Into<String>, value: impl Into<String>) -> Self {
         Field::with_type(name, value, FieldType::string())

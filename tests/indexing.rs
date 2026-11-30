@@ -271,6 +271,60 @@ fn update_document_replaces_the_previous_version() {
 }
 
 #[test]
+fn term_vectors_are_stored_and_read_back() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut document = Document::new();
+    document.add(Field::text_with_vectors("body", "the quick fox fox"));
+    document.add(Field::text("title", "ignored"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let vector = reader.term_vector(0, "body").expect("term vector stored");
+    assert_eq!(vector.len(), 3);
+    let fox = vector
+        .terms
+        .iter()
+        .find(|term| term.term == "fox")
+        .expect("fox term");
+    assert_eq!(fox.freq, 2);
+    assert_eq!(fox.positions, vec![2, 3]);
+
+    // Fields without term vectors have none.
+    assert!(reader.term_vector(0, "title").is_none());
+}
+
+#[test]
+fn force_merge_preserves_term_vectors() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    for (title, body) in [("One", "alpha beta"), ("Two", "beta gamma")] {
+        let mut document = Document::new();
+        document.add(Field::text_with_vectors("body", body));
+        document.add(Field::stored("title", title));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+    }
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    let first = reader
+        .term_vector(0, "body")
+        .expect("term vector after merge");
+    assert!(first.terms.iter().any(|term| term.term == "alpha"));
+    let second = reader
+        .term_vector(1, "body")
+        .expect("term vector after merge");
+    assert!(second.terms.iter().any(|term| term.term == "gamma"));
+}
+
+#[test]
 fn corruption_is_detected_when_opening() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

@@ -8,11 +8,14 @@
 use std::collections::BTreeMap;
 
 use crate::analysis::{Analyzer, StandardAnalyzer};
-use crate::codecs::{FieldPostings, Posting};
+use crate::codecs::{FieldPostings, Posting, TermVector, TermVectorTerm};
 use crate::document::{Document, Field, FieldType};
 use crate::error::Result;
 
 use super::{FieldInfo, FieldInfos, FieldNumbers, IndexOptions};
+
+/// Per-document term frequencies and positions, keyed by term text.
+type TermFrequencies = BTreeMap<String, (i32, Vec<i32>)>;
 
 /// The immutable bundle of data extracted from a buffer, ready to be written.
 #[derive(Clone, Debug)]
@@ -25,6 +28,8 @@ pub struct SegmentData {
     pub stored: Vec<Vec<(String, String)>>,
     /// Norm bytes per field number, one per document.
     pub norms: BTreeMap<i32, Vec<u8>>,
+    /// Term vectors per field number, one entry per document.
+    pub term_vectors: BTreeMap<i32, Vec<TermVector>>,
     /// The number of documents buffered.
     pub max_doc: i32,
 }
@@ -37,6 +42,7 @@ pub struct SegmentWriter {
     postings: BTreeMap<i32, BTreeMap<String, Vec<Posting>>>,
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
+    term_vectors: BTreeMap<i32, Vec<TermFrequencies>>,
     doc_count: i32,
 }
 
@@ -61,6 +67,7 @@ impl SegmentWriter {
             postings: BTreeMap::new(),
             stored: Vec::new(),
             norms: BTreeMap::new(),
+            term_vectors: BTreeMap::new(),
             doc_count: 0,
         }
     }
@@ -165,6 +172,19 @@ impl SegmentWriter {
             let length = norms[doc as usize] as i32 + terms.len() as i32;
             norms[doc as usize] = length.min(255) as u8;
         }
+
+        if field_type.stores_term_vectors() {
+            let per_field = self.term_vectors.entry(number).or_default();
+            per_field.resize((doc + 1) as usize, BTreeMap::new());
+            let entry = &mut per_field[doc as usize];
+            for (term, position) in &terms {
+                let vector = entry.entry(term.clone()).or_insert_with(|| (0, Vec::new()));
+                vector.0 += 1;
+                if has_positions {
+                    vector.1.push(*position);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -197,6 +217,28 @@ impl SegmentWriter {
 
         let field_infos = FieldInfos::new(std::mem::take(&mut self.infos))?;
         let stored = std::mem::take(&mut self.stored);
+
+        let term_vectors: BTreeMap<i32, Vec<TermVector>> = std::mem::take(&mut self.term_vectors)
+            .into_iter()
+            .map(|(field_number, mut docs)| {
+                docs.resize(max_doc as usize, BTreeMap::new());
+                let vectors = docs
+                    .into_iter()
+                    .map(|doc| TermVector {
+                        terms: doc
+                            .into_iter()
+                            .map(|(term, (freq, positions))| TermVectorTerm {
+                                term,
+                                freq,
+                                positions,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                (field_number, vectors)
+            })
+            .collect();
+
         self.numbers = FieldNumbers::new();
         self.doc_count = 0;
 
@@ -205,6 +247,7 @@ impl SegmentWriter {
             postings,
             stored,
             norms,
+            term_vectors,
             max_doc,
         })
     }
