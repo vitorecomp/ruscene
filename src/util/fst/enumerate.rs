@@ -163,6 +163,12 @@ impl<'a, O: Clone> FstEnum<'a, O> {
         let arc = fst.node_arcs(node)[index].clone();
         let frame = self.stack.last_mut().expect("the root frame is present");
         let acc = fst.outputs().add(&frame.acc, &arc.output);
+        // A terminal node on the descended path is a proper prefix of every key
+        // below it, hence strictly less than any key a guided seek will return,
+        // so it has already been passed and must not be re-emitted by `next`.
+        if fst.node_is_terminal(node) {
+            frame.yielded = true;
+        }
         frame.arc_idx = index + 1;
         self.path.push(arc.label);
         self.stack.push(Frame {
@@ -390,6 +396,34 @@ mod tests {
                 .map(|(key, _)| key.as_slice().to_vec());
             assert_eq!(actual, expected, "probe {probe:?}");
         }
+    }
+
+    #[test]
+    fn seek_ceil_then_next_skips_prefix_keys() {
+        // A key that is a proper prefix of the matched path must not be
+        // re-emitted by the following `next`.
+        let fst = byte_fst(&[("a", "1"), ("ab", "2")]);
+        let mut iter = FstEnum::new(&fst);
+        let (k, _) = iter.seek_ceil(&key(b"ab")).unwrap().unwrap();
+        assert_eq!(k.as_slice(), &[b'a' as i32, b'b' as i32]);
+        assert!(iter.next().unwrap().is_none());
+
+        // Multi-level backtrack: seeking "aby" lands on "ac", and the next key
+        // is "b" — not the prefix "a".
+        let fst = byte_fst(&[("a", ""), ("ab", ""), ("abx", ""), ("ac", ""), ("b", "")]);
+        let mut iter = FstEnum::new(&fst);
+        let (k, _) = iter.seek_ceil(&key(b"aby")).unwrap().unwrap();
+        assert_eq!(k.as_slice(), key(b"ac").as_slice());
+        let (k, _) = iter.next().unwrap().unwrap();
+        assert_eq!(k.as_slice(), key(b"b").as_slice());
+        assert!(iter.next().unwrap().is_none());
+
+        // Target fully matched on a non-terminal node, with a prefix key present.
+        let fst = byte_fst(&[("a", "1"), ("abc", "2")]);
+        let mut iter = FstEnum::new(&fst);
+        let (k, _) = iter.seek_ceil(&key(b"ab")).unwrap().unwrap();
+        assert_eq!(k.as_slice(), key(b"abc").as_slice());
+        assert!(iter.next().unwrap().is_none());
     }
 
     #[test]
