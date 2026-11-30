@@ -1,9 +1,13 @@
-//! Tokens and the tokenizer contract, mirroring Lucene's `analysis` token
-//! stream in a simplified, owned form.
+//! Tokens, the tokenizer contract, and the standard tokenizers.
 //!
-//! Lucene streams tokens through `TokenStream`/`TokenStreamComponents`. This
-//! port starts with a plain `Vec<Token>` produced by an analyzer; a streaming
+//! Lucene streams tokens through `TokenStream`/`TokenStreamComponents` and
+//! splits tokenization from filtering: a [`Tokenizer`] turns raw text into
+//! tokens, then [`TokenFilter`s](super::TokenFilter) reshape them. This port
+//! mirrors that split with an owned `Vec<Token>` at each step; a streaming
 //! interface can be layered on later without changing the on-disk terms.
+
+use std::collections::BTreeSet;
+use std::fmt;
 
 /// One analyzed term, with its position and character offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,4 +20,392 @@ pub struct Token {
     pub start_offset: usize,
     /// Byte offset one past the term's last character.
     pub end_offset: usize,
+}
+
+/// Splits raw text into a first draft of tokens.
+pub trait Tokenizer: fmt::Debug + Send + Sync {
+    /// Tokenizes `text`, in order, assigning positions and offsets.
+    fn tokenize(&self, text: &str) -> Vec<Token>;
+
+    /// Duplicates this tokenizer.
+    fn clone_box(&self) -> Box<dyn Tokenizer>;
+}
+
+impl Clone for Box<dyn Tokenizer> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
+/// An empty-text guard shared by the tokenizers: no text, no tokens.
+fn none_if_empty(text: &str) -> bool {
+    text.is_empty()
+}
+
+/// Builds a token spanning `text[start..end]` with the given term text.
+fn token(term: String, start: usize, end: usize, position: i32) -> Token {
+    Token {
+        term,
+        position,
+        start_offset: start,
+        end_offset: end,
+    }
+}
+
+/// Splits text on whitespace, preserving case.
+///
+/// Lucene's `WhitespaceTokenizer`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WhitespaceTokenizer;
+
+impl WhitespaceTokenizer {
+    /// Creates a whitespace tokenizer.
+    pub const fn new() -> Self {
+        WhitespaceTokenizer
+    }
+}
+
+impl Tokenizer for WhitespaceTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        let mut position = 0i32;
+        let mut start: Option<usize> = None;
+        for (offset, ch) in text.char_indices() {
+            if ch.is_whitespace() {
+                if let Some(begin) = start.take() {
+                    tokens.push(token(
+                        text[begin..offset].to_string(),
+                        begin,
+                        offset,
+                        position,
+                    ));
+                    position += 1;
+                }
+            } else if start.is_none() {
+                start = Some(offset);
+            }
+        }
+        if let Some(begin) = start {
+            tokens.push(token(
+                text[begin..].to_string(),
+                begin,
+                text.len(),
+                position,
+            ));
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
+/// Splits text into runs of alphabetic characters, preserving case.
+///
+/// Lucene's `LetterTokenizer`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LetterTokenizer;
+
+impl LetterTokenizer {
+    /// Creates a letter tokenizer.
+    pub const fn new() -> Self {
+        LetterTokenizer
+    }
+}
+
+impl Tokenizer for LetterTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        run_tokenizer(text, |ch| ch.is_alphabetic(), |term| term.to_string())
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
+/// [`LetterTokenizer`] followed by lowercasing.
+///
+/// Lucene's `LowerCaseTokenizer`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LowerCaseTokenizer;
+
+impl LowerCaseTokenizer {
+    /// Creates a lowercasing letter tokenizer.
+    pub const fn new() -> Self {
+        LowerCaseTokenizer
+    }
+}
+
+impl Tokenizer for LowerCaseTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        run_tokenizer(text, |ch| ch.is_alphabetic(), |term| term.to_lowercase())
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
+/// Shared implementation for the character-class tokenizers.
+fn run_tokenizer(
+    text: &str,
+    keep: impl Fn(char) -> bool,
+    normalize: impl Fn(&str) -> String,
+) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut position = 0i32;
+    let mut start: Option<usize> = None;
+    for (offset, ch) in text.char_indices() {
+        if keep(ch) {
+            if start.is_none() {
+                start = Some(offset);
+            }
+        } else if let Some(begin) = start.take() {
+            tokens.push(token(
+                normalize(&text[begin..offset]),
+                begin,
+                offset,
+                position,
+            ));
+            position += 1;
+        }
+    }
+    if let Some(begin) = start {
+        tokens.push(token(
+            normalize(&text[begin..]),
+            begin,
+            text.len(),
+            position,
+        ));
+    }
+    tokens
+}
+
+/// Emits the entire value as a single, unmodified token.
+///
+/// Lucene's `KeywordTokenizer`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeywordTokenizer;
+
+impl KeywordTokenizer {
+    /// Creates a keyword tokenizer.
+    pub const fn new() -> Self {
+        KeywordTokenizer
+    }
+}
+
+impl Tokenizer for KeywordTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        if none_if_empty(text) {
+            return Vec::new();
+        }
+        vec![token(text.to_string(), 0, text.len(), 0)]
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
+/// Splits on a set of single-character delimiters, preserving case.
+///
+/// Lucene's `CharGroupTokenizer`: any listed character ends the current token
+/// and is itself dropped.
+#[derive(Clone, Debug, Default)]
+pub struct CharGroupTokenizer {
+    delimiters: BTreeSet<char>,
+}
+
+impl CharGroupTokenizer {
+    /// Creates a tokenizer splitting on `delimiters`.
+    pub fn new(delimiters: impl IntoIterator<Item = char>) -> Self {
+        CharGroupTokenizer {
+            delimiters: delimiters.into_iter().collect(),
+        }
+    }
+}
+
+impl Tokenizer for CharGroupTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        run_tokenizer(
+            text,
+            |ch| !self.delimiters.contains(&ch),
+            |term| term.to_string(),
+        )
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(self.clone())
+    }
+}
+
+/// Emits every `[min, max]`-length character n-gram of the whole text.
+///
+/// Lucene's `NGramTokenizer`. Each gram is a separate token and advances the
+/// position by one; offsets point at the covered characters.
+#[derive(Clone, Copy, Debug)]
+pub struct NGramTokenizer {
+    min: usize,
+    max: usize,
+}
+
+impl NGramTokenizer {
+    /// Creates a tokenizer emitting grams of length `min` to `max`.
+    pub const fn new(min: usize, max: usize) -> Self {
+        NGramTokenizer { min, max }
+    }
+}
+
+impl Tokenizer for NGramTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut tokens = Vec::new();
+        let mut position = 0i32;
+        for start in 0..chars.len() {
+            for length in self.min..=self.max {
+                let end = start + length;
+                if end > chars.len() {
+                    break;
+                }
+                let term: String = chars[start..end].iter().map(|&(_, ch)| ch).collect();
+                let end_offset = offset_after(&chars, end, text.len());
+                tokens.push(token(term, chars[start].0, end_offset, position));
+                position += 1;
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
+/// Emits n-grams anchored at the start (or end) of the whole text.
+///
+/// Lucene's `EdgeNGramTokenizer`.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeNGramTokenizer {
+    min: usize,
+    max: usize,
+    from_end: bool,
+}
+
+impl EdgeNGramTokenizer {
+    /// Creates a tokenizer emitting leading edge grams of length `[min, max]`.
+    pub const fn new(min: usize, max: usize) -> Self {
+        EdgeNGramTokenizer {
+            min,
+            max,
+            from_end: false,
+        }
+    }
+
+    /// Anchors the grams at the end of the text instead of the start.
+    pub const fn from_end(min: usize, max: usize) -> Self {
+        EdgeNGramTokenizer {
+            min,
+            max,
+            from_end: true,
+        }
+    }
+}
+
+impl Tokenizer for EdgeNGramTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut tokens = Vec::new();
+        for (position, length) in (self.min..=self.max).enumerate() {
+            if length > chars.len() {
+                break;
+            }
+            let (start, end) = if self.from_end {
+                (chars.len() - length, chars.len())
+            } else {
+                (0, length)
+            };
+            let term: String = chars[start..end].iter().map(|&(_, ch)| ch).collect();
+            let end_offset = offset_after(&chars, end, text.len());
+            tokens.push(token(term, chars[start].0, end_offset, position as i32));
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
+/// The byte offset one past `chars[index]`, or `fallback` at the end.
+fn offset_after(chars: &[(usize, char)], index: usize, fallback: usize) -> usize {
+    if index < chars.len() {
+        chars[index].0
+    } else {
+        fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(tokenizer: &dyn Tokenizer, text: &str) -> Vec<String> {
+        tokenizer
+            .tokenize(text)
+            .into_iter()
+            .map(|t| t.term)
+            .collect()
+    }
+
+    #[test]
+    fn whitespace_preserves_case() {
+        assert_eq!(
+            terms(&WhitespaceTokenizer::new(), "The  Quick Fox"),
+            ["The", "Quick", "Fox"]
+        );
+    }
+
+    #[test]
+    fn letter_and_lowercase_tokenizers() {
+        assert_eq!(terms(&LetterTokenizer::new(), "ab12cd"), ["ab", "cd"]);
+        assert_eq!(terms(&LowerCaseTokenizer::new(), "AB12CD"), ["ab", "cd"]);
+    }
+
+    #[test]
+    fn keyword_keeps_whole_value() {
+        assert_eq!(
+            terms(&KeywordTokenizer::new(), "Hello World"),
+            ["Hello World"]
+        );
+        assert!(terms(&KeywordTokenizer::new(), "").is_empty());
+    }
+
+    #[test]
+    fn char_group_splits_on_delimiters() {
+        let tokenizer = CharGroupTokenizer::new([',', ';']);
+        assert_eq!(terms(&tokenizer, "a,b;c"), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn ngram_tokenizer_emits_all_grams() {
+        assert_eq!(terms(&NGramTokenizer::new(1, 2), "ab"), ["a", "ab", "b"]);
+        let tokens = NGramTokenizer::new(2, 2).tokenize("abc");
+        // Offsets cover the source characters.
+        assert_eq!(tokens[0].start_offset, 0);
+        assert_eq!(tokens[0].end_offset, 2);
+        assert_eq!(tokens[1].end_offset, 3);
+    }
+
+    #[test]
+    fn edge_ngram_tokenizer_anchors_grams() {
+        assert_eq!(
+            terms(&EdgeNGramTokenizer::new(1, 3), "abcd"),
+            ["a", "ab", "abc"]
+        );
+        assert_eq!(
+            terms(&EdgeNGramTokenizer::from_end(1, 3), "abcd"),
+            ["d", "cd", "bcd"]
+        );
+    }
 }

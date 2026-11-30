@@ -11,7 +11,7 @@ pub mod tokenizer;
 
 pub use analyzer::{
     Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper,
-    SimpleAnalyzer, StopAnalyzer, WhitespaceAnalyzer,
+    SimpleAnalyzer, StopAnalyzer, TokenizerAnalyzer, WhitespaceAnalyzer,
 };
 pub use char_filter::{
     CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter,
@@ -24,4 +24,7 @@ pub use token_filter::{
     LimitTokenCountFilter, LowerCaseFilter, NGramTokenFilter, PorterStemFilter,
     ReverseStringFilter, ShingleFilter, StopFilter, SynonymFilter, TokenFilter, TrimFilter,
 };
-pub use tokenizer::Token;
+pub use tokenizer::{
+    CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,
+    NGramTokenizer, Token, Tokenizer, WhitespaceTokenizer,
+};

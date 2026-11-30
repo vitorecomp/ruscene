@@ -18,7 +18,7 @@ use std::fmt;
 
 use super::standard_analyzer::StandardAnalyzer;
 use super::token_filter::{StopFilter, TokenFilter};
-use super::tokenizer::Token;
+use super::tokenizer::{Token, Tokenizer};
 
 /// Turns text into indexed tokens.
 pub trait Analyzer: fmt::Debug + Send + Sync {
@@ -345,9 +345,73 @@ impl Analyzer for EnglishAnalyzer {
     }
 }
 
+/// An analyzer built from a [`Tokenizer`] plus a chain of [`TokenFilter`]s.
+///
+/// Lucene's `CustomAnalyzer`/`TokenizerChain`: the tokenizer produces the first
+/// draft of tokens and each filter reshapes them in order.
+pub struct TokenizerAnalyzer {
+    tokenizer: Box<dyn Tokenizer>,
+    filters: Vec<Box<dyn TokenFilter>>,
+}
+
+impl TokenizerAnalyzer {
+    /// Creates an analyzer running `tokenizer` first.
+    pub fn new(tokenizer: impl Tokenizer + 'static) -> Self {
+        TokenizerAnalyzer {
+            tokenizer: Box::new(tokenizer),
+            filters: Vec::new(),
+        }
+    }
+
+    /// Appends `filter` to the chain, returning the analyzer for chaining.
+    pub fn with_filter(mut self, filter: impl TokenFilter + 'static) -> Self {
+        self.filters.push(Box::new(filter));
+        self
+    }
+}
+
+impl fmt::Debug for TokenizerAnalyzer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TokenizerAnalyzer")
+            .field("tokenizer", &self.tokenizer)
+            .field("filters", &self.filters)
+            .finish()
+    }
+}
+
+impl Analyzer for TokenizerAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let mut tokens = self.tokenizer.tokenize(text);
+        for filter in &self.filters {
+            tokens = filter.filter(tokens);
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(TokenizerAnalyzer {
+            tokenizer: self.tokenizer.clone(),
+            filters: self.filters.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokenizer_chain_runs_filters_in_order() {
+        let analyzer = TokenizerAnalyzer::new(super::super::tokenizer::WhitespaceTokenizer::new())
+            .with_filter(super::super::token_filter::LowerCaseFilter::new())
+            .with_filter(super::super::token_filter::LengthFilter::new(4, 10));
+        assert_eq!(
+            analyzer.terms("body", "The Quick Brown Fox"),
+            ["quick", "brown"]
+        );
+    }
+
     #[test]
     fn keyword_keeps_the_whole_value() {
         let tokens = KeywordAnalyzer::new().analyze("tag", "Hello World");
