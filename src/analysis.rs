@@ -27,5 +27,5 @@ pub use token_filter::{
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,
-    NGramTokenizer, Token, Tokenizer, WhitespaceTokenizer,
+    NGramTokenizer, PathHierarchyTokenizer, Token, Tokenizer, WhitespaceTokenizer,
 };

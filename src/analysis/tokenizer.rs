@@ -346,6 +346,78 @@ fn offset_after(chars: &[(usize, char)], index: usize, fallback: usize) -> usize
     }
 }
 
+/// Emits progressively longer path prefixes, Lucene's `PathHierarchyTokenizer`.
+///
+/// Given `delimiter` (for example `/`), the path `"a/b/c"` yields `"a"`,
+/// `"a/b"` and `"a/b/c"`. `skip` drops the first that many prefixes, and
+/// `replacement` (default: the delimiter) replaces the separator inside each
+/// prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct PathHierarchyTokenizer {
+    delimiter: char,
+    replacement: char,
+    skip: usize,
+}
+
+impl PathHierarchyTokenizer {
+    /// Creates a tokenizer splitting on `delimiter`.
+    pub const fn new(delimiter: char) -> Self {
+        PathHierarchyTokenizer {
+            delimiter,
+            replacement: delimiter,
+            skip: 0,
+        }
+    }
+
+    /// Replaces the separator inside tokens with `replacement`.
+    pub const fn with_replacement(mut self, replacement: char) -> Self {
+        self.replacement = replacement;
+        self
+    }
+
+    /// Skips the first `skip` (shortest) prefixes.
+    pub const fn with_skip(mut self, skip: usize) -> Self {
+        self.skip = skip;
+        self
+    }
+}
+
+impl Tokenizer for PathHierarchyTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+
+        let mut prefixes: Vec<(String, usize)> = Vec::new();
+        for (offset, ch) in text.char_indices() {
+            if ch == self.delimiter && offset > 0 {
+                prefixes.push((text[..offset].to_string(), offset));
+            }
+        }
+        prefixes.push((text.to_string(), text.len()));
+
+        let replace = self.replacement != self.delimiter;
+        let replacement = self.replacement.to_string();
+        prefixes
+            .into_iter()
+            .enumerate()
+            .skip(self.skip)
+            .map(|(position, (raw, end))| {
+                let term = if replace {
+                    raw.replace(self.delimiter, &replacement)
+                } else {
+                    raw
+                };
+                token(term, 0, end, position as i32)
+            })
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +479,28 @@ mod tests {
             terms(&EdgeNGramTokenizer::from_end(1, 3), "abcd"),
             ["d", "cd", "bcd"]
         );
+    }
+
+    #[test]
+    fn path_hierarchy_tokenizer_emits_prefixes() {
+        let tokenizer = PathHierarchyTokenizer::new('/');
+        let tokens = tokenizer.tokenize("a/b/c");
+        let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(terms, ["a", "a/b", "a/b/c"]);
+        assert_eq!(tokens[1].position, 1);
+        assert_eq!(tokens[1].end_offset, 3);
+
+        // Skipping drops the shortest prefixes but keeps positions.
+        let skipped = PathHierarchyTokenizer::new('/').with_skip(1);
+        let tokens = skipped.tokenize("a/b/c");
+        let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(terms, ["a/b", "a/b/c"]);
+        assert_eq!(tokens[0].position, 1);
+
+        // A replacement character rewrites the separator.
+        let replaced = PathHierarchyTokenizer::new('/').with_replacement('\\');
+        let tokens = replaced.tokenize("a/b/c");
+        let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(terms, ["a", "a\\b", "a\\b\\c"]);
     }
 }
