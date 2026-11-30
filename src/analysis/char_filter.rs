@@ -7,6 +7,9 @@
 
 use std::fmt;
 
+use crate::error::Result;
+use crate::util::Regex;
+
 use super::tokenizer::Token;
 
 /// Rewrites raw text before it reaches a tokenizer.
@@ -166,6 +169,36 @@ impl CharFilter for MappingCharFilter {
     }
 }
 
+/// Rewrites text by replacing every match of a regular expression.
+///
+/// Lucene's `PatternReplaceCharFilter`; the replacement text is literal.
+#[derive(Clone, Debug)]
+pub struct PatternReplaceCharFilter {
+    regex: Regex,
+    replacement: String,
+}
+
+impl PatternReplaceCharFilter {
+    /// Compiles `pattern` and replaces its matches with `replacement`.
+    pub fn new(pattern: impl Into<String>, replacement: impl Into<String>) -> Result<Self> {
+        let regex = Regex::new(&pattern.into())?;
+        Ok(PatternReplaceCharFilter {
+            regex,
+            replacement: replacement.into(),
+        })
+    }
+}
+
+impl CharFilter for PatternReplaceCharFilter {
+    fn filter(&self, text: &str) -> String {
+        self.regex.replace_all(text, &self.replacement)
+    }
+
+    fn clone_box(&self) -> Box<dyn CharFilter> {
+        Box::new(self.clone())
+    }
+}
+
 /// Runs a chain of [`CharFilter`]s before another analyzer.
 #[derive(Debug)]
 pub struct CharFilteringAnalyzer {
@@ -216,6 +249,13 @@ mod tests {
     fn mapping_prefers_the_longest_match() {
         let filter = MappingCharFilter::new([("ph", "f"), ("phd", "doctor")]);
         assert_eq!(filter.filter("phd and phone"), "doctor and fone");
+    }
+
+    #[test]
+    fn pattern_replace_rewrites_matches() {
+        let filter = PatternReplaceCharFilter::new("[0-9]+", "#").unwrap();
+        assert_eq!(filter.filter("order 12 item 345"), "order # item #");
+        assert!(PatternReplaceCharFilter::new("[", "x").is_err());
     }
 
     #[test]

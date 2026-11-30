@@ -59,6 +59,39 @@ impl Regex {
         match_expr(&self.expr, &chars, 0, &mut ends);
         ends.contains(&chars.len())
     }
+
+    /// Replaces every leftmost-longest match in `text` with `replacement`.
+    ///
+    /// Only non-empty matches are replaced; the replacement text is literal
+    /// (no backreferences), matching the simplified feature set.
+    pub fn replace_all(&self, text: &str, replacement: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        while pos <= chars.len() {
+            let mut matched = None;
+            for start in pos..=chars.len() {
+                let mut ends = BTreeSet::new();
+                match_expr(&self.expr, &chars, start, &mut ends);
+                if let Some(&end) = ends.iter().rev().find(|&&end| end > start) {
+                    matched = Some((start, end));
+                    break;
+                }
+            }
+            match matched {
+                Some((start, end)) => {
+                    out.extend(&chars[pos..start]);
+                    out.push_str(replacement);
+                    pos = end;
+                }
+                None => {
+                    out.extend(&chars[pos..]);
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
 /// A recursive-descent parser for the pattern grammar.
@@ -363,5 +396,16 @@ mod tests {
     fn star_on_empty_matching_group_terminates() {
         assert!(matches("(a*)*", "aaa"));
         assert!(matches("()*", ""));
+    }
+
+    #[test]
+    fn replace_all_uses_leftmost_longest() {
+        let regex = Regex::new("[0-9]+").unwrap();
+        assert_eq!(regex.replace_all("a1b22c333", "#"), "a#b#c#");
+        let regex = Regex::new("a|ab").unwrap();
+        // Leftmost-longest prefers "ab" over "a".
+        assert_eq!(regex.replace_all("ab", "X"), "X");
+        let regex = Regex::new("x").unwrap();
+        assert_eq!(regex.replace_all("nothing", "y"), "nothing");
     }
 }

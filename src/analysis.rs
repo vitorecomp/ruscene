@@ -13,7 +13,10 @@ pub use analyzer::{
     Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper,
     SimpleAnalyzer, StopAnalyzer, WhitespaceAnalyzer,
 };
-pub use char_filter::{CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter};
+pub use char_filter::{
+    CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter,
+    PatternReplaceCharFilter,
+};
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
