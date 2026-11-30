@@ -3,8 +3,9 @@
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
-    BooleanQuery, FuzzyQuery, IndexSearcher, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery,
-    Query, QueryParser, Sort, TermQuery, TermRangeQuery, WildcardQuery,
+    BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
+    MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, Sort,
+    TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -315,4 +316,39 @@ fn facets_count_sorted_doc_values() {
     assert_eq!(counts.count("red"), 3);
     assert_eq!(counts.count("blue"), 1);
     assert_eq!(counts.top(1), vec![("red", 3)]);
+}
+
+#[test]
+fn boost_constant_and_disjunction_queries() {
+    let searcher = build_searcher();
+
+    // Boost multiplies the underlying score.
+    let base = searcher.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    let boosted = BoostQuery::new(Box::new(TermQuery::new("body", "fox")), 2.0);
+    let top = searcher.search(&boosted, 10).unwrap();
+    assert_eq!(top.total_hits, base.total_hits);
+    for (boosted_doc, base_doc) in top.score_docs.iter().zip(&base.score_docs) {
+        assert!((boosted_doc.score - base_doc.score * 2.0).abs() < 1e-6);
+    }
+
+    // Constant score gives every match the same score.
+    let constant = ConstantScoreQuery::new(Box::new(TermQuery::new("body", "fox"))).with_boost(5.0);
+    let top = searcher.search(&constant, 10).unwrap();
+    assert_eq!(top.total_hits, 2);
+    assert!(top.score_docs.iter().all(|hit| hit.score == 5.0));
+
+    // Match-no-docs matches nothing.
+    assert_eq!(
+        searcher.search(&MatchNoDocsQuery, 10).unwrap().total_hits,
+        0
+    );
+
+    // Disjunction max union of "quick" (A, C) and "brown" (A, D).
+    let dismax = DisjunctionMaxQuery::new(vec![
+        Box::new(TermQuery::new("body", "quick")),
+        Box::new(TermQuery::new("body", "brown")),
+    ]);
+    let mut docs = searcher.search(&dismax, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2, 3]);
 }

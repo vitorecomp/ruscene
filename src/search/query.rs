@@ -537,6 +537,149 @@ fn within_edits(a: &[char], b: &[char], max_edits: usize) -> bool {
     previous[b.len()] <= max_edits
 }
 
+/// Matches no documents.
+///
+/// Useful as the analyzed form of an empty query, and as a placeholder in
+/// boolean rewrites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchNoDocsQuery;
+
+impl Query for MatchNoDocsQuery {
+    fn matches(&self, _searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        Ok(Vec::new())
+    }
+
+    fn describe(&self) -> String {
+        "<no docs>".to_string()
+    }
+}
+
+/// Wraps a query, giving every match the same constant score.
+///
+/// Lucene's `ConstantScoreQuery`: the wrapped query decides which documents
+/// match, but relevance is a fixed `boost` (default `1.0`).
+#[derive(Debug)]
+pub struct ConstantScoreQuery {
+    inner: Box<dyn Query>,
+    boost: f32,
+}
+
+impl ConstantScoreQuery {
+    /// Creates a constant-score query with boost `1.0`.
+    pub fn new(inner: Box<dyn Query>) -> Self {
+        ConstantScoreQuery { inner, boost: 1.0 }
+    }
+
+    /// Sets the constant score returned for each match.
+    pub fn with_boost(mut self, boost: f32) -> Self {
+        self.boost = boost;
+        self
+    }
+}
+
+impl Query for ConstantScoreQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        Ok(self
+            .inner
+            .matches(searcher)?
+            .into_iter()
+            .map(|(doc, _)| (doc, self.boost))
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        format!("ConstantScore({})^ {}", self.inner.describe(), self.boost)
+    }
+}
+
+/// Wraps a query, multiplying every match's score by `boost`.
+///
+/// Lucene's `BoostQuery`.
+#[derive(Debug)]
+pub struct BoostQuery {
+    inner: Box<dyn Query>,
+    boost: f32,
+}
+
+impl BoostQuery {
+    /// Creates a boost query.
+    pub fn new(inner: Box<dyn Query>, boost: f32) -> Self {
+        BoostQuery { inner, boost }
+    }
+}
+
+impl Query for BoostQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        Ok(self
+            .inner
+            .matches(searcher)?
+            .into_iter()
+            .map(|(doc, score)| (doc, score * self.boost))
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        format!("{}^ {}", self.inner.describe(), self.boost)
+    }
+}
+
+/// Scores a document as the maximum across sub-queries, plus a tie-breaker.
+///
+/// Lucene's `DisjunctionMaxQuery`: for each document, the score is the highest
+/// sub-query score plus `tie_breaker` times the sum of the others.
+#[derive(Debug)]
+pub struct DisjunctionMaxQuery {
+    queries: Vec<Box<dyn Query>>,
+    tie_breaker: f32,
+}
+
+impl DisjunctionMaxQuery {
+    /// Creates a disjunction-max query with tie-breaker `0.0`.
+    pub fn new(queries: Vec<Box<dyn Query>>) -> Self {
+        DisjunctionMaxQuery {
+            queries,
+            tie_breaker: 0.0,
+        }
+    }
+
+    /// Sets the tie-breaker weight for non-maximum matches.
+    pub fn with_tie_breaker(mut self, tie_breaker: f32) -> Self {
+        self.tie_breaker = tie_breaker;
+        self
+    }
+}
+
+impl Query for DisjunctionMaxQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let mut best: BTreeMap<i32, f32> = BTreeMap::new();
+        let mut total: BTreeMap<i32, f32> = BTreeMap::new();
+        for query in &self.queries {
+            for (doc, score) in query.matches(searcher)? {
+                best.entry(doc)
+                    .and_modify(|current| *current = current.max(score))
+                    .or_insert(score);
+                *total.entry(doc).or_insert(0.0) += score;
+            }
+        }
+        Ok(best
+            .into_iter()
+            .map(|(doc, max)| {
+                let sum = total[&doc];
+                (doc, max + self.tie_breaker * (sum - max))
+            })
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        let clauses: Vec<String> = self.queries.iter().map(|query| query.describe()).collect();
+        format!(
+            "DisjunctionMax({})~{}",
+            clauses.join(", "),
+            self.tie_breaker
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

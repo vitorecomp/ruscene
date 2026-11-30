@@ -20,8 +20,8 @@ use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::error::{Error, Result};
 
 use super::{
-    BooleanQuery, FuzzyQuery, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, TermQuery,
-    TermRangeQuery, WildcardQuery,
+    BooleanQuery, FuzzyQuery, MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery,
+    Query, TermQuery, TermRangeQuery, WildcardQuery,
 };
 
 /// Parses query strings into [`Query`] trees.
@@ -499,7 +499,7 @@ fn split_fuzzy(word: &str) -> Option<(String, usize)> {
 
 /// A query matching no documents.
 fn empty_query() -> Box<dyn Query> {
-    Box::new(BooleanQuery::new())
+    Box::new(MatchNoDocsQuery)
 }
 
 /// Folds parsed clauses into a single query.

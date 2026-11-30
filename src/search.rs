@@ -14,7 +14,8 @@ pub mod top_docs;
 pub use facet::FacetCounts;
 pub use index_searcher::IndexSearcher;
 pub use query::{
-    BooleanQuery, FuzzyQuery, MatchAllDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, TermQuery,
+    BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
+    MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, TermQuery,
     TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
