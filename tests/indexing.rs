@@ -1,0 +1,132 @@
+//! End-to-end indexing tests: write documents with an `IndexWriter` and read
+//! them back with an `IndexReader`.
+
+use ruscene::document::{Document, Field};
+use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
+use ruscene::store::{Directory, IOContext, RamDirectory};
+
+fn add_document(writer: &mut IndexWriter, title: &str, body: &str, tag: Option<&str>) {
+    let mut document = Document::new();
+    document.add(Field::text("body", body));
+    if let Some(tag) = tag {
+        document.add(Field::string("tag", tag));
+    }
+    document.add(Field::stored("title", title));
+    writer.add_document(document).unwrap();
+}
+
+fn build_index() -> RamDirectory {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(
+        &mut writer,
+        "First post",
+        "the quick brown fox",
+        Some("rust"),
+    );
+    add_document(
+        &mut writer,
+        "Second post",
+        "the lazy dog sleeps",
+        Some("rust"),
+    );
+    add_document(&mut writer, "Third post", "quick quick fox", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    directory
+}
+
+#[test]
+fn indexes_and_reads_back_documents() {
+    let directory = build_index();
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+
+    assert_eq!(reader.num_docs(), 3);
+    assert_eq!(reader.num_segments(), 1);
+
+    // Stored fields round-trip verbatim.
+    assert_eq!(reader.stored_field(0, "title"), Some("First post"));
+    assert_eq!(reader.stored_field(1, "title"), Some("Second post"));
+    assert_eq!(reader.stored_field(2, "title"), Some("Third post"));
+    assert!(reader.stored_field(0, "missing").is_none());
+
+    // Postings, including the non-tokenized `tag` field.
+    assert_eq!(reader.postings("body", "quick").unwrap(), vec![0, 2]);
+    assert_eq!(reader.postings("body", "fox").unwrap(), vec![0, 2]);
+    assert_eq!(reader.postings("body", "dog").unwrap(), vec![1]);
+    assert_eq!(reader.postings("body", "absent").unwrap(), vec![]);
+    assert_eq!(reader.postings("tag", "rust").unwrap(), vec![0, 1]);
+
+    // Term frequencies.
+    assert_eq!(
+        reader.term_frequencies("body", "quick").unwrap(),
+        vec![(0, 1), (2, 2)]
+    );
+
+    // Norms are the (capped) token count of the indexed field.
+    assert_eq!(reader.norms(0, "body"), Some(4));
+    assert_eq!(reader.norms(2, "body"), Some(3));
+    // `tag` omits norms.
+    assert_eq!(reader.norms(0, "tag"), None);
+}
+
+#[test]
+fn multiple_commits_create_multiple_segments() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    writer.commit().unwrap();
+
+    add_document(&mut writer, "Two", "beta gamma", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 2);
+    assert_eq!(reader.num_docs(), 2);
+
+    // Global document ids span both segments.
+    assert_eq!(reader.postings("body", "beta").unwrap(), vec![0, 1]);
+    assert_eq!(reader.postings("body", "alpha").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "gamma").unwrap(), vec![1]);
+    assert_eq!(reader.stored_field(1, "title"), Some("Two"));
+}
+
+#[test]
+fn empty_index_has_a_commit_and_no_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 0);
+    assert_eq!(reader.num_segments(), 0);
+}
+
+#[test]
+fn corruption_is_detected_when_opening() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    // Flip a byte inside the first stored value, leaving the footer intact.
+    let name = "_0.stf";
+    let length = directory.file_length(name).unwrap();
+    let mut bytes = vec![0u8; length as usize];
+    {
+        let mut input = directory.open_input(name, IOContext::DEFAULT).unwrap();
+        input.read_bytes(&mut bytes).unwrap();
+    }
+    let last = bytes.len() - 1;
+    bytes[last - 20] ^= 0xFF;
+    {
+        let mut output = directory.create_output(name, IOContext::DEFAULT).unwrap();
+        output.write_bytes(&bytes).unwrap();
+        output.close().unwrap();
+    }
+
+    assert!(IndexReader::open(Box::new(directory)).is_err());
+}

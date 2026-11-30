@@ -1,8 +1,13 @@
 //! A small tour of the storage layer.
 //!
-//! Run with `cargo run`. Indexing itself is not implemented yet, so this demo
-//! exercises the part of the crate that is ready: a [`Directory`] plus the
-//! Lucene-compatible [`DataInput`]/[`DataOutput`] encodings.
+//! Run with `cargo run`. For a full indexing round trip see
+//! `examples/index_roundtrip.rs`, which builds an index with [`IndexWriter`]
+//! and reads it back with [`IndexReader`]. This demo exercises a lower layer: a
+//! [`Directory`] plus the Lucene-compatible [`DataInput`]/[`DataOutput`]
+//! encodings.
+//!
+//! [`IndexWriter`]: ruscene::index::IndexWriter
+//! [`IndexReader`]: ruscene::index::IndexReader
 
 use ruscene::Result;
 use ruscene::store::{Directory, IOContext, RamDirectory};

@@ -50,6 +50,10 @@ fn main() -> Result<()> {
 A runnable version lives in `cargo run --example store_roundtrip`, which also
 shows the `util::packed` bit-packing and the checksum framing working together.
 
+A full indexing round trip lives in `cargo run --example index_roundtrip`:
+documents are analyzed and written to an inverted index by `IndexWriter`, then
+read back through `IndexReader` (stored fields, postings and term lookup).
+
 ## Lucene integration
 
 To integrategrate both the libs the example is give on the examples folder

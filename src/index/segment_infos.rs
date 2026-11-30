@@ -22,6 +22,33 @@ pub const SEGMENTS_CODEC: &str = "RusceneSegments";
 /// On-disk version of the segments file layout.
 pub const SEGMENTS_VERSION: i32 = 1;
 
+/// The canonical file name for commit generation `generation`.
+pub fn segments_file_name(generation: i64) -> String {
+    format!("segments_{generation}")
+}
+
+/// Finds the highest-generation `segments_N` file in `directory`, if any.
+pub fn find_latest_segments_file(directory: &dyn Directory) -> Result<Option<String>> {
+    let mut latest: Option<(i64, String)> = None;
+    for name in directory.list_all()? {
+        if let Some(rest) = name.strip_prefix("segments_")
+            && let Ok(generation) = rest.parse::<i64>()
+            && latest.as_ref().is_none_or(|(best, _)| generation > *best)
+        {
+            latest = Some((generation, name));
+        }
+    }
+    Ok(latest.map(|(_, name)| name))
+}
+
+/// Reads the latest commit in `directory`, if the index has one.
+pub fn read_latest(directory: &dyn Directory) -> Result<Option<SegmentInfos>> {
+    match find_latest_segments_file(directory)? {
+        Some(name) => Ok(Some(SegmentInfos::read(directory, &name)?)),
+        None => Ok(None),
+    }
+}
+
 /// The set of segments that make up a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentInfos {
@@ -196,6 +223,11 @@ impl SegmentInfos {
         infos.id = id;
         check_footer(&mut input)?;
         Ok(infos)
+    }
+
+    /// Writes the commit to the canonical `segments_{generation}` file.
+    pub fn write_commit(&self, directory: &dyn Directory) -> Result<()> {
+        self.write(directory, &segments_file_name(self.generation))
     }
 }
 

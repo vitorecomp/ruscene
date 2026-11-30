@@ -1,0 +1,248 @@
+//! Opening and reading an index, Lucene's `IndexReader`.
+//!
+//! The reader opens the latest `segments_N` commit, loads every segment's field
+//! infos, stored fields, norms and postings term dictionary, and exposes
+//! document- and term-level lookups over a global document id space.
+
+use std::collections::BTreeMap;
+
+use crate::codecs::{
+    POSTINGS_CODEC, POSTINGS_VERSION, PostingsReader, check_footer, check_index_header, norms,
+    stored_fields,
+};
+use crate::error::Result;
+use crate::store::{ChecksumIndexInput, Directory, IOContext};
+
+use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
+use super::segment_infos::read_latest;
+use super::{FieldInfos, SegmentInfo, SegmentInfos};
+
+/// One open segment, with its metadata and decoded file structures.
+struct SegmentReader {
+    info: SegmentInfo,
+    field_infos: FieldInfos,
+    postings: PostingsReader,
+    stored: Vec<Vec<(String, String)>>,
+    norms: BTreeMap<i32, Vec<u8>>,
+    doc_base: i32,
+}
+
+impl SegmentReader {
+    fn open(directory: &dyn Directory, info: &SegmentInfo, doc_base: i32) -> Result<SegmentReader> {
+        let name = info.name();
+        let id = info.id();
+
+        let field_infos = {
+            let mut input = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.fnm"), IOContext::DEFAULT)?,
+            );
+            check_index_header(
+                &mut input,
+                FIELD_INFOS_CODEC,
+                FIELD_INFOS_VERSION,
+                FIELD_INFOS_VERSION,
+                id,
+                "",
+            )?;
+            let infos = FieldInfos::read(&mut input)?;
+            check_footer(&mut input)?;
+            infos
+        };
+
+        let stored = {
+            let mut input = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.stf"), IOContext::DEFAULT)?,
+            );
+            check_index_header(
+                &mut input,
+                stored_fields::STORED_FIELDS_CODEC,
+                stored_fields::STORED_FIELDS_VERSION,
+                stored_fields::STORED_FIELDS_VERSION,
+                id,
+                "",
+            )?;
+            let documents = stored_fields::read(&mut input)?;
+            check_footer(&mut input)?;
+            documents
+        };
+
+        let norms = {
+            let mut input = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.nrm"), IOContext::DEFAULT)?,
+            );
+            check_index_header(
+                &mut input,
+                norms::NORMS_CODEC,
+                norms::NORMS_VERSION,
+                norms::NORMS_VERSION,
+                id,
+                "",
+            )?;
+            let values = norms::read(&mut input)?;
+            check_footer(&mut input)?;
+            values
+        };
+
+        let postings = {
+            let mut input = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.pst"), IOContext::DEFAULT)?,
+            );
+            check_index_header(
+                &mut input,
+                POSTINGS_CODEC,
+                POSTINGS_VERSION,
+                POSTINGS_VERSION,
+                id,
+                "",
+            )?;
+            PostingsReader::open(Box::new(input))?
+        };
+
+        Ok(SegmentReader {
+            info: info.clone(),
+            field_infos,
+            postings,
+            stored,
+            norms,
+            doc_base,
+        })
+    }
+
+    fn max_doc(&self) -> i32 {
+        self.info.max_doc()
+    }
+
+    fn contains(&self, doc_id: i32) -> bool {
+        doc_id >= self.doc_base && doc_id < self.doc_base + self.max_doc()
+    }
+}
+
+/// A read-only view over a committed index.
+pub struct IndexReader {
+    directory: Box<dyn Directory>,
+    segment_infos: SegmentInfos,
+    segments: Vec<SegmentReader>,
+}
+
+impl IndexReader {
+    /// Opens the newest commit in `directory`.
+    ///
+    /// A directory without a commit is opened as an empty index.
+    pub fn open(directory: Box<dyn Directory>) -> Result<IndexReader> {
+        let segment_infos = read_latest(&*directory)?.unwrap_or_default();
+        let mut segments = Vec::new();
+        let mut doc_base = 0;
+        for info in segment_infos.segments() {
+            segments.push(SegmentReader::open(&*directory, info, doc_base)?);
+            doc_base += info.max_doc();
+        }
+        Ok(IndexReader {
+            directory,
+            segment_infos,
+            segments,
+        })
+    }
+
+    /// The commit this reader is pinned to.
+    pub fn segment_infos(&self) -> &SegmentInfos {
+        &self.segment_infos
+    }
+
+    /// The number of segments.
+    pub fn num_segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// The number of documents in the index.
+    pub fn max_doc(&self) -> i32 {
+        self.segments.iter().map(SegmentReader::max_doc).sum()
+    }
+
+    /// The number of documents in the index.
+    pub fn num_docs(&self) -> i32 {
+        self.max_doc()
+    }
+
+    /// The field infos of the first segment, if any.
+    pub fn field_infos(&self) -> Option<&FieldInfos> {
+        self.segments.first().map(|segment| &segment.field_infos)
+    }
+
+    fn segment_for(&self, doc_id: i32) -> Option<&SegmentReader> {
+        self.segments
+            .iter()
+            .find(|segment| segment.contains(doc_id))
+    }
+
+    /// The stored fields of a document, in insertion order.
+    pub fn document(&self, doc_id: i32) -> Option<&[(String, String)]> {
+        let segment = self.segment_for(doc_id)?;
+        let local = (doc_id - segment.doc_base) as usize;
+        segment.stored.get(local).map(Vec::as_slice)
+    }
+
+    /// The value of the first stored field called `name` in a document.
+    pub fn stored_field(&self, doc_id: i32, name: &str) -> Option<&str> {
+        self.document(doc_id)?
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Global document ids that contain `term` in `field`, ascending.
+    pub fn postings(&self, field: &str, term: &str) -> Result<Vec<i32>> {
+        let mut docs = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            if let Some(postings) = segment.postings.postings(number, term)? {
+                docs.extend(
+                    postings
+                        .iter()
+                        .map(|posting| segment.doc_base + posting.doc),
+                );
+            }
+        }
+        docs.sort_unstable();
+        Ok(docs)
+    }
+
+    /// Global document ids and frequencies for `term` in `field`, ascending.
+    pub fn term_frequencies(&self, field: &str, term: &str) -> Result<Vec<(i32, i32)>> {
+        let mut entries = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            if let Some(postings) = segment.postings.postings(number, term)? {
+                entries.extend(
+                    postings
+                        .iter()
+                        .map(|posting| (segment.doc_base + posting.doc, posting.freq)),
+                );
+            }
+        }
+        entries.sort_unstable_by_key(|&(doc, _)| doc);
+        Ok(entries)
+    }
+
+    /// The stored norm byte for a document's field, if the field has norms.
+    pub fn norms(&self, doc_id: i32, field: &str) -> Option<u8> {
+        let segment = self.segment_for(doc_id)?;
+        let number = segment.field_infos.field_info(field)?.number();
+        let local = (doc_id - segment.doc_base) as usize;
+        segment
+            .norms
+            .get(&number)
+            .and_then(|bytes| bytes.get(local))
+            .copied()
+    }
+
+    /// Releases the directory.
+    pub fn close(&self) -> Result<()> {
+        self.directory.close()
+    }
+}

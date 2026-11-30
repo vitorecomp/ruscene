@@ -5,13 +5,22 @@
 pub mod field_info;
 pub mod field_infos;
 pub mod index_config;
+pub mod index_reader;
 pub mod index_writer;
 pub mod segment_info;
 pub mod segment_infos;
+pub mod segment_writer;
 
 pub use field_info::{DocValuesType, FieldInfo, IndexOptions};
-pub use field_infos::{FieldInfos, FieldInfosBuilder, FieldNumbers};
+pub use field_infos::{
+    FIELD_INFOS_CODEC, FIELD_INFOS_VERSION, FieldInfos, FieldInfosBuilder, FieldNumbers,
+};
 pub use index_config::IndexWriterConfig;
+pub use index_reader::IndexReader;
 pub use index_writer::IndexWriter;
-pub use segment_info::SegmentInfo;
-pub use segment_infos::{SEGMENTS_CODEC, SEGMENTS_VERSION, SegmentInfos};
+pub use segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION, SegmentInfo};
+pub use segment_infos::{
+    SEGMENTS_CODEC, SEGMENTS_VERSION, SegmentInfos, find_latest_segments_file, read_latest,
+    segments_file_name,
+};
+pub use segment_writer::{SegmentData, SegmentWriter};

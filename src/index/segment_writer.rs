@@ -1,0 +1,276 @@
+//! The in-memory document buffer for one segment.
+//!
+//! Roughly Lucene's `DocumentsWriterPerThread` for the parts that matter here:
+//! it ingests [`Document`]s, tokenizes their indexed fields, and accumulates an
+//! inverted index (terms to postings), stored fields and norms until
+//! [`IndexWriter::commit`](super::IndexWriter::commit) flushes them to disk.
+
+use std::collections::BTreeMap;
+
+use crate::analysis::StandardAnalyzer;
+use crate::codecs::{FieldPostings, Posting};
+use crate::document::{Document, Field, FieldType};
+use crate::error::Result;
+
+use super::{FieldInfo, FieldInfos, FieldNumbers, IndexOptions};
+
+/// The immutable bundle of data extracted from a buffer, ready to be written.
+#[derive(Clone, Debug)]
+pub struct SegmentData {
+    /// Field metadata for the segment.
+    pub field_infos: FieldInfos,
+    /// Inverted index, one entry per field that has postings.
+    pub postings: Vec<FieldPostings>,
+    /// Stored fields, indexed by document id.
+    pub stored: Vec<Vec<(String, String)>>,
+    /// Norm bytes per field number, one per document.
+    pub norms: BTreeMap<i32, Vec<u8>>,
+    /// The number of documents buffered.
+    pub max_doc: i32,
+}
+
+/// Buffers documents and builds their inverted index in memory.
+pub struct SegmentWriter {
+    analyzer: StandardAnalyzer,
+    numbers: FieldNumbers,
+    infos: Vec<FieldInfo>,
+    postings: BTreeMap<i32, BTreeMap<String, Vec<Posting>>>,
+    stored: Vec<Vec<(String, String)>>,
+    norms: BTreeMap<i32, Vec<u8>>,
+    doc_count: i32,
+}
+
+impl Default for SegmentWriter {
+    fn default() -> Self {
+        SegmentWriter::new()
+    }
+}
+
+impl SegmentWriter {
+    /// Creates an empty buffer using the default analyzer.
+    pub fn new() -> Self {
+        SegmentWriter {
+            analyzer: StandardAnalyzer::new(),
+            numbers: FieldNumbers::new(),
+            infos: Vec::new(),
+            postings: BTreeMap::new(),
+            stored: Vec::new(),
+            norms: BTreeMap::new(),
+            doc_count: 0,
+        }
+    }
+
+    /// The number of documents buffered so far.
+    pub fn doc_count(&self) -> i32 {
+        self.doc_count
+    }
+
+    /// Whether nothing has been buffered.
+    pub fn is_empty(&self) -> bool {
+        self.doc_count == 0
+    }
+
+    /// Analyzes and buffers `document`.
+    pub fn add_document(&mut self, document: &Document) -> Result<()> {
+        self.stored.push(Vec::new());
+        for field in document.fields() {
+            self.add_field(field)?;
+        }
+        self.doc_count += 1;
+        Ok(())
+    }
+
+    fn add_field(&mut self, field: &Field) -> Result<()> {
+        let field_type = field.field_type();
+        let number = self.field_number(field.name(), field_type)?;
+
+        if field_type.is_indexed() {
+            self.index_field(number, field, field_type)?;
+        }
+        if field_type.is_stored() {
+            self.stored[self.doc_count as usize]
+                .push((field.name().to_string(), field.value().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Returns (creating if needed) the number for `name`, recording its schema.
+    fn field_number(&mut self, name: &str, field_type: FieldType) -> Result<i32> {
+        if let Some(number) = self.numbers.number(name) {
+            return Ok(number);
+        }
+        let number = self.numbers.add_or_get(name);
+        let mut info = FieldInfo::new(name, number, field_type.index_options());
+        info.set_doc_values_type(field_type.doc_values_type())?;
+        if field_type.is_indexed() {
+            if field_type.omits_norms() {
+                info.set_omits_norms()?;
+            }
+            if field_type.stores_term_vectors() {
+                info.set_store_term_vectors()?;
+            }
+        }
+        self.infos.push(info);
+        Ok(number)
+    }
+
+    fn index_field(&mut self, number: i32, field: &Field, field_type: FieldType) -> Result<()> {
+        let has_positions = field_type
+            .index_options()
+            .subsumes(IndexOptions::DocsAndFreqsAndPositions);
+
+        let mut terms: Vec<(String, i32)> = Vec::new();
+        if field_type.is_tokenized() {
+            for token in self.analyzer.tokenize(field.value()) {
+                terms.push((token.term, token.position));
+            }
+        } else if !field.value().is_empty() {
+            terms.push((field.value().to_string(), 0));
+        }
+
+        let doc = self.doc_count;
+        let postings = self.postings.entry(number).or_default();
+        for (term, position) in &terms {
+            let list = postings.entry(term.clone()).or_default();
+            match list.last_mut() {
+                Some(posting) if posting.doc == doc => {
+                    posting.freq += 1;
+                    if has_positions {
+                        posting.positions.push(*position);
+                    }
+                }
+                _ => {
+                    let positions = if has_positions {
+                        vec![*position]
+                    } else {
+                        Vec::new()
+                    };
+                    list.push(Posting {
+                        doc,
+                        freq: 1,
+                        positions,
+                    });
+                }
+            }
+        }
+
+        if !field_type.omits_norms() {
+            let norms = self.norms.entry(number).or_default();
+            norms.resize((doc + 1) as usize, 0);
+            let length = norms[doc as usize] as i32 + terms.len() as i32;
+            norms[doc as usize] = length.min(255) as u8;
+        }
+        Ok(())
+    }
+
+    /// Consumes the buffer, returning its data and resetting the writer.
+    pub fn take(&mut self) -> Result<SegmentData> {
+        let max_doc = self.doc_count;
+        let has_positions_for = |number: i32| {
+            self.infos
+                .iter()
+                .find(|info| info.number() == number)
+                .is_some_and(|info| {
+                    info.index_options()
+                        .subsumes(IndexOptions::DocsAndFreqsAndPositions)
+                })
+        };
+
+        let mut norms = std::mem::take(&mut self.norms);
+        for bytes in norms.values_mut() {
+            bytes.resize(max_doc as usize, 0);
+        }
+
+        let postings = std::mem::take(&mut self.postings)
+            .into_iter()
+            .map(|(field_number, terms)| FieldPostings {
+                field_number,
+                has_positions: has_positions_for(field_number),
+                terms,
+            })
+            .collect();
+
+        let field_infos = FieldInfos::new(std::mem::take(&mut self.infos))?;
+        let stored = std::mem::take(&mut self.stored);
+        self.numbers = FieldNumbers::new();
+        self.doc_count = 0;
+
+        Ok(SegmentData {
+            field_infos,
+            postings,
+            stored,
+            norms,
+            max_doc,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::document::Document;
+    use crate::document::Field;
+
+    use super::*;
+
+    #[test]
+    fn accumulates_postings_and_stored_fields() {
+        let mut writer = SegmentWriter::new();
+        let mut doc = Document::new();
+        doc.add(Field::text("body", "the quick brown fox"));
+        doc.add(Field::string("tag", "rust"));
+        doc.add(Field::stored("title", "First"));
+        writer.add_document(&doc).unwrap();
+
+        let data = writer.take().unwrap();
+        assert_eq!(data.max_doc, 1);
+
+        let body = data
+            .postings
+            .iter()
+            .find(|field| field.field_number == 0)
+            .unwrap();
+        assert!(body.has_positions);
+        assert_eq!(body.terms["fox"][0].positions, vec![3]);
+        assert_eq!(body.terms.len(), 4);
+
+        let tag = data
+            .postings
+            .iter()
+            .find(|field| field.field_number == 1)
+            .unwrap();
+        assert!(!tag.has_positions);
+        assert_eq!(tag.terms["rust"][0].freq, 1);
+
+        assert_eq!(
+            data.stored[0],
+            vec![("title".to_string(), "First".to_string())]
+        );
+    }
+
+    #[test]
+    fn repeated_terms_accumulate_frequencies() {
+        let mut writer = SegmentWriter::new();
+        let mut doc = Document::new();
+        doc.add(Field::text("body", "fox fox"));
+        writer.add_document(&doc).unwrap();
+
+        let data = writer.take().unwrap();
+        let body = &data.postings[0];
+        assert_eq!(body.terms["fox"][0].freq, 2);
+        assert_eq!(body.terms["fox"][0].positions, vec![0, 1]);
+    }
+
+    #[test]
+    fn take_resets_the_writer() {
+        let mut writer = SegmentWriter::new();
+        let mut doc = Document::new();
+        doc.add(Field::text("body", "hello"));
+        writer.add_document(&doc).unwrap();
+        writer.take().unwrap();
+
+        assert_eq!(writer.doc_count(), 0);
+        assert!(writer.is_empty());
+        let data = writer.take().unwrap();
+        assert_eq!(data.max_doc, 0);
+    }
+}

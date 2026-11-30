@@ -1,24 +1,54 @@
 //! A named, valued field, the Rust counterpart of Lucene's `Field`.
 //!
-//! Indexing options (tokenized, stored, ...) are carried by the typed field
-//! subclasses in Lucene (`TextField`, `StringField`, ...). Those, along with
-//! `FieldType` flags, arrive with the indexing milestone; for now a `Field`
-//! is just a name and a value so the document model and the store layer have
-//! something concrete to move around.
+//! Lucene splits fields into typed subclasses (`TextField`, `StringField`,
+//! `StoredField`, ...), all of which are a `Field` plus a [`FieldType`]. This
+//! port keeps a single [`Field`] and offers the same presets as constructors:
+//! [`Field::text`], [`Field::string`] and [`Field::stored`].
+
+use super::field_type::FieldType;
 
 /// A single name/value pair belonging to a [`Document`](super::Document).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     name: String,
     value: String,
+    field_type: FieldType,
 }
 
 impl Field {
-    /// Creates a field from a name and a value.
+    /// Creates a tokenized, indexed text field.
+    ///
+    /// Equivalent to [`Field::text`]; the value is split into terms and indexed
+    /// with positions, but not stored for retrieval.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::text(name, value)
+    }
+
+    /// Creates a tokenized, indexed text field.
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(name, value, FieldType::text())
+    }
+
+    /// Creates an exact-value field indexed as a single term.
+    pub fn string(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(name, value, FieldType::string())
+    }
+
+    /// Creates a field that is only stored, never indexed.
+    pub fn stored(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(name, value, FieldType::stored())
+    }
+
+    /// Creates a field with an explicit [`FieldType`].
+    pub fn with_type(
+        name: impl Into<String>,
+        value: impl Into<String>,
+        field_type: FieldType,
+    ) -> Self {
         Field {
             name: name.into(),
             value: value.into(),
+            field_type,
         }
     }
 
@@ -31,6 +61,11 @@ impl Field {
     pub fn value(&self) -> &str {
         &self.value
     }
+
+    /// How the field is indexed and stored.
+    pub fn field_type(&self) -> FieldType {
+        self.field_type
+    }
 }
 
 #[cfg(test)]
@@ -42,5 +77,12 @@ mod tests {
         let field = Field::new("title", "Ruscene");
         assert_eq!(field.name(), "title");
         assert_eq!(field.value(), "Ruscene");
+    }
+
+    #[test]
+    fn presets_carry_the_right_type() {
+        assert!(Field::text("a", "x").field_type().is_tokenized());
+        assert!(!Field::string("a", "x").field_type().is_tokenized());
+        assert!(Field::stored("a", "x").field_type().is_stored());
     }
 }

@@ -11,6 +11,12 @@ use crate::store::{DataInput, DataOutput};
 
 use super::FieldInfo;
 
+/// Codec name written into every field-infos file header.
+pub const FIELD_INFOS_CODEC: &str = "RusceneFieldInfos";
+
+/// On-disk version of the field-infos layout.
+pub const FIELD_INFOS_VERSION: i32 = 1;
+
 /// Assigns field names to the small, stable field numbers used across a whole
 /// index.
 ///

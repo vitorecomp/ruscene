@@ -1,0 +1,169 @@
+//! How a field is indexed and stored, Lucene's `org.apache.lucene.document.FieldType`.
+//!
+//! A [`FieldType`] is the set of flags that decide what happens to a field's
+//! value: whether it is tokenized and indexed, stored verbatim, whether norms
+//! are omitted, and so on. The typed field helpers
+//! ([`Field::text`](super::Field::text), [`Field::string`](super::Field::string),
+//! [`Field::stored`](super::Field::stored)) are thin presets over this type.
+
+use crate::index::{DocValuesType, IndexOptions};
+
+/// The indexing/storing options attached to a [`Field`](super::Field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldType {
+    indexed: bool,
+    tokenized: bool,
+    stored: bool,
+    omit_norms: bool,
+    store_term_vectors: bool,
+    index_options: IndexOptions,
+    doc_values_type: DocValuesType,
+}
+
+impl Default for FieldType {
+    fn default() -> Self {
+        FieldType::new()
+    }
+}
+
+impl FieldType {
+    /// Creates a type that is neither indexed nor stored.
+    pub const fn new() -> Self {
+        FieldType {
+            indexed: false,
+            tokenized: false,
+            stored: false,
+            omit_norms: false,
+            store_term_vectors: false,
+            index_options: IndexOptions::None,
+            doc_values_type: DocValuesType::None,
+        }
+    }
+
+    /// The default for a free-text field: tokenized, indexed with positions,
+    /// and not stored.
+    pub const fn text() -> Self {
+        FieldType::new()
+            .set_indexed(true)
+            .set_tokenized(true)
+            .set_index_options(IndexOptions::DocsAndFreqsAndPositions)
+    }
+
+    /// The default for an exact-value field: indexed as a single term, no norms.
+    pub const fn string() -> Self {
+        FieldType::new()
+            .set_indexed(true)
+            .set_omit_norms(true)
+            .set_index_options(IndexOptions::Docs)
+    }
+
+    /// The default for a field that is only stored, never indexed.
+    pub const fn stored() -> Self {
+        FieldType::new().set_stored(true)
+    }
+
+    /// Whether the field is indexed.
+    pub const fn is_indexed(&self) -> bool {
+        self.indexed
+    }
+
+    /// Whether the field's value is split into tokens before indexing.
+    pub const fn is_tokenized(&self) -> bool {
+        self.tokenized
+    }
+
+    /// Whether the field's value is stored for retrieval.
+    pub const fn is_stored(&self) -> bool {
+        self.stored
+    }
+
+    /// Whether norms are explicitly omitted.
+    pub const fn omits_norms(&self) -> bool {
+        self.omit_norms
+    }
+
+    /// Whether term vectors are stored.
+    pub const fn stores_term_vectors(&self) -> bool {
+        self.store_term_vectors
+    }
+
+    /// How much term-level information is indexed.
+    pub const fn index_options(&self) -> IndexOptions {
+        self.index_options
+    }
+
+    /// How doc values are encoded.
+    pub const fn doc_values_type(&self) -> DocValuesType {
+        self.doc_values_type
+    }
+
+    /// Sets whether the field is indexed.
+    pub const fn set_indexed(mut self, indexed: bool) -> Self {
+        self.indexed = indexed;
+        self
+    }
+
+    /// Sets whether the field's value is tokenized.
+    pub const fn set_tokenized(mut self, tokenized: bool) -> Self {
+        self.tokenized = tokenized;
+        self
+    }
+
+    /// Sets whether the field's value is stored.
+    pub const fn set_stored(mut self, stored: bool) -> Self {
+        self.stored = stored;
+        self
+    }
+
+    /// Sets whether norms are omitted.
+    pub const fn set_omit_norms(mut self, omit_norms: bool) -> Self {
+        self.omit_norms = omit_norms;
+        self
+    }
+
+    /// Sets whether term vectors are stored.
+    pub const fn set_store_term_vectors(mut self, store_term_vectors: bool) -> Self {
+        self.store_term_vectors = store_term_vectors;
+        self
+    }
+
+    /// Sets the indexing level of detail.
+    pub const fn set_index_options(mut self, index_options: IndexOptions) -> Self {
+        self.index_options = index_options;
+        self
+    }
+
+    /// Sets the doc values encoding.
+    pub const fn set_doc_values_type(mut self, doc_values_type: DocValuesType) -> Self {
+        self.doc_values_type = doc_values_type;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_have_expected_flags() {
+        let text = FieldType::text();
+        assert!(text.is_indexed() && text.is_tokenized() && !text.is_stored());
+        assert_eq!(text.index_options(), IndexOptions::DocsAndFreqsAndPositions);
+
+        let string = FieldType::string();
+        assert!(string.is_indexed() && !string.is_tokenized() && string.omits_norms());
+
+        let stored = FieldType::stored();
+        assert!(!stored.is_indexed() && stored.is_stored());
+    }
+
+    #[test]
+    fn builder_is_chainable() {
+        let ty = FieldType::new()
+            .set_indexed(true)
+            .set_tokenized(true)
+            .set_stored(true)
+            .set_index_options(IndexOptions::DocsAndFreqs);
+        assert!(ty.is_indexed() && ty.is_tokenized() && ty.is_stored());
+    }
+}

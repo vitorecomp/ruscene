@@ -10,6 +10,12 @@ use crate::error::Result;
 use crate::store::{DataInput, DataOutput};
 use crate::util::constants::{ID_LENGTH, Version};
 
+/// Codec name written into every segment-info file header.
+pub const SEGMENT_INFO_CODEC: &str = "RusceneSegmentInfo";
+
+/// On-disk version of the segment-info layout.
+pub const SEGMENT_INFO_VERSION: i32 = 1;
+
 /// Metadata for a single index segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentInfo {
