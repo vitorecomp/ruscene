@@ -17,8 +17,8 @@ pub use facet::FacetCounts;
 pub use index_searcher::IndexSearcher;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
-    MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, TermQuery,
-    TermRangeQuery, WildcardQuery,
+    MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
+    TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use similarity::BM25Similarity;

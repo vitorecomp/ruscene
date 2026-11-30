@@ -598,13 +598,91 @@ fn within_edits(a: &[char], b: &[char], max_edits: usize) -> bool {
     previous[b.len()] <= max_edits
 }
 
+/// Matches live documents whose numeric doc values field is within a range.
+///
+/// Numeric doc values are not in the inverted index, so this scans the live
+/// documents and checks each value — fine at this port's scale, and the same
+/// result Lucene's `NumericDocValuesField.newSlowRangeQuery` produces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumericRangeQuery {
+    field: String,
+    min: Option<i64>,
+    max: Option<i64>,
+    include_min: bool,
+    include_max: bool,
+}
+
+impl NumericRangeQuery {
+    /// Creates a range query; `None` bounds are unbounded.
+    pub fn new(
+        field: impl Into<String>,
+        min: Option<i64>,
+        max: Option<i64>,
+        include_min: bool,
+        include_max: bool,
+    ) -> Self {
+        NumericRangeQuery {
+            field: field.into(),
+            min,
+            max,
+            include_min,
+            include_max,
+        }
+    }
+}
+
+impl Query for NumericRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let reader = searcher.reader();
+        let mut results = Vec::new();
+        for (doc, alive) in reader.live_docs().into_iter().enumerate() {
+            if !alive {
+                continue;
+            }
+            let doc = doc as i32;
+            let Some(value) = reader.numeric_doc_value(doc, &self.field) else {
+                continue;
+            };
+            let above = match self.min {
+                None => true,
+                Some(min) if self.include_min => value >= min,
+                Some(min) => value > min,
+            };
+            let below = match self.max {
+                None => true,
+                Some(max) if self.include_max => value <= max,
+                Some(max) => value < max,
+            };
+            if above && below {
+                results.push((doc, 1.0));
+            }
+        }
+        Ok(results)
+    }
+
+    fn describe(&self) -> String {
+        let min = self.min.map_or("*".to_string(), |min| min.to_string());
+        let max = self.max.map_or("*".to_string(), |max| max.to_string());
+        format!(
+            "{}:{} TO {}{}",
+            self.field,
+            if self.include_min {
+                min
+            } else {
+                format!("({min}")
+            },
+            max,
+            if self.include_max { "]" } else { ")" }
+        )
+    }
+}
+
 /// Matches no documents.
 ///
 /// Useful as the analyzed form of an empty query, and as a placeholder in
 /// boolean rewrites.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MatchNoDocsQuery;
-
 impl Query for MatchNoDocsQuery {
     fn matches(&self, _searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
         Ok(Vec::new())

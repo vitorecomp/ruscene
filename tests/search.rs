@@ -4,8 +4,8 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
-    MatchAllDocsQuery, MatchNoDocsQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, Sort,
-    TermQuery, TermRangeQuery, WildcardQuery,
+    MatchAllDocsQuery, MatchNoDocsQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
+    QueryParser, Sort, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -370,4 +370,38 @@ fn explain_unpacks_term_scoring() {
     // A document without the term is explained as a non-match.
     let miss = searcher.explain(&query, 1).unwrap();
     assert!(!miss.is_match());
+}
+
+#[test]
+fn numeric_range_query_filters_by_value() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for price in [5, 10, 15, 20] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::numeric("price", price));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Half-open interval [10, 20) keeps 10 and 15.
+    let mid = NumericRangeQuery::new("price", Some(10), Some(20), true, false);
+    let mut docs = searcher.search(&mid, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![1, 2]);
+
+    // Unbounded above: everything from 15 inclusive.
+    let high = NumericRangeQuery::new("price", Some(15), None, true, true);
+    let mut docs = searcher.search(&high, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![2, 3]);
+
+    // Excluding both bounds: only values strictly between 5 and 20.
+    let open = NumericRangeQuery::new("price", Some(5), Some(20), false, false);
+    let mut docs = searcher.search(&open, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![1, 2]);
 }
