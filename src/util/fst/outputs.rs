@@ -72,6 +72,10 @@ pub trait Outputs<O>: Send + Sync {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ByteSequenceOutputs;
 
+/// A sanity bound on a serialized output length, so a corrupt length cannot
+/// trigger a huge allocation before the bytes are read. FST outputs are tiny.
+const MAX_OUTPUT_BYTES: i32 = 1 << 24;
+
 impl ByteSequenceOutputs {
     /// Creates the outputs algebra.
     pub fn new() -> Self {
@@ -114,8 +118,10 @@ impl Outputs<BytesRef> for ByteSequenceOutputs {
 
     fn read(&self, input: &mut dyn DataInput) -> Result<BytesRef> {
         let length = input.read_vint()?;
-        if length < 0 {
-            return Err(Error::corrupt(format!("negative output length: {length}")));
+        if !(0..=MAX_OUTPUT_BYTES).contains(&length) {
+            return Err(Error::corrupt(format!(
+                "implausible output length: {length}"
+            )));
         }
         let mut bytes = vec![0u8; length as usize];
         input.read_bytes(&mut bytes)?;
@@ -124,8 +130,10 @@ impl Outputs<BytesRef> for ByteSequenceOutputs {
 
     fn skip_output(&self, input: &mut dyn DataInput) -> Result<()> {
         let length = input.read_vint()?;
-        if length < 0 {
-            return Err(Error::corrupt(format!("negative output length: {length}")));
+        if !(0..=MAX_OUTPUT_BYTES).contains(&length) {
+            return Err(Error::corrupt(format!(
+                "implausible output length: {length}"
+            )));
         }
         input.skip_bytes(length as u64)
     }
@@ -231,6 +239,15 @@ mod tests {
         assert_eq!(outputs.add(&3, &2), 5);
         assert_eq!(outputs.get_no_output(), 0);
         assert_eq!(outputs.merge(&4, &6).unwrap(), 10);
+    }
+
+    #[test]
+    fn implausibly_large_output_length_is_rejected() {
+        let outputs = ByteSequenceOutputs::new();
+        let mut out = ByteArrayDataOutput::new();
+        out.write_vint(MAX_OUTPUT_BYTES + 1).unwrap();
+        let mut input = ByteArrayDataInput::new(out.into_bytes());
+        assert!(outputs.read(&mut input).is_err());
     }
 
     #[test]

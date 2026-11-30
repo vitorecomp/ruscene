@@ -111,7 +111,9 @@ impl<O: Clone> Fst<O> {
         if root < 0 {
             return Err(Error::corrupt("negative FST root"));
         }
-        let mut nodes = Vec::with_capacity(num_nodes as usize);
+        // Grown as bytes are actually read: never pre-size from the untrusted
+        // count, which a corrupt file could set near `i32::MAX`.
+        let mut nodes = Vec::new();
         for _ in 0..num_nodes {
             let flags = input.read_byte()?;
             let is_terminal = flags & 1 != 0;
@@ -124,7 +126,7 @@ impl<O: Clone> Fst<O> {
             if num_arcs < 0 {
                 return Err(Error::corrupt("negative FST arc count"));
             }
-            let mut arcs = Vec::with_capacity(num_arcs as usize);
+            let mut arcs = Vec::new();
             for _ in 0..num_arcs {
                 let label = input.read_vint()?;
                 let target = input.read_vint()?;
