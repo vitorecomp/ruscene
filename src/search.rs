@@ -5,6 +5,7 @@
 
 pub mod explanation;
 pub mod facet;
+pub mod function_score;
 pub mod highlighter;
 pub mod index_searcher;
 pub mod more_like_this;
@@ -18,13 +19,14 @@ pub mod top_docs;
 
 pub use explanation::Explanation;
 pub use facet::FacetCounts;
+pub use function_score::{FunctionScoreQuery, ScoreMode};
 pub use highlighter::Highlighter;
 pub use index_searcher::IndexSearcher;
 pub use more_like_this::MoreLikeThis;
 pub use query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery,
     MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, RegexpQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    PrefixQuery, Query, RegexpQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use similarity::{BM25Similarity, Similarity};

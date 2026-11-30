@@ -6,7 +6,7 @@ use ruscene::search::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery, FuzzyQuery, IndexSearcher,
     MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
     PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery,
-    SpanTermQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    SpanTermQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -408,6 +408,28 @@ fn explain_unpacks_wrapper_queries() {
     assert!(boolean_explain.is_match());
     assert!(boolean_explain.to_string().contains("sum of:"));
     assert!(!searcher.explain(&boolean, 1).unwrap().is_match());
+}
+
+#[test]
+fn term_in_set_query_matches_any_of_the_terms() {
+    let searcher = build_searcher();
+
+    let query = TermInSetQuery::new("body", ["fox", "bear"]);
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2, 3]);
+
+    // Duplicates and unknown terms are harmless.
+    let query = TermInSetQuery::new("body", ["fox", "fox", "absent"]);
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // The terms are sorted, and all are reported for highlighting.
+    let query = TermInSetQuery::new("body", ["fox", "bear"]);
+    assert_eq!(query.terms(), vec!["bear", "fox"]);
+    assert_eq!(query.extract_terms().len(), 2);
+    assert_eq!(searcher.count(&query).unwrap(), 3);
 }
 
 #[test]

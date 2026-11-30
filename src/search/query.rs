@@ -451,6 +451,59 @@ fn multi_phrase_matches(
     true
 }
 
+/// Matches any of a fixed set of terms in one field.
+///
+/// Lucene's `TermInSetQuery`: scores like a disjunction of [`TermQuery`]s but
+/// takes the terms as an explicit set rather than a rewrite rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermInSetQuery {
+    field: String,
+    terms: BTreeSet<String>,
+}
+
+impl TermInSetQuery {
+    /// Creates a query matching any term in `terms`.
+    pub fn new<I, S>(field: impl Into<String>, terms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        TermInSetQuery {
+            field: field.into(),
+            terms: terms.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The terms being searched, in sorted order.
+    pub fn terms(&self) -> Vec<&str> {
+        self.terms.iter().map(String::as_str).collect()
+    }
+}
+
+impl Query for TermInSetQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let terms: Vec<String> = self.terms.iter().cloned().collect();
+        union_term_scores(searcher, &self.field, &terms)
+    }
+
+    fn describe(&self) -> String {
+        let terms: Vec<&str> = self.terms.iter().map(String::as_str).collect();
+        format!("{}:({})", self.field, terms.join(" "))
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.terms
+            .iter()
+            .map(|term| (self.field.clone(), term.clone()))
+            .collect()
+    }
+}
+
 /// How a boolean clause must, may, or must not match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occur {
