@@ -10,7 +10,7 @@ use std::fmt;
 
 use crate::error::Result;
 
-use super::IndexSearcher;
+use super::{Explanation, IndexSearcher};
 
 /// A query that can be evaluated against an [`IndexSearcher`].
 pub trait Query: fmt::Debug + Send + Sync {
@@ -19,6 +19,20 @@ pub trait Query: fmt::Debug + Send + Sync {
 
     /// A human readable description, for debugging.
     fn describe(&self) -> String;
+
+    /// Explains how `doc` scores against this query.
+    ///
+    /// The default implementation reports the score [`matches`](Query::matches)
+    /// assigns; queries with a scoring model worth unpacking override it.
+    fn explain(&self, searcher: &IndexSearcher, doc: i32) -> Result<Explanation> {
+        let score = self
+            .matches(searcher)?
+            .into_iter()
+            .find(|(matched, _)| *matched == doc)
+            .map(|(_, score)| score)
+            .unwrap_or(0.0);
+        Ok(Explanation::new(score, self.describe()))
+    }
 }
 
 /// Matches documents containing a single term.
@@ -77,6 +91,53 @@ impl Query for TermQuery {
 
     fn describe(&self) -> String {
         format!("{}:{}", self.field, self.term)
+    }
+
+    fn explain(&self, searcher: &IndexSearcher, doc: i32) -> Result<Explanation> {
+        let reader = searcher.reader();
+        let doc_freq = i64::from(reader.doc_freq(&self.field, &self.term));
+        if doc_freq == 0 {
+            return Ok(Explanation::new(
+                0.0,
+                format!("no documents contain {}:{}", self.field, self.term),
+            ));
+        }
+        let Some(freq) = reader
+            .postings_detailed(&self.field, &self.term)?
+            .into_iter()
+            .find(|(matched, _, _)| *matched == doc)
+            .map(|(_, freq, _)| freq)
+        else {
+            return Ok(Explanation::new(
+                0.0,
+                format!("{} does not contain {}:{}", doc, self.field, self.term),
+            ));
+        };
+
+        let doc_count = i64::from(reader.max_doc());
+        let average_length = searcher.average_field_length(&self.field);
+        let length = searcher.field_length(doc, &self.field);
+        let idf = searcher.similarity().idf(doc_freq, doc_count);
+        let score =
+            searcher
+                .similarity()
+                .score(freq as f32, length, average_length, doc_freq, doc_count);
+
+        Ok(Explanation::with_details(
+            score,
+            format!("weight({}:{})", self.field, self.term),
+            vec![
+                Explanation::new(
+                    idf,
+                    format!(
+                        "idf, computed as ln(1 + (N - n + 0.5)/(n + 0.5)) from n={doc_freq}, N={doc_count}"
+                    ),
+                ),
+                Explanation::new(freq as f32, "term frequency in the document"),
+                Explanation::new(length, "field length"),
+                Explanation::new(average_length, "average field length"),
+            ],
+        ))
     }
 }
 

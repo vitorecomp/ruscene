@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::index::IndexReader;
 
-use super::{BM25Similarity, Query, ScoreDoc, Sort, TopDocs};
+use super::{BM25Similarity, Explanation, Query, ScoreDoc, Sort, TopDocs};
 
 /// Searches an [`IndexReader`] and ranks the results.
 pub struct IndexSearcher {
@@ -69,6 +69,11 @@ impl IndexSearcher {
     /// Runs `query` and returns only the total number of matches.
     pub fn count(&self, query: &dyn Query) -> Result<i64> {
         Ok(query.matches(self)?.len() as i64)
+    }
+
+    /// Explains how `doc` scores against `query`.
+    pub fn explain(&self, query: &dyn Query, doc: i32) -> Result<Explanation> {
+        query.explain(self, doc)
     }
 
     /// Runs `query`, ordering the hits by `sort` instead of by score.

@@ -352,3 +352,22 @@ fn boost_constant_and_disjunction_queries() {
     docs.sort_unstable();
     assert_eq!(docs, vec![0, 2, 3]);
 }
+
+#[test]
+fn explain_unpacks_term_scoring() {
+    let searcher = build_searcher();
+    let query = TermQuery::new("body", "fox");
+
+    let explanation = searcher.explain(&query, 2).unwrap();
+    assert!(explanation.is_match());
+    assert!(explanation.has_details());
+    assert!(explanation.to_string().contains("idf"));
+
+    // The explained value matches the score the search assigned.
+    let top = searcher.search(&query, 10).unwrap();
+    assert!((explanation.value() - top.score_docs[0].score).abs() < 1e-6);
+
+    // A document without the term is explained as a non-match.
+    let miss = searcher.explain(&query, 1).unwrap();
+    assert!(!miss.is_match());
+}

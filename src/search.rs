@@ -3,6 +3,7 @@
 //! Mirrors Lucene's `org.apache.lucene.search` package. [`IndexSearcher`] runs a
 //! [`Query`] and returns a ranked [`TopDocs`], scored with [`BM25Similarity`].
 
+pub mod explanation;
 pub mod facet;
 pub mod index_searcher;
 pub mod query;
@@ -11,6 +12,7 @@ pub mod similarity;
 pub mod sort;
 pub mod top_docs;
 
+pub use explanation::Explanation;
 pub use facet::FacetCounts;
 pub use index_searcher::IndexSearcher;
 pub use query::{
