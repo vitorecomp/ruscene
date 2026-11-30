@@ -4,7 +4,7 @@
 //! This port provides the common case — value counts — by scanning the hits of
 //! a query and tallying a sorted doc values field.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
 
@@ -60,6 +60,25 @@ impl IndexSearcher {
         let mut counts = FacetCounts::default();
         for (doc, _) in query.matches(self)? {
             if let Some(value) = self.reader().sorted_doc_value(doc, field) {
+                counts.tally(value);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Counts the values of a sorted-set doc values `field` across the hits.
+    ///
+    /// A document contributes each of its distinct values at most once, matching
+    /// Lucene's `SortedSetDocValuesFacetCounts`.
+    pub fn sorted_set_facet_counts(&self, query: &dyn Query, field: &str) -> Result<FacetCounts> {
+        let mut counts = FacetCounts::default();
+        for (doc, _) in query.matches(self)? {
+            let values: BTreeSet<&str> = self
+                .reader()
+                .sorted_set_doc_values(doc, field)
+                .into_iter()
+                .collect();
+            for value in values {
                 counts.tally(value);
             }
         }

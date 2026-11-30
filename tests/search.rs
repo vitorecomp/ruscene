@@ -1015,3 +1015,35 @@ fn boosting_query_demotes_or_promotes_context_matches() {
     assert_eq!(ranked.total_hits, 2);
     assert!(!ranked.doc_ids().contains(&2));
 }
+
+#[test]
+fn sorted_set_facets_count_distinct_values_per_document() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "item"));
+    first.add(Field::sorted_set("tag", "red"));
+    first.add(Field::sorted_set("tag", "blue"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "item"));
+    second.add(Field::sorted_set("tag", "red"));
+    second.add(Field::sorted_set("tag", "red"));
+    second.add(Field::sorted_set("tag", "green"));
+    writer.add_document(second).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let counts = searcher
+        .sorted_set_facet_counts(&MatchAllDocsQuery, "tag")
+        .unwrap();
+    // "red" appears in both docs but is counted once per document.
+    assert_eq!(counts.count("red"), 2);
+    assert_eq!(counts.count("blue"), 1);
+    assert_eq!(counts.count("green"), 1);
+    assert_eq!(counts.len(), 3);
+}
