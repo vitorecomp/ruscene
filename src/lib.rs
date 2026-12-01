@@ -10,6 +10,7 @@
 //! - [`codecs`] – on-disk file formats and their codec framing
 //! - [`index`] – index writing and reading
 //! - [`search`] – queries, scoring and ranked results
+//! - [`suggest`] – weighted-completion suggesters built on FSTs
 //!
 //! [Apache Lucene]: https://lucene.apache.org/
 
@@ -20,6 +21,7 @@ pub mod error;
 pub mod index;
 pub mod search;
 pub mod store;
+pub mod suggest;
 pub mod util;
 
 pub use error::{Error, Result};
