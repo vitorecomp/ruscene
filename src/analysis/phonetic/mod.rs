@@ -1,14 +1,19 @@
 //! Phonetic encoding, Lucene's `analysis.phonetic`.
 //!
 //! Lucene's phonetic module is a thin filter over the encoders in Apache
-//! Commons Codec, so this port carries both: the [`Encoder`] trait and its
-//! implementations ([`Soundex`], [`RefinedSoundex`]), and the
-//! [`PhoneticFilter`] that applies one to a token stream. Indexing a word's
-//! phonetic code as a synonym lets a query match a misspelling
-//! ([`inject`](PhoneticFilter::inject)) or replaces the word outright.
+//! Commons Codec and over the technique's own package, so this port carries
+//! both. [`Encoder`] is Commons Codec's interface, with implementations for
+//! [`Soundex`], [`RefinedSoundex`], [`Caverphone2`], [`ColognePhonetic`],
+//! [`Nysiis`], [`Metaphone`] and [`DoubleMetaphone`]; [`PhoneticFilter`] applies
+//! any one of them to a token stream, and [`encoder_by_name`] resolves the
+//! short names Lucene's `PhoneticFilterFactory` accepts.
 //!
-//! [`encoder_by_name`] resolves the short names Lucene's
-//! `PhoneticFilterFactory` accepts.
+//! Three further filters are Lucene's own rather than thin wrappers, because
+//! their encoders return more than one code per word:
+//! [`DoubleMetaphoneFilter`] indexes the primary and alternate pronunciations,
+//! [`DaitchMokotoffSoundexFilter`] indexes every Daitch–Mokotoff branch, and
+//! [`BeiderMorseFilter`] indexes every Beider–Morse interpretation from
+//! [`bm`], the port of Commons Codec's Beider–Morse package.
 
 pub mod beider_morse_filter;
 pub mod bm;

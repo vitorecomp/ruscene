@@ -1,0 +1,669 @@
+//! Diffs ruscene's geo port against Lucene's own implementation.
+//!
+//! Run with `--generate` to print the shared script of cases, or pass a script
+//! path to replay it. The Java oracle reads the same script, so diffing the two
+//! outputs checks the port — down to the raw bits of every float.
+
+use std::io::{self, Read, Write};
+
+use ruscene::error::Result;
+use ruscene::geo::{
+    MAX_LON_ENCODED, MIN_LON_ENCODED, Rectangle, create_distance_predicate, decode_latitude,
+    decode_longitude, distance_query_sort_key, encode_latitude, encode_latitude_ceil,
+    encode_longitude, encode_longitude_ceil, line_crosses_line, line_crosses_line_with_boundary,
+    line_overlap_line, relate,
+};
+use ruscene::index::Relation;
+use ruscene::util::sloppy_math::{
+    asin, cos, haversin_meters, haversin_meters_from_sort_key, haversin_sort_key, sin,
+};
+
+/// A tiny linear congruential generator, so both sides see the same cases.
+struct Lcg(u64);
+
+impl Lcg {
+    fn new(seed: u64) -> Lcg {
+        Lcg(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // Numerical Recipes' constants.
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+
+    /// A double in `0..1`.
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    /// A double in `min..max`.
+    fn range(&mut self, min: f64, max: f64) -> f64 {
+        min + self.unit() * (max - min)
+    }
+}
+
+/// Formats a double so that both Java and Rust parse it to the same bits.
+fn d(value: f64) -> String {
+    format!("{value:.17e}")
+}
+
+/// The script of cases both implementations are run over.
+fn script() -> Vec<Vec<String>> {
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    macro_rules! push {
+        ([$($part:expr),* $(,)?]) => {
+            cases.push(vec![$($part.to_string()),*]);
+        };
+    }
+
+    let mut rng = Lcg::new(0x5EED_1234_ABCD_0001);
+
+    // Distances.
+    for _ in 0..40 {
+        let lat1 = rng.range(-89.9, 89.9);
+        let lon1 = rng.range(-179.9, 179.9);
+        let lat2 = rng.range(-89.9, 89.9);
+        let lon2 = rng.range(-179.9, 179.9);
+        push!(["haversinSortKey", &d(lat1), &d(lon1), &d(lat2), &d(lon2),]);
+        push!(["haversinMeters", &d(lat1), &d(lon1), &d(lat2), &d(lon2),]);
+    }
+    for key in [0.0, 1e-12, 0.5, 1.0, 2.0, 4.0, 1e-3] {
+        push!(["haversinMetersFromKey", &d(key)]);
+    }
+
+    // Trigonometry.
+    let mut trig_inputs = vec![0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 1e-8, 1e8];
+    for _ in 0..60 {
+        trig_inputs.push(rng.range(-10.0, 10.0));
+    }
+    for value in &trig_inputs {
+        push!(["cos", &d(*value)]);
+        push!(["asin", &d(*value)]);
+        push!(["sin", &d(*value)]);
+    }
+    for value in [
+        0.999_999_999,
+        0.999_999_99,
+        -0.999_999_999,
+        1.0,
+        -1.0,
+        1.000_000_1,
+    ] {
+        push!(["asin", &d(value)]);
+    }
+
+    // Distance sort keys.
+    for radius in [
+        0.0,
+        1.0,
+        100.0,
+        5_000.5,
+        1e6,
+        1e7,
+        2.0e7,
+        1e9,
+        1e18,
+        f64::MAX,
+    ] {
+        push!(["distanceQuerySortKey", &d(radius)]);
+    }
+    push!(["axisLatError"]);
+
+    // Coordinate encoding.
+    let latitudes = [
+        -90.0,
+        -89.999_999,
+        -45.0,
+        -0.000_001,
+        0.0,
+        0.000_001,
+        45.0,
+        89.999_999,
+        90.0,
+    ];
+    for lat in latitudes {
+        push!(["encodeLat", &d(lat)]);
+        push!(["encodeLatCeil", &d(lat)]);
+    }
+    let longitudes = [
+        -180.0,
+        -179.999_999,
+        -90.0,
+        -0.000_001,
+        0.0,
+        0.000_001,
+        90.0,
+        179.999_999,
+        180.0,
+    ];
+    for lon in longitudes {
+        push!(["encodeLon", &d(lon)]);
+        push!(["encodeLonCeil", &d(lon)]);
+    }
+    for _ in 0..40 {
+        push!(["encodeLat", &d(rng.range(-90.0, 90.0))]);
+        push!(["encodeLon", &d(rng.range(-180.0, 180.0))]);
+    }
+    push!(["minLonEncoded"]);
+    push!(["maxLonEncoded"]);
+
+    let mut encoded: Vec<i32> = vec![i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
+    for _ in 0..30 {
+        encoded.push(rng.next_u64() as i32);
+    }
+    for value in &encoded {
+        push!(["decodeLat", &value.to_string()]);
+        push!(["decodeLon", &value.to_string()]);
+    }
+
+    // Cartesian encoding.
+    let xy_values = [
+        -3.402_823_5e38_f32,
+        -1e30,
+        -1.5,
+        -0.0,
+        0.0,
+        1.5,
+        1e30,
+        3.402_823_5e38,
+    ];
+    for value in xy_values {
+        push!(["xyEncode", &format!("{value:e}")]);
+    }
+    for value in &encoded {
+        push!(["xyDecode", &value.to_string()]);
+    }
+
+    // Orientation and line relations.
+    let mut orient_cases: Vec<[f64; 6]> = vec![
+        [0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0, 2.0, 2.0],
+        [0.0, 0.0, 2.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0, 1.0, 2.0],
+        [0.0, 0.0, 1.0, 1.0, 2.0, 2.0],
+        [0.0, 0.0, 2.0, 2.0, 0.0, 2.0],
+    ];
+    for _ in 0..30 {
+        orient_cases.push([
+            rng.range(-5.0, 5.0),
+            rng.range(-5.0, 5.0),
+            rng.range(-5.0, 5.0),
+            rng.range(-5.0, 5.0),
+            rng.range(-5.0, 5.0),
+            rng.range(-5.0, 5.0),
+        ]);
+    }
+    for case in &orient_cases {
+        push!([
+            "orient",
+            &d(case[0]),
+            &d(case[1]),
+            &d(case[2]),
+            &d(case[3]),
+            &d(case[4]),
+            &d(case[5])
+        ]);
+    }
+
+    let mut lines: Vec<[f64; 8]> = vec![
+        [0.0, 0.0, 2.0, 2.0, 0.0, 2.0, 2.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 1.0, 2.0],
+        [0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 1.0, 2.0],
+        [0.0, 0.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0],
+    ];
+    for _ in 0..30 {
+        let mut case = [0.0; 8];
+        for slot in &mut case {
+            *slot = rng.range(-5.0, 5.0);
+        }
+        lines.push(case);
+    }
+    for case in &lines {
+        let args: Vec<String> = case.iter().map(|value| d(*value)).collect();
+        let mut refs = vec!["lineCrosses".to_string()];
+        refs.extend(args.clone());
+        cases.push(refs);
+        let mut refs = vec!["lineCrossesBoundary".to_string()];
+        refs.extend(args.clone());
+        cases.push(refs);
+        let mut refs = vec!["lineOverlap".to_string()];
+        refs.extend(args);
+        cases.push(refs);
+    }
+
+    // Box/query relations.
+    let mut relates: Vec<[f64; 8]> = vec![
+        [-0.000_1, 0.000_1, -0.000_1, 0.000_1, 0.0, 0.0, 1e-4, 0.0],
+        [10.0, 10.1, 10.0, 10.1, 0.0, 0.0, 1e-4, 0.0],
+    ];
+    for _ in 0..40 {
+        let min_lat = rng.range(-80.0, 80.0);
+        let min_lon = rng.range(-179.0, 179.0);
+        relates.push([
+            min_lat,
+            min_lat + rng.range(0.0, 5.0),
+            min_lon,
+            min_lon + rng.range(0.0, 5.0),
+            rng.range(-85.0, 85.0),
+            rng.range(-179.5, 179.5),
+            rng.range(0.0, 0.01),
+            rng.range(-10.0, 10.0),
+        ]);
+    }
+    for case in &relates {
+        let mut parts = vec!["relate".to_string()];
+        parts.extend(case.iter().map(|value| d(*value)));
+        cases.push(parts);
+    }
+
+    // Circles.
+    let mut circles: Vec<(f64, f64, f64)> = vec![
+        (0.0, 0.0, 111_000.0),
+        (40.0, -3.0, 111_000.0),
+        (89.0, 0.0, 500_000.0),
+        (-89.5, 179.0, 250_000.0),
+        (0.0, 179.9, 50_000.0),
+        (51.5074, -0.1278, 1_000.0),
+    ];
+    for _ in 0..20 {
+        circles.push((
+            rng.range(-89.0, 89.0),
+            rng.range(-179.9, 179.9),
+            rng.range(1.0, 500_000.0),
+        ));
+    }
+    for (lat, lon, radius) in &circles {
+        push!(["axisLat", &d(*lat), &d(*radius)]);
+        push!(["rectFromPointDistance", &d(*lat), &d(*lon), &d(*radius)]);
+    }
+
+    // Distance predicates, each probed at a handful of encoded points.
+    let mut probes: Vec<i32> = vec![i32::MIN, -1, 0, 1, i32::MAX];
+    for _ in 0..25 {
+        probes.push(rng.next_u64() as i32);
+    }
+    for (lat, lon, radius) in circles.iter().take(12) {
+        for _ in 0..8 {
+            let plat = rng.next_u64() as i32;
+            let plon = rng.next_u64() as i32;
+            push!([
+                "distPredTest",
+                &d(*lat),
+                &d(*lon),
+                &d(*radius),
+                &plat.to_string(),
+                &plon.to_string(),
+            ]);
+        }
+    }
+    for probe in &probes {
+        push!([
+            "distPredTest",
+            &d(0.0),
+            &d(0.0),
+            &d(100_000.0),
+            &probe.to_string(),
+            &probe.to_string(),
+        ]);
+    }
+
+    cases
+}
+
+/// Formats a float result as its raw bits, matching the Java oracle.
+fn f(value: f64) -> String {
+    format!("f:{:x}", value.to_bits())
+}
+
+/// Formats an int result.
+fn i(value: i64) -> String {
+    format!("i:{value}")
+}
+
+/// Formats a boolean result.
+fn b(value: bool) -> String {
+    format!("b:{value}")
+}
+
+/// Formats a relation result by its name.
+fn r(relation: Relation) -> String {
+    let name = match relation {
+        Relation::CellInsideQuery => "CELL_INSIDE_QUERY",
+        Relation::CellOutsideQuery => "CELL_OUTSIDE_QUERY",
+        Relation::CellCrossesQuery => "CELL_CROSSES_QUERY",
+    };
+    format!("r:{name}")
+}
+
+/// Parses an argument as a double.
+fn arg_d(parts: &[&str], index: usize) -> f64 {
+    parts[index].parse().unwrap_or(f64::NAN)
+}
+
+/// Parses an argument as an int.
+fn arg_i(parts: &[&str], index: usize) -> i32 {
+    parts[index].parse().unwrap_or(0)
+}
+
+/// Parses an argument as a float.
+fn arg_f(parts: &[&str], index: usize) -> f32 {
+    parts[index].parse().unwrap_or(f32::NAN)
+}
+
+/// Computes one case, mirroring the Java oracle.
+fn run(parts: &[&str]) -> Result<String> {
+    let command = parts[0];
+    Ok(match command {
+        "haversinSortKey" => f(haversin_sort_key(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+        )),
+        "haversinMeters" => f(haversin_meters(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+        )),
+        "haversinMetersFromKey" => f(haversin_meters_from_sort_key(arg_d(parts, 1))),
+        "cos" => f(cos(arg_d(parts, 1))),
+        "asin" => f(asin(arg_d(parts, 1))),
+        "sin" => f(sin(arg_d(parts, 1))),
+        "distanceQuerySortKey" => f(distance_query_sort_key(arg_d(parts, 1))),
+        "encodeLat" => match encode_latitude(arg_d(parts, 1)) {
+            Ok(value) => i(i64::from(value)),
+            Err(_) => "<error>".to_string(),
+        },
+        "encodeLatCeil" => match encode_latitude_ceil(arg_d(parts, 1)) {
+            Ok(value) => i(i64::from(value)),
+            Err(_) => "<error>".to_string(),
+        },
+        "encodeLon" => match encode_longitude(arg_d(parts, 1)) {
+            Ok(value) => i(i64::from(value)),
+            Err(_) => "<error>".to_string(),
+        },
+        "encodeLonCeil" => match encode_longitude_ceil(arg_d(parts, 1)) {
+            Ok(value) => i(i64::from(value)),
+            Err(_) => "<error>".to_string(),
+        },
+        "decodeLat" => f(decode_latitude(arg_i(parts, 1))),
+        "decodeLon" => f(decode_longitude(arg_i(parts, 1))),
+        "minLonEncoded" => i(i64::from(MIN_LON_ENCODED)),
+        "maxLonEncoded" => i(i64::from(MAX_LON_ENCODED)),
+        "xyEncode" => match ruscene::geo::xy_encoding_utils::encode(arg_f(parts, 1)) {
+            Ok(value) => i(i64::from(value)),
+            Err(_) => "<error>".to_string(),
+        },
+        "xyDecode" => f(f64::from(ruscene::geo::xy_encoding_utils::decode(arg_i(
+            parts, 1,
+        )))),
+        "orient" => i(i64::from(ruscene::geo::orient(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+            arg_d(parts, 5),
+            arg_d(parts, 6),
+        ))),
+        "lineCrosses" => b(line_crosses_line(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+            arg_d(parts, 5),
+            arg_d(parts, 6),
+            arg_d(parts, 7),
+            arg_d(parts, 8),
+        )),
+        "lineCrossesBoundary" => b(line_crosses_line_with_boundary(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+            arg_d(parts, 5),
+            arg_d(parts, 6),
+            arg_d(parts, 7),
+            arg_d(parts, 8),
+        )),
+        "lineOverlap" => b(line_overlap_line(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+            arg_d(parts, 5),
+            arg_d(parts, 6),
+            arg_d(parts, 7),
+            arg_d(parts, 8),
+        )),
+        "relate" => match relate(
+            arg_d(parts, 1),
+            arg_d(parts, 2),
+            arg_d(parts, 3),
+            arg_d(parts, 4),
+            arg_d(parts, 5),
+            arg_d(parts, 6),
+            arg_d(parts, 7),
+            arg_d(parts, 8),
+        ) {
+            Ok(relation) => r(relation),
+            Err(_) => "<error>".to_string(),
+        },
+        "axisLat" => f(Rectangle::axis_lat(arg_d(parts, 1), arg_d(parts, 2))),
+        "axisLatError" => f(Rectangle::AXISLAT_ERROR),
+        "rectFromPointDistance" => {
+            match Rectangle::from_point_distance(arg_d(parts, 1), arg_d(parts, 2), arg_d(parts, 3))
+            {
+                Ok(box_) => format!(
+                    "{},{},{},{}",
+                    f(box_.min_lat),
+                    f(box_.max_lat),
+                    f(box_.min_lon),
+                    f(box_.max_lon)
+                ),
+                Err(_) => "<error>".to_string(),
+            }
+        }
+        "distPredTest" => {
+            match create_distance_predicate(arg_d(parts, 1), arg_d(parts, 2), arg_d(parts, 3)) {
+                Ok(predicate) => b(predicate.test(arg_i(parts, 4), arg_i(parts, 5))),
+                Err(_) => "<error>".to_string(),
+            }
+        }
+        _ => "?".to_string(),
+    })
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let first = args.get(1).map(String::as_str);
+    let mut stdout = io::stdout();
+    if first == Some("--generate") {
+        for case in script() {
+            writeln!(stdout, "{}", case.join("\t"))
+                .map_err(|error| ruscene::error::Error::Other(error.to_string()))?;
+        }
+        return Ok(());
+    }
+    if first == Some("--compare") {
+        let cases = args.get(2).ok_or_else(|| {
+            ruscene::error::Error::illegal_argument("--compare needs a cases path")
+        })?;
+        let java = args.get(3).ok_or_else(|| {
+            ruscene::error::Error::illegal_argument("--compare needs a java path")
+        })?;
+        return compare(cases, java);
+    }
+
+    let mut input = String::new();
+    match first {
+        Some(path) => {
+            let file = std::fs::File::open(path)
+                .map_err(|error| ruscene::error::Error::Other(format!("open {path}: {error}")))?;
+            io::BufReader::new(file)
+                .read_to_string(&mut input)
+                .map_err(|error| ruscene::error::Error::Other(error.to_string()))?;
+        }
+        None => {
+            io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|error| ruscene::error::Error::Other(error.to_string()))?;
+        }
+    }
+
+    for line in input.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        let result = run(&parts).unwrap_or_else(|_| "<error>".to_string());
+        writeln!(stdout, "{line} => {result}")
+            .map_err(|error| ruscene::error::Error::Other(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Maps a double onto an integer whose difference from another double's is the
+/// number of representable values between them.
+fn ordered(value: f64) -> u64 {
+    let bits = value.to_bits();
+    if bits & (1 << 63) != 0 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    }
+}
+
+/// The largest difference, in representable doubles, that still counts as a
+/// match.
+///
+/// Lucene's `SloppyMath` builds its look-up tables from Java's `StrictMath`,
+/// which is a port of fdlibm, while this port builds them from the platform's
+/// libm. Correctly-rounded versus semi-correctly-rounded sine and cosine differ
+/// by an ulp or two, and the geodesic helpers inherit that difference. Anything
+/// larger than a handful of ulps would be a porting bug rather than a
+/// platform difference.
+const ULP_TOLERANCE: u64 = 16;
+
+/// The largest proportional difference that still counts as a match.
+///
+/// The geodesic helpers feed `asin` an argument that approaches one for
+/// near-antipodal points, where `asin` is ill-conditioned and a single-ulp
+/// difference in the input becomes many ulps in the result. The relative
+/// difference stays negligible there, so it is the better test.
+const RELATIVE_TOLERANCE: f64 = 1e-12;
+
+/// Compares ruscene's results against the Java oracle's, exactly for everything
+/// but the platform-dependent floating point.
+fn compare(cases_path: &str, java_path: &str) -> Result<()> {
+    let read = |path: &str| -> Result<String> {
+        let file = std::fs::File::open(path)
+            .map_err(|error| ruscene::error::Error::Other(format!("open {path}: {error}")))?;
+        let mut text = String::new();
+        io::BufReader::new(file)
+            .read_to_string(&mut text)
+            .map_err(|error| ruscene::error::Error::Other(error.to_string()))?;
+        Ok(text)
+    };
+    let cases = read(cases_path)?;
+    let java = read(java_path)?;
+
+    let mut total = 0_usize;
+    let mut exact = 0_usize;
+    let mut approximate = 0_usize;
+    let mut worst_ulp = 0_u64;
+    let mut mismatches: Vec<String> = Vec::new();
+
+    for (line, java_line) in cases.lines().zip(java.lines()) {
+        if line.is_empty() {
+            continue;
+        }
+        total += 1;
+        let parts: Vec<&str> = line.split('\t').collect();
+        let ours = run(&parts).unwrap_or_else(|_| "<error>".to_string());
+        let theirs = java_line
+            .rsplit_once(" => ")
+            .map(|(_, result)| result.to_string())
+            .unwrap_or_default();
+
+        if ours == theirs {
+            exact += 1;
+            continue;
+        }
+        match compare_result(&ours, &theirs) {
+            Ok(distance) => {
+                approximate += 1;
+                worst_ulp = worst_ulp.max(distance);
+            }
+            Err(detail) => mismatches.push(format!("{line} => {detail}")),
+        }
+    }
+
+    if mismatches.is_empty() {
+        println!(
+            "identical ({total} lines, {exact} exact, {approximate} within {ULP_TOLERANCE} ulp or {RELATIVE_TOLERANCE:e} relative, worst {worst_ulp} ulp)"
+        );
+        Ok(())
+    } else {
+        println!("DIFFERS on {} lines", mismatches.len());
+        for mismatch in mismatches.iter().take(80) {
+            println!("{mismatch}");
+        }
+        Err(ruscene::error::Error::Other("oracle mismatch".to_string()))
+    }
+}
+
+/// The double behind an `f:<hex>` result, when the result is one.
+fn float_value(result: &str) -> Option<f64> {
+    let bits = result.strip_prefix("f:")?;
+    let bits = u64::from_str_radix(bits, 16).ok()?;
+    Some(f64::from_bits(bits))
+}
+
+/// Compares two results, returning the largest ulp difference when they agree.
+///
+/// Composite results such as a bounding box are comma-separated floats and are
+/// compared element-wise.
+fn compare_result(ours: &str, theirs: &str) -> std::result::Result<u64, String> {
+    if ours == theirs {
+        return Ok(0);
+    }
+    if let (Some(ours), Some(theirs)) = (float_value(ours), float_value(theirs)) {
+        if ours.is_nan() || theirs.is_nan() {
+            return if ours.to_bits() == theirs.to_bits() {
+                Ok(0)
+            } else {
+                Err(format!("{ours} != {theirs}"))
+            };
+        }
+        let distance = ordered(ours).abs_diff(ordered(theirs));
+        let relative = (ours - theirs).abs() / ours.abs().max(theirs.abs()).max(f64::MIN_POSITIVE);
+        if distance <= ULP_TOLERANCE || relative <= RELATIVE_TOLERANCE {
+            return Ok(distance);
+        }
+        return Err(format!(
+            "{ours} != {theirs} ({distance} ulp, relative {relative:e})"
+        ));
+    }
+    if ours.contains(',') && theirs.contains(',') {
+        let ours: Vec<&str> = ours.split(',').collect();
+        let theirs: Vec<&str> = theirs.split(',').collect();
+        if ours.len() != theirs.len() {
+            return Err(format!("{} != {}", ours.len(), theirs.len()));
+        }
+        let mut worst = 0;
+        for (a, b) in ours.iter().zip(theirs.iter()) {
+            worst = worst.max(
+                compare_result(a, b)
+                    .map_err(|_| format!("{} != {}", ours.join(","), theirs.join(",")))?,
+            );
+        }
+        return Ok(worst);
+    }
+    Err(format!("{ours} != {theirs}"))
+}

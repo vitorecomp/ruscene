@@ -8,6 +8,7 @@
 //! - [`analysis`] – tokenizers and analyzers
 //! - [`document`] – the in-memory document/field model
 //! - [`facet`] – facet fields and counts over a result set
+//! - [`geo`] – geo-spatial geometry and coordinate encoding
 //! - [`codecs`] – on-disk file formats and their codec framing
 //! - [`index`] – index writing and reading
 //! - [`search`] – queries, scoring and ranked results
@@ -20,6 +21,7 @@ pub mod codecs;
 pub mod document;
 pub mod error;
 pub mod facet;
+pub mod geo;
 pub mod index;
 pub mod search;
 pub mod store;
