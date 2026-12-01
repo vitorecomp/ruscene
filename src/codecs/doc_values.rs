@@ -5,7 +5,7 @@
 //! faceting and aggregation. This ruscene-native layout stores one column per
 //! field that has doc values. Three encodings are supported:
 //!
-//! * numeric — one `i64` per document
+//! * numeric — one `i64` per document, block-packed
 //! * binary — one byte string per document
 //! * sorted — a term dictionary plus one ordinal per document (`-1` = missing)
 
@@ -13,12 +13,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::store::{DataInput, DataOutput};
+use crate::util::block_packed::{BlockPackedReader, BlockPackedWriter};
 
 /// Codec name written into a doc values file header.
 pub const DOC_VALUES_CODEC: &str = "RusceneDocValues";
 
 /// On-disk version of the doc values layout.
-pub const DOC_VALUES_VERSION: i32 = 1;
+///
+/// Version 2 replaced the fixed-width numeric payload with a block-packed one.
+pub const DOC_VALUES_VERSION: i32 = 2;
+
+/// Values per block in the packed numeric payload.
+const NUMERIC_BLOCK_SIZE: usize = 128;
 
 /// One field's doc values, one value per document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,9 +82,13 @@ impl DocValuesColumn {
         match self {
             DocValuesColumn::Numeric(values) => {
                 out.write_vint(values.len() as i32)?;
+                let mut writer = BlockPackedWriter::new(NUMERIC_BLOCK_SIZE)?;
                 for value in values {
-                    out.write_long(*value)?;
+                    writer.add(*value)?;
                 }
+                let packed = writer.finish()?;
+                out.write_vint(packed.len() as i32)?;
+                out.write_bytes(&packed)?;
             }
             DocValuesColumn::Binary(values) => {
                 out.write_vint(values.len() as i32)?;
@@ -134,9 +144,13 @@ impl DocValuesColumn {
         match type_id {
             1 => {
                 let count = read_count(input, "numeric doc values")?;
+                let length = read_count(input, "numeric doc values payload length")?;
+                let mut bytes = vec![0u8; length as usize];
+                input.read_bytes(&mut bytes)?;
+                let reader = BlockPackedReader::new(&bytes, NUMERIC_BLOCK_SIZE, count as u64)?;
                 let mut values = Vec::with_capacity(count as usize);
-                for _ in 0..count {
-                    values.push(input.read_long()?);
+                for index in 0..count as u64 {
+                    values.push(reader.get(index)?);
                 }
                 Ok(DocValuesColumn::Numeric(values))
             }
@@ -336,6 +350,23 @@ mod tests {
                 vec![],
                 vec!["b".to_string(), "b".to_string()],
             ]),
+        );
+        roundtrip(&columns);
+    }
+
+    #[test]
+    fn numeric_column_is_block_packed() {
+        let values: Vec<i64> = (0..1000).map(|i| i % 3).collect();
+        let mut columns = BTreeMap::new();
+        columns.insert(0, DocValuesColumn::Numeric(values.clone()));
+        let mut out = ByteArrayDataOutput::new();
+        write(&mut out, &columns).unwrap();
+        // Fixed width would need eight bytes per value; block packing fits this
+        // small-range column into well under one byte per value.
+        assert!(
+            out.as_slice().len() < values.len(),
+            "packed size was {}",
+            out.as_slice().len()
         );
         roundtrip(&columns);
     }
