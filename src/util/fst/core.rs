@@ -99,6 +99,27 @@ impl<O: Clone> Fst<O> {
         &self.nodes[node].arcs
     }
 
+    /// The index of the arc leaving `node` labelled `label`, if any.
+    ///
+    /// Lucene's `FST.findTargetArc`; arc labels are sorted, so this is a binary
+    /// search.
+    pub(crate) fn find_arc_index(&self, node: usize, label: i32) -> Option<usize> {
+        self.nodes[node]
+            .arcs
+            .binary_search_by_key(&label, |arc| arc.label)
+            .ok()
+    }
+
+    /// The index of the first arc leaving `node` whose label is at least `min`.
+    ///
+    /// Lucene's `Util.readCeilArc`; the caller walks forward from here with
+    /// [`node_arcs`](Fst::node_arcs) to visit larger labels.
+    pub(crate) fn ceil_arc_index(&self, node: usize, min: i32) -> Option<usize> {
+        let arcs = &self.nodes[node].arcs;
+        let index = arcs.partition_point(|arc| arc.label < min);
+        (index < arcs.len()).then_some(index)
+    }
+
     /// Whether `node` is a final (key-terminating) node.
     pub(crate) fn node_is_terminal(&self, node: usize) -> bool {
         self.nodes[node].is_terminal
