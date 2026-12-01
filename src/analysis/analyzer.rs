@@ -36,6 +36,18 @@ pub trait Analyzer: fmt::Debug + Send + Sync {
             .collect()
     }
 
+    /// Analyzes `text` from `field` and reports the positions the stream
+    /// skipped after its last token, Lucene's `end()`-time
+    /// `PositionIncrementAttribute`.
+    ///
+    /// A filter that drops the stream's trailing tokens leaves this non-zero.
+    /// The analyzing suggesters read it to decide whether the text past the
+    /// last token becomes a trailing hole — Lucene only adds one when the
+    /// stream did *not* end on skipped positions.
+    fn analyze_with_end(&self, field: &str, text: &str) -> (Vec<Token>, i32) {
+        (self.analyze(field, text), 0)
+    }
+
     /// Duplicates this analyzer, sharing no mutable state.
     fn clone_box(&self) -> Box<dyn Analyzer>;
 }
@@ -391,6 +403,11 @@ impl Analyzer for StopAnalyzer {
         self.stop.filter(SimpleAnalyzer::new().tokenize(text))
     }
 
+    fn analyze_with_end(&self, _field: &str, text: &str) -> (Vec<Token>, i32) {
+        self.stop
+            .filter_with_end(SimpleAnalyzer::new().tokenize(text))
+    }
+
     fn clone_box(&self) -> Box<dyn Analyzer> {
         Box::new(self.clone())
     }
@@ -414,6 +431,15 @@ impl Analyzer for EnglishAnalyzer {
         let tokens = StandardAnalyzer::new().tokenize(text);
         let tokens = StopFilter::english().filter(tokens);
         super::token_filter::PorterStemFilter::new().filter(tokens)
+    }
+
+    fn analyze_with_end(&self, _field: &str, text: &str) -> (Vec<Token>, i32) {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let (tokens, end) = StopFilter::english().filter_with_end(tokens);
+        (
+            super::token_filter::PorterStemFilter::new().filter(tokens),
+            end,
+        )
     }
 
     fn clone_box(&self) -> Box<dyn Analyzer> {

@@ -116,7 +116,7 @@ impl TokenStreamToAutomaton {
     /// [`to_automaton_with_final_offset`](Self::to_automaton_with_final_offset)
     /// when the caller knows where the text ended.
     pub fn to_automaton(&self, tokens: &[Token]) -> Automaton {
-        self.build(tokens, None)
+        self.build(tokens, None, 0)
     }
 
     /// Converts `tokens`, telling the builder the source text ended at
@@ -124,16 +124,39 @@ impl TokenStreamToAutomaton {
     ///
     /// Only [`final_offset_gap_as_hole`](Self::final_offset_gap_as_hole) reads
     /// it: text continuing past the last token's end offset becomes a trailing
-    /// hole.
+    /// hole, unless the stream ended on positions it skipped.
     pub fn to_automaton_with_final_offset(
         &self,
         tokens: &[Token],
         final_offset: usize,
     ) -> Automaton {
-        self.build(tokens, Some(final_offset))
+        self.build(tokens, Some(final_offset), 0)
     }
 
-    fn build(&self, tokens: &[Token], final_offset: Option<usize>) -> Automaton {
+    /// Converts `tokens`, telling the builder both where the source text ended
+    /// and how many positions the stream skipped after its last token.
+    ///
+    /// `end_position_increment` is Lucene's `PositionIncrementAttribute` at
+    /// `end()` time: zero for a stream that ended on a token, and the skipped
+    /// position count for a stream whose tail a filter dropped. Lucene prefers
+    /// the skipped positions over the offset gap — a dropped tail already
+    /// stands for the text past the last token, so it must not also become a
+    /// trailing hole.
+    pub fn to_automaton_with_end(
+        &self,
+        tokens: &[Token],
+        final_offset: usize,
+        end_position_increment: i32,
+    ) -> Automaton {
+        self.build(tokens, Some(final_offset), end_position_increment)
+    }
+
+    fn build(
+        &self,
+        tokens: &[Token],
+        final_offset: Option<usize>,
+        end_position_increment: i32,
+    ) -> Automaton {
         let mut builder = Automaton::new();
         let mut positions: RollingBuffer<Position> = RollingBuffer::new();
 
@@ -228,11 +251,21 @@ impl TokenStreamToAutomaton {
             max_offset = max_offset.max(token.end_offset);
         }
 
-        // The stream ends with no pending increment; only a final offset gap can
-        // change that.
-        let trailing_holes = usize::from(
-            self.final_offset_gap_as_hole && final_offset.is_some_and(|end| end > max_offset),
-        );
+        // Lucene's `endPosInc`: normally zero, but a stream whose tail a filter
+        // dropped ends with the positions it skipped. A skipped tail wins over
+        // the offset gap — the removed tokens already stand for that text — and
+        // is dropped entirely when the increments are not preserved.
+        let trailing_holes = if end_position_increment > 0 {
+            if self.preserve_position_increments {
+                end_position_increment as usize
+            } else {
+                0
+            }
+        } else {
+            usize::from(
+                self.final_offset_gap_as_hole && final_offset.is_some_and(|end| end > max_offset),
+            )
+        };
 
         let end_state = if trailing_holes > 0 {
             let end_state = builder.create_state();
@@ -459,6 +492,37 @@ mod tests {
         assert!(accepts(&automaton, &[HOLE, POS_SEP, i32::from(b'a')]));
         // The hole is not optional: without it the word is not accepted.
         assert!(!accepts(&automaton, &bytes("a")));
+    }
+
+    #[test]
+    fn a_skipped_tail_replaces_the_final_offset_gap() {
+        let mut builder = TokenStreamToAutomaton::new();
+        builder.set_final_offset_gap_as_hole(true);
+        // "a" occupying bytes 0..1, with the stream having skipped one
+        // position after it: the text past the token is a dropped stop word.
+        let tokens = vec![token_ending_at("a", 0, 1, 1)];
+
+        // The offset gap on its own forces one hole...
+        let automaton = builder.to_automaton_with_final_offset(&tokens, 3);
+        assert!(accepts(&automaton, &[i32::from(b'a'), POS_SEP, HOLE]));
+
+        // ...but a skipped tail is what drives the trailing positions now, and
+        // with the increments dropped there is no trailing hole at all.
+        let mut closing = TokenStreamToAutomaton::new();
+        closing.set_final_offset_gap_as_hole(true);
+        closing.set_preserve_position_increments(false);
+        let automaton = closing.to_automaton_with_end(&tokens, 3, 1);
+        assert!(accepts(&automaton, &[i32::from(b'a')]));
+        assert!(!accepts(&automaton, &[i32::from(b'a'), POS_SEP, HOLE]));
+
+        // A preserved skipped tail of two positions keeps both of them, which
+        // the offset gap alone could never produce.
+        let automaton = builder.to_automaton_with_end(&tokens, 3, 2);
+        assert!(accepts(
+            &automaton,
+            &[i32::from(b'a'), POS_SEP, HOLE, POS_SEP, HOLE]
+        ));
+        assert!(!accepts(&automaton, &[i32::from(b'a'), POS_SEP, HOLE]));
     }
 
     #[test]

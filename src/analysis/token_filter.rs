@@ -106,14 +106,37 @@ impl StopFilter {
     pub fn contains(&self, word: &str) -> bool {
         self.words.contains(word)
     }
+
+    /// Removes the stop words and reports the positions skipped *after* the
+    /// last surviving token, Lucene's `FilteringTokenFilter.end()`.
+    ///
+    /// Lucene's token stream resets the position increment when it ends and
+    /// then adds the positions it skipped since the last accepted token, so a
+    /// stream whose tail was dropped ends with a non-zero increment. The
+    /// analyzing suggesters read that to decide whether the text past the last
+    /// token becomes a trailing hole: a dropped tail does not, because the
+    /// skipped positions already stand for it.
+    pub fn filter_with_end(&self, tokens: Vec<Token>) -> (Vec<Token>, i32) {
+        // The stream's end position: one past the last input position. The
+        // absolute positions this crate uses make the trailing skip the
+        // distance from the last surviving token to that end.
+        let end = tokens
+            .last()
+            .map_or(0, |token| token.position + token.position_length.max(1));
+        let surviving: Vec<Token> = tokens
+            .into_iter()
+            .filter(|token| !self.words.contains(&token.term))
+            .collect();
+        let last = surviving
+            .last()
+            .map_or(0, |token| token.position + token.position_length.max(1));
+        (surviving, (end - last).max(0))
+    }
 }
 
 impl TokenFilter for StopFilter {
     fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
-        tokens
-            .into_iter()
-            .filter(|token| !self.words.contains(&token.term))
-            .collect()
+        self.filter_with_end(tokens).0
     }
 
     fn clone_box(&self) -> Box<dyn TokenFilter> {
@@ -3510,6 +3533,39 @@ mod tests {
         assert_eq!(tokens[0].position, 1);
         assert!(filter.contains("the"));
         assert!(!filter.contains("fox"));
+    }
+
+    #[test]
+    fn stop_filter_reports_how_many_positions_it_skipped_at_the_end() {
+        let filter = StopFilter::english();
+
+        // Nothing dropped: the stream ends on a token.
+        let (kept, end) = filter.filter_with_end(vec![token("fox", 0), token("dog", 1)]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(end, 0);
+
+        // A dropped tail: one position skipped after the last survivor.
+        let (kept, end) = filter.filter_with_end(vec![token("fox", 0), token("the", 1)]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(end, 1);
+
+        // Two dropped: two positions, and the one removed in the middle is not
+        // counted because a token follows it.
+        let (kept, end) = filter.filter_with_end(vec![
+            token("fox", 0),
+            token("the", 1),
+            token("dog", 2),
+            token("a", 3),
+            token("an", 4),
+        ]);
+        let terms: Vec<&str> = kept.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["fox", "dog"]);
+        assert_eq!(end, 2);
+
+        // Everything dropped: the whole stream is skipped.
+        let (kept, end) = filter.filter_with_end(vec![token("the", 0), token("a", 1)]);
+        assert!(kept.is_empty());
+        assert_eq!(end, 2);
     }
 
     #[test]

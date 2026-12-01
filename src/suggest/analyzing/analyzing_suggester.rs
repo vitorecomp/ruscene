@@ -242,10 +242,12 @@ impl AnalyzingSuggester {
 
     /// Analyzes `text` into the automaton of its analyzed forms.
     fn to_automaton(&self, text: &str) -> Automaton {
-        let tokens = self.index_analyzer.analyze("", text);
-        let automaton = self
-            .token_stream_to_automaton()
-            .to_automaton_with_final_offset(&tokens, text.len());
+        let (tokens, end_increment) = self.index_analyzer.analyze_with_end("", text);
+        let automaton = self.token_stream_to_automaton().to_automaton_with_end(
+            &tokens,
+            text.len(),
+            end_increment,
+        );
         replace_sep(&automaton, self.preserve_sep)
     }
 
@@ -257,10 +259,12 @@ impl AnalyzingSuggester {
     /// Returns [`Error::IllegalArgument`] when determinizing the automaton
     /// exceeds the state cap.
     fn to_lookup_automaton(&self, key: &str) -> Result<Automaton> {
-        let tokens = self.query_analyzer.analyze("", key);
-        let automaton = self
-            .token_stream_to_automaton()
-            .to_automaton_with_final_offset(&tokens, key.len());
+        let (tokens, end_increment) = self.query_analyzer.analyze_with_end("", key);
+        let automaton = self.token_stream_to_automaton().to_automaton_with_end(
+            &tokens,
+            key.len(),
+            end_increment,
+        );
         let automaton = replace_sep(&automaton, self.preserve_sep);
         determinize(&automaton, MAX_DETERMINIZED_STATES)
     }
@@ -280,7 +284,7 @@ impl AnalyzingSuggester {
 /// through a run of removed arcs, and the state accepts when any state in that
 /// run does. The language is unchanged, which is all the two consumers — finite
 /// string enumeration and the lookup intersection — look at.
-fn replace_sep(automaton: &Automaton, preserve_sep: bool) -> Automaton {
+pub fn replace_sep(automaton: &Automaton, preserve_sep: bool) -> Automaton {
     let num_states = automaton.num_states();
     if num_states == 0 {
         return automaton.clone();
