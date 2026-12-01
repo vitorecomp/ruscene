@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::error::Result;
+use crate::util::BytesRef;
 use crate::util::Regex;
 
 use super::tokenizer::Token;
@@ -1894,6 +1895,308 @@ impl TokenFilter for IrishLowerCaseFilter {
     }
 }
 
+/// Applies title-case capitalization rules to tokens, Lucene's
+/// `CapitalizationFilter`.
+///
+/// Each word inside a token (words are separated by a character `<= ' '` or a
+/// `.`) gets its first letter upper-cased and the rest lower-cased, unless the
+/// word is shorter than `min_word_length`, appears in the `keep` set, or starts
+/// with one of the `ok_prefix` strings. With `only_first_word` only the first
+/// word of a token is capitalized and the remaining words are lower-cased. A
+/// token containing more than `max_word_count` words is restored unchanged, and a
+/// token at least `max_token_length` characters long is skipped.
+#[derive(Clone, Debug)]
+pub struct CapitalizationFilter {
+    only_first_word: bool,
+    keep: BTreeSet<String>,
+    force_first_letter: bool,
+    ok_prefix: Vec<String>,
+    min_word_length: usize,
+    max_word_count: usize,
+    max_token_length: usize,
+}
+
+impl Default for CapitalizationFilter {
+    fn default() -> Self {
+        CapitalizationFilter {
+            only_first_word: true,
+            keep: BTreeSet::new(),
+            force_first_letter: true,
+            ok_prefix: Vec::new(),
+            min_word_length: 0,
+            max_word_count: usize::MAX,
+            max_token_length: usize::MAX,
+        }
+    }
+}
+
+impl CapitalizationFilter {
+    /// Creates a filter with Lucene's default parameters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether only the first word of each token is capitalized.
+    pub fn only_first_word(mut self, only_first_word: bool) -> Self {
+        self.only_first_word = only_first_word;
+        self
+    }
+
+    /// Sets the words that keep their original capitalization.
+    pub fn keep<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.keep = words.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets whether a kept first word still gets a capitalized first letter.
+    pub fn force_first_letter(mut self, force_first_letter: bool) -> Self {
+        self.force_first_letter = force_first_letter;
+        self
+    }
+
+    /// Sets the prefixes that suppress capitalization.
+    pub fn ok_prefix<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ok_prefix = prefixes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the shortest word that will be capitalized.
+    pub fn min_word_length(mut self, min_word_length: usize) -> Self {
+        self.min_word_length = min_word_length;
+        self
+    }
+
+    /// Sets the word count above which a token is left unchanged.
+    pub fn max_word_count(mut self, max_word_count: usize) -> Self {
+        self.max_word_count = max_word_count.max(1);
+        self
+    }
+
+    /// Sets the token length (in characters) at or above which a token is
+    /// skipped.
+    pub fn max_token_length(mut self, max_token_length: usize) -> Self {
+        self.max_token_length = max_token_length.max(1);
+        self
+    }
+
+    /// Capitalizes one word living at `offset..offset + length` in `chars`.
+    fn process_word(&self, chars: &mut [char], offset: usize, length: usize, word_count: usize) {
+        if length < 1 {
+            return;
+        }
+        if self.only_first_word && word_count > 0 {
+            for c in &mut chars[offset..offset + length] {
+                *c = c.to_lowercase().next().unwrap_or(*c);
+            }
+            return;
+        }
+        let word: String = chars[offset..offset + length].iter().collect();
+        if self.keep.contains(&word) {
+            if word_count == 0 && self.force_first_letter {
+                chars[offset] = chars[offset].to_uppercase().next().unwrap_or(chars[offset]);
+            }
+            return;
+        }
+        if length < self.min_word_length {
+            return;
+        }
+        if self
+            .ok_prefix
+            .iter()
+            .any(|prefix| word.starts_with(prefix.as_str()))
+        {
+            return;
+        }
+        chars[offset] = chars[offset].to_uppercase().next().unwrap_or(chars[offset]);
+        for c in &mut chars[offset + 1..offset + length] {
+            *c = c.to_lowercase().next().unwrap_or(*c);
+        }
+    }
+}
+
+impl TokenFilter for CapitalizationFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let mut chars: Vec<char> = token.term.chars().collect();
+            let length = chars.len();
+            if length >= self.max_token_length {
+                continue;
+            }
+            let backup = chars.clone();
+            let mut word_count = 0usize;
+            let mut last_word_start = 0usize;
+            let mut i = 0usize;
+            while i < length {
+                if chars[i] <= ' ' || chars[i] == '.' {
+                    let word_length = i - last_word_start;
+                    if word_length > 0 {
+                        self.process_word(&mut chars, last_word_start, word_length, word_count);
+                        word_count += 1;
+                        last_word_start = i + 1;
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            if last_word_start < length {
+                self.process_word(
+                    &mut chars,
+                    last_word_start,
+                    length - last_word_start,
+                    word_count,
+                );
+                word_count += 1;
+            }
+            if word_count > self.max_word_count {
+                chars = backup;
+            }
+            token.term = chars.into_iter().collect();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Keeps only the leading tokens whose 1-based position does not exceed
+/// `max_position`, Lucene's `LimitTokenPositionFilter`.
+///
+/// Lucene counts the position of the first token as `1` and adds each token's
+/// position increment thereafter; the first token beyond the limit, and every
+/// token after it, is dropped. Lucene's `consumeAllTokens` option has no effect
+/// in this port because the whole token vector is already materialized.
+#[derive(Clone, Copy, Debug)]
+pub struct LimitTokenPositionFilter {
+    max_position: i32,
+}
+
+impl LimitTokenPositionFilter {
+    /// Creates a filter accepting positions up to and including `max_position`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `max_position` is below `1`, matching Lucene.
+    pub fn new(max_position: i32) -> Self {
+        assert!(
+            max_position >= 1,
+            "maxTokenPosition must be greater than zero"
+        );
+        LimitTokenPositionFilter { max_position }
+    }
+}
+
+impl TokenFilter for LimitTokenPositionFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut kept = Vec::new();
+        let mut token_position: i32 = 0;
+        let mut previous: Option<i32> = None;
+        for token in tokens {
+            let increment = match previous {
+                None => 1,
+                Some(position) => token.position - position,
+            };
+            token_position += increment;
+            if token_position <= self.max_position {
+                previous = Some(token.position);
+                kept.push(token);
+            } else {
+                break;
+            }
+        }
+        kept
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// How a delimited payload's text becomes bytes, Lucene's `PayloadEncoder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadEncoder {
+    /// The payload text's UTF-8 bytes.
+    Identity,
+    /// The payload text parsed as an `f32`, stored little-endian.
+    Float,
+    /// The payload text parsed as an `i32`, stored little-endian.
+    Integer,
+}
+
+impl PayloadEncoder {
+    /// Encodes `text`, or returns `None` when a numeric payload cannot be
+    /// parsed (Lucene throws instead; this port drops the payload).
+    fn encode(self, text: &str) -> Option<BytesRef> {
+        match self {
+            PayloadEncoder::Identity => Some(BytesRef::from_slice(text.as_bytes())),
+            PayloadEncoder::Float => text
+                .parse::<f32>()
+                .ok()
+                .map(|value| BytesRef::from_slice(&value.to_le_bytes())),
+            PayloadEncoder::Integer => text
+                .parse::<i32>()
+                .ok()
+                .map(|value| BytesRef::from_slice(&value.to_le_bytes())),
+        }
+    }
+}
+
+/// Splits each token at the first `delimiter`, leaving the text before it as the
+/// term and encoding the text after it into the payload, Lucene's
+/// `DelimitedPayloadTokenFilter`.
+///
+/// A token containing no delimiter has its payload cleared. The tokenizer must
+/// not split on the delimiter for this to work.
+#[derive(Clone, Copy, Debug)]
+pub struct DelimitedPayloadTokenFilter {
+    delimiter: char,
+    encoder: PayloadEncoder,
+}
+
+impl DelimitedPayloadTokenFilter {
+    /// Creates a filter that splits on `|` with the given encoder.
+    pub fn new(encoder: PayloadEncoder) -> Self {
+        DelimitedPayloadTokenFilter {
+            delimiter: '|',
+            encoder,
+        }
+    }
+
+    /// Creates a filter that splits on `delimiter` with the given encoder.
+    pub fn with_delimiter(delimiter: char, encoder: PayloadEncoder) -> Self {
+        DelimitedPayloadTokenFilter { delimiter, encoder }
+    }
+}
+
+impl TokenFilter for DelimitedPayloadTokenFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            match token.term.find(self.delimiter) {
+                Some(index) => {
+                    let payload = &token.term[index + self.delimiter.len_utf8()..];
+                    token.payload = self.encoder.encode(payload);
+                    token.term.truncate(index);
+                }
+                None => token.payload = None,
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2467,5 +2770,90 @@ mod tests {
         protected.keyword = true;
         let stemmed = filter.filter(vec![protected]);
         assert_eq!(stemmed[0].term, "running");
+    }
+
+    #[test]
+    fn capitalization_filter_applies_title_case() {
+        let filter = CapitalizationFilter::new();
+        assert_eq!(filtered(&filter, "BEATLES"), "Beatles");
+        assert_eq!(filtered(&filter, "welcome"), "Welcome");
+        // Only the first word of a multi-word token is capitalized.
+        assert_eq!(filtered(&filter, "welcome to lucene"), "Welcome to lucene");
+        // A period also separates words.
+        assert_eq!(filtered(&filter, "foo.bar"), "Foo.bar");
+
+        // Words shorter than `min_word_length` keep their case.
+        let min_three = CapitalizationFilter::new().min_word_length(3);
+        assert_eq!(filtered(&min_three, "or"), "or");
+        assert_eq!(filtered(&min_three, "and"), "And");
+
+        // A kept word is left alone, but its first letter is still forced.
+        let keep = CapitalizationFilter::new().keep(["beatles"]);
+        assert_eq!(filtered(&keep, "beatles"), "Beatles");
+        let no_force = CapitalizationFilter::new()
+            .keep(["beatles"])
+            .force_first_letter(false);
+        assert_eq!(filtered(&no_force, "beatles"), "beatles");
+
+        // A matching prefix suppresses capitalization.
+        let prefix = CapitalizationFilter::new().ok_prefix(["mc"]);
+        assert_eq!(filtered(&prefix, "mcdonald"), "mcdonald");
+
+        // Too many words restores the token unchanged.
+        let limited = CapitalizationFilter::new().max_word_count(2);
+        assert_eq!(filtered(&limited, "one two three"), "one two three");
+
+        // A token at least `max_token_length` characters long is skipped.
+        let short_tokens = CapitalizationFilter::new().max_token_length(5);
+        assert_eq!(filtered(&short_tokens, "welcome"), "welcome");
+    }
+
+    #[test]
+    fn limit_token_position_filter_cuts_at_the_limit() {
+        let tokens = vec![token("a", 0), token("b", 1), token("c", 2), token("d", 3)];
+        let kept = LimitTokenPositionFilter::new(2).filter(tokens);
+        let terms: Vec<&str> = kept.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a", "b"]);
+
+        // Tokens sharing a position (synonyms) are counted together.
+        let synonyms = vec![token("a", 0), token("a2", 0), token("b", 1)];
+        let kept = LimitTokenPositionFilter::new(1).filter(synonyms);
+        let terms: Vec<&str> = kept.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a", "a2"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "maxTokenPosition must be greater than zero")]
+    fn limit_token_position_filter_rejects_zero() {
+        let _ = LimitTokenPositionFilter::new(0);
+    }
+
+    #[test]
+    fn delimited_payload_filter_splits_term_and_payload() {
+        let out = DelimitedPayloadTokenFilter::new(PayloadEncoder::Identity)
+            .filter(vec![token("foo|bar", 0), token("plain", 1)]);
+        assert_eq!(out[0].term, "foo");
+        assert_eq!(
+            out[0].payload.as_ref().map(BytesRef::as_slice),
+            Some(&b"bar"[..])
+        );
+        assert_eq!(out[1].term, "plain");
+        assert_eq!(out[1].payload, None);
+
+        let out = DelimitedPayloadTokenFilter::new(PayloadEncoder::Float)
+            .filter(vec![token("the|0.5", 0)]);
+        assert_eq!(out[0].term, "the");
+        assert_eq!(
+            out[0].payload.as_ref().map(BytesRef::as_slice),
+            Some(&0.5f32.to_le_bytes()[..])
+        );
+
+        let out = DelimitedPayloadTokenFilter::with_delimiter('^', PayloadEncoder::Integer)
+            .filter(vec![token("x^7", 0)]);
+        assert_eq!(out[0].term, "x");
+        assert_eq!(
+            out[0].payload.as_ref().map(BytesRef::as_slice),
+            Some(&7i32.to_le_bytes()[..])
+        );
     }
 }

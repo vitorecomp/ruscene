@@ -23,12 +23,13 @@ pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
-    ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, ClassicFilter, CommonGramsFilter,
-    DecimalDigitFilter, EdgeNGramTokenFilter, ElisionFilter, EnglishPossessiveFilter,
-    FingerprintFilter, GermanNormalizationFilter, GreekLowerCaseFilter, HyphenatedWordsFilter,
-    IrishLowerCaseFilter, KeepWordFilter, KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter,
+    ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, CapitalizationFilter, ClassicFilter,
+    CommonGramsFilter, DecimalDigitFilter, DelimitedPayloadTokenFilter, EdgeNGramTokenFilter,
+    ElisionFilter, EnglishPossessiveFilter, FingerprintFilter, GermanNormalizationFilter,
+    GreekLowerCaseFilter, HyphenatedWordsFilter, IrishLowerCaseFilter, KeepWordFilter,
+    KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter, LimitTokenPositionFilter,
     LowerCaseFilter, NGramTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter,
-    PorterStemFilter, ReverseStringFilter, ScandinavianFoldingFilter,
+    PayloadEncoder, PorterStemFilter, ReverseStringFilter, ScandinavianFoldingFilter,
     ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
     StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter,
     UniqueTokenFilter, UpperCaseFilter,
