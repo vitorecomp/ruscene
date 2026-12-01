@@ -128,6 +128,22 @@ impl Field {
         )
     }
 
+    /// Creates a binary doc values field from packed bytes.
+    ///
+    /// The bytes travel as lowercase hex, which a
+    /// [`String`] value cannot do directly; see
+    /// [`FieldType::set_binary_doc_values`]. This is how
+    /// [`range_doc_values`](super::range_doc_values) stores an encoded range.
+    pub fn binary_doc_values(name: impl Into<String>, value: &[u8]) -> Self {
+        Field::with_type(
+            name,
+            super::binary_point::to_hex(value),
+            FieldType::new()
+                .set_doc_values_type(DocValuesType::Binary)
+                .set_binary_doc_values(true),
+        )
+    }
+
     /// Creates a sorted numeric doc values field.
     ///
     /// Add several fields with the same name to give a document multiple values.

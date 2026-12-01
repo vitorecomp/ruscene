@@ -150,6 +150,42 @@ pub fn new_crosses_query(
     new_relation_query(field, min, max, QueryType::Crosses)
 }
 
+/// Creates a doc-values integer range field, Lucene's
+/// `IntRangeDocValuesField`.
+///
+/// The range is stored as the binary doc value [`encode`] produces, and found
+/// with [`new_slow_intersects_query`].
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::IllegalArgument`] when the pair is invalid.
+pub fn doc_values_field(name: impl Into<String>, min: &[i32], max: &[i32]) -> Result<Field> {
+    Ok(Field::binary_doc_values(name, &encode(min, max)?))
+}
+
+/// Creates a query matching ranges that intersect the given range, answered from
+/// the doc values column, Lucene's `IntRangeDocValuesField.newSlowIntersectsQuery`.
+///
+/// This does not use the index and may be slow; Lucene recommends pairing it
+/// with [`new_intersects_query`] in an `IndexOrDocValuesQuery`.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::IllegalArgument`] when the pair is invalid.
+pub fn new_slow_intersects_query(
+    field: impl Into<String>,
+    min: &[i32],
+    max: &[i32],
+) -> Result<Box<dyn Query>> {
+    super::range_doc_values::new_slow_range_query(
+        field,
+        encode(min, max)?,
+        min.len(),
+        QueryType::Intersects,
+        RangeKind::Int,
+    )
+}
+
 /// Builds the relational query for a valid range, Lucene's `newRelationQuery`.
 fn new_relation_query(
     field: impl Into<String>,

@@ -319,7 +319,11 @@ impl SegmentWriter {
             }
             (DocValuesBuffer::Binary(values), DocValuesType::Binary) => {
                 values.resize(doc + 1, Vec::new());
-                values[doc] = field.value().as_bytes().to_vec();
+                values[doc] = if field.field_type().binary_doc_values() {
+                    crate::document::binary_point::decode_hex(field.value())?
+                } else {
+                    field.value().as_bytes().to_vec()
+                };
             }
             (DocValuesBuffer::Sorted(values), DocValuesType::Sorted) => {
                 values.resize(doc + 1, None);
