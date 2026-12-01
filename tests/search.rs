@@ -617,6 +617,90 @@ fn interval_or_and_not() {
 }
 
 #[test]
+fn interval_containment_overlap_and_width() {
+    let searcher = build_searcher();
+
+    // "quick brown" only occurs in Doc A at positions [1, 3).
+    let quick_brown = || Intervals::phrase("body", vec!["quick", "brown"]);
+
+    let docs = |query: &IntervalQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // containing(big, small): Doc A's phrase contains "quick"; the argument
+    // order matters, so reversing big and small yields nothing.
+    let contains = IntervalQuery::new(Intervals::containing(
+        quick_brown(),
+        Intervals::term("body", "quick"),
+    ));
+    assert_eq!(docs(&contains), vec![0]);
+    let wrong_order = IntervalQuery::new(Intervals::containing(
+        Intervals::term("body", "quick"),
+        quick_brown(),
+    ));
+    assert!(docs(&wrong_order).is_empty());
+
+    // containedBy(small, big): "quick" is inside the phrase only in Doc A,
+    // whereas the bare term matches Doc C too.
+    let contained = IntervalQuery::new(Intervals::contained_by(
+        Intervals::term("body", "quick"),
+        quick_brown(),
+    ));
+    assert_eq!(docs(&contained), vec![0]);
+    assert_eq!(
+        docs(&IntervalQuery::new(Intervals::term("body", "quick"))),
+        vec![0, 2]
+    );
+
+    // overlapping(source, reference): only Doc A's "quick" overlaps the phrase.
+    let overlapping = IntervalQuery::new(Intervals::overlapping(
+        Intervals::term("body", "quick"),
+        quick_brown(),
+    ));
+    assert_eq!(docs(&overlapping), vec![0]);
+
+    // nonOverlapping keeps Doc C's "quick", which the phrase never overlaps.
+    let non_overlapping = IntervalQuery::new(Intervals::non_overlapping(
+        Intervals::term("body", "quick"),
+        quick_brown(),
+    ));
+    assert_eq!(docs(&non_overlapping), vec![2]);
+
+    // maxwidth: the two-position phrase survives width 2 but not width 1.
+    let wide_enough = IntervalQuery::new(Intervals::maxwidth(2, quick_brown()));
+    assert_eq!(docs(&wide_enough), vec![0]);
+    let too_narrow = IntervalQuery::new(Intervals::maxwidth(1, quick_brown()));
+    assert!(docs(&too_narrow).is_empty());
+}
+
+#[test]
+fn interval_extend_widens_a_source() {
+    let searcher = build_searcher();
+
+    // Extending "brown" two positions earlier covers "quick" in Doc A, so a
+    // containing query now matches where the unextended term would not.
+    let extended = IntervalQuery::new(Intervals::containing(
+        Intervals::extend(Intervals::term("body", "brown"), 2, 0),
+        Intervals::term("body", "quick"),
+    ));
+    assert_eq!(searcher.search(&extended, 10).unwrap().doc_ids(), vec![0]);
+
+    let plain = IntervalQuery::new(Intervals::containing(
+        Intervals::term("body", "brown"),
+        Intervals::term("body", "quick"),
+    ));
+    assert_eq!(searcher.count(&plain).unwrap(), 0);
+
+    // Extending never moves a start below position 0.
+    let from_zero = IntervalQuery::new(Intervals::extend(Intervals::term("body", "the"), 5, 0));
+    let mut docs = searcher.search(&from_zero, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 1]);
+}
+
+#[test]
 fn collector_receives_matches_in_document_order() {
     use ruscene::search::Collector;
 

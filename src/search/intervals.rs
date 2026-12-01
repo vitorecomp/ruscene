@@ -115,11 +115,86 @@ impl Intervals {
     }
 
     /// Intervals from `include` that do not overlap any interval from `exclude`.
+    ///
+    /// Named [`not`](Intervals::not) in this port; semantically Lucene's
+    /// `nonOverlapping(minuend, subtrahend)`.
     pub fn not(
         include: Box<dyn IntervalsSource>,
         exclude: Box<dyn IntervalsSource>,
     ) -> Box<dyn IntervalsSource> {
         Box::new(NotIntervals { include, exclude })
+    }
+
+    /// Intervals from `minuend` that do not overlap any interval from
+    /// `subtrahend`.
+    ///
+    /// Lucene's `Intervals.nonOverlapping`; an alias for [`not`](Intervals::not).
+    pub fn non_overlapping(
+        minuend: Box<dyn IntervalsSource>,
+        subtrahend: Box<dyn IntervalsSource>,
+    ) -> Box<dyn IntervalsSource> {
+        Box::new(NotIntervals {
+            include: minuend,
+            exclude: subtrahend,
+        })
+    }
+
+    /// Intervals from `big` that contain at least one interval from `small`.
+    ///
+    /// Lucene's `Intervals.containing(big, small)`; note the argument order —
+    /// `big` supplies the returned intervals.
+    pub fn containing(
+        big: Box<dyn IntervalsSource>,
+        small: Box<dyn IntervalsSource>,
+    ) -> Box<dyn IntervalsSource> {
+        Box::new(ContainingIntervals { big, small })
+    }
+
+    /// Intervals from `small` contained in at least one interval from `big`.
+    ///
+    /// Lucene's `Intervals.containedBy(small, big)`; the returned intervals come
+    /// from `small`.
+    pub fn contained_by(
+        small: Box<dyn IntervalsSource>,
+        big: Box<dyn IntervalsSource>,
+    ) -> Box<dyn IntervalsSource> {
+        Box::new(ContainedByIntervals { small, big })
+    }
+
+    /// Intervals from `source` that overlap at least one interval from
+    /// `reference`.
+    ///
+    /// Lucene's `Intervals.overlapping(source, reference)`; the returned
+    /// intervals come from `source`.
+    pub fn overlapping(
+        source: Box<dyn IntervalsSource>,
+        reference: Box<dyn IntervalsSource>,
+    ) -> Box<dyn IntervalsSource> {
+        Box::new(OverlappingIntervals { source, reference })
+    }
+
+    /// Intervals from `source` no wider than `width` positions.
+    ///
+    /// Lucene's `Intervals.maxwidth`.
+    pub fn maxwidth(width: usize, source: Box<dyn IntervalsSource>) -> Box<dyn IntervalsSource> {
+        Box::new(MaxWidthIntervals { width, source })
+    }
+
+    /// Intervals from `source` grown `before` positions earlier and `after`
+    /// positions later; the start clamps at position `0`.
+    ///
+    /// Lucene's `Intervals.extend`. Useful for leaving a defined gap inside a
+    /// [`phrase`](Intervals::phrase), e.g. `quick <2 terms> fox`.
+    pub fn extend(
+        source: Box<dyn IntervalsSource>,
+        before: usize,
+        after: usize,
+    ) -> Box<dyn IntervalsSource> {
+        Box::new(ExtendedIntervals {
+            source,
+            before,
+            after,
+        })
     }
 }
 
@@ -128,6 +203,11 @@ fn finish(mut intervals: Vec<Interval>) -> Vec<Interval> {
     intervals.sort_unstable();
     intervals.dedup();
     intervals
+}
+
+/// Whether `outer` covers every position of `inner`.
+fn contains(outer: &Interval, inner: &Interval) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// A single term's intervals.
@@ -259,6 +339,125 @@ impl IntervalsSource for NotIntervals {
             .intervals(searcher, doc)?
             .into_iter()
             .filter(|interval| !excluded.iter().any(|other| interval.overlaps(other)))
+            .collect())
+    }
+}
+
+/// `big` intervals that contain a `small` interval.
+#[derive(Debug)]
+struct ContainingIntervals {
+    big: Box<dyn IntervalsSource>,
+    small: Box<dyn IntervalsSource>,
+}
+
+impl IntervalsSource for ContainingIntervals {
+    fn field(&self) -> &str {
+        self.big.field()
+    }
+
+    fn intervals(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Interval>> {
+        let small = self.small.intervals(searcher, doc)?;
+        Ok(self
+            .big
+            .intervals(searcher, doc)?
+            .into_iter()
+            .filter(|outer| small.iter().any(|inner| contains(outer, inner)))
+            .collect())
+    }
+}
+
+/// `small` intervals contained by a `big` interval.
+#[derive(Debug)]
+struct ContainedByIntervals {
+    small: Box<dyn IntervalsSource>,
+    big: Box<dyn IntervalsSource>,
+}
+
+impl IntervalsSource for ContainedByIntervals {
+    fn field(&self) -> &str {
+        self.small.field()
+    }
+
+    fn intervals(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Interval>> {
+        let big = self.big.intervals(searcher, doc)?;
+        Ok(self
+            .small
+            .intervals(searcher, doc)?
+            .into_iter()
+            .filter(|inner| big.iter().any(|outer| contains(outer, inner)))
+            .collect())
+    }
+}
+
+/// `source` intervals that overlap a `reference` interval.
+#[derive(Debug)]
+struct OverlappingIntervals {
+    source: Box<dyn IntervalsSource>,
+    reference: Box<dyn IntervalsSource>,
+}
+
+impl IntervalsSource for OverlappingIntervals {
+    fn field(&self) -> &str {
+        self.source.field()
+    }
+
+    fn intervals(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Interval>> {
+        let reference = self.reference.intervals(searcher, doc)?;
+        Ok(self
+            .source
+            .intervals(searcher, doc)?
+            .into_iter()
+            .filter(|candidate| reference.iter().any(|other| candidate.overlaps(other)))
+            .collect())
+    }
+}
+
+/// Intervals no wider than a fixed number of positions.
+#[derive(Debug)]
+struct MaxWidthIntervals {
+    width: usize,
+    source: Box<dyn IntervalsSource>,
+}
+
+impl IntervalsSource for MaxWidthIntervals {
+    fn field(&self) -> &str {
+        self.source.field()
+    }
+
+    fn intervals(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Interval>> {
+        Ok(self
+            .source
+            .intervals(searcher, doc)?
+            .into_iter()
+            .filter(|interval| (interval.end - interval.start).max(0) as usize <= self.width)
+            .collect())
+    }
+}
+
+/// Intervals grown by a fixed number of positions on either side.
+#[derive(Debug)]
+struct ExtendedIntervals {
+    source: Box<dyn IntervalsSource>,
+    before: usize,
+    after: usize,
+}
+
+impl IntervalsSource for ExtendedIntervals {
+    fn field(&self) -> &str {
+        self.source.field()
+    }
+
+    fn intervals(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Interval>> {
+        Ok(self
+            .source
+            .intervals(searcher, doc)?
+            .into_iter()
+            .map(|interval| {
+                Interval::new(
+                    interval.start.saturating_sub(self.before as i32).max(0),
+                    interval.end.saturating_add(self.after as i32),
+                )
+            })
             .collect())
     }
 }
