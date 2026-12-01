@@ -10,10 +10,12 @@
 
 use std::io::{self, Read, Write};
 
-use ruscene::document::{Document, Field, QueryRelation, lat_lon_shape, xy_shape};
+use ruscene::document::lat_lon_shape::GeometryRef;
+use ruscene::document::{Document, Field, QueryRelation, lat_lon_point, lat_lon_shape, xy_shape};
 use ruscene::error::{Error, Result};
 use ruscene::geo::{
-    Circle, Polygon, ShapeType, WktShape, XYCircle, XYLine, XYPolygon, parse_wkt_expected,
+    Circle, Point, Polygon, Rectangle, ShapeType, WktShape, XYCircle, XYLine, XYPolygon,
+    parse_wkt_expected,
 };
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::search::{IndexSearcher, Query};
@@ -102,6 +104,56 @@ fn script() -> Vec<String> {
     // 12: a cartesian point inside it.
     lines.push("doc".to_string());
     field!("xyShape", "point\t15.0\t15.0");
+    // 13: a latitude/longitude point inside the query box.
+    lines.push("doc".to_string());
+    field!("latLonPoint", "point\t15.0\t15.0");
+    // 14: one far outside it.
+    lines.push("doc".to_string());
+    field!("latLonPoint", "point\t80.0\t80.0");
+    // 15: one on the query box's corner, and a second value far away, so a
+    //     `WITHIN`/`DISJOINT` verdict has to consider both.
+    lines.push("doc".to_string());
+    field!("latLonPoint", "point\t0.0\t0.0");
+    field!("latLonPoint", "point\t80.0\t80.0");
+    // 16: two points on opposite sides of the dateline.
+    lines.push("doc".to_string());
+    field!("latLonPoint", "point\t0.0\t179.0");
+    // 17: and the other side.
+    lines.push("doc".to_string());
+    field!("latLonPoint", "point\t0.0\t-179.0");
+
+    let relations = ["intersects", "within", "disjoint", "contains"];
+    for relation in relations {
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\tbox\t0.0\t30.0\t0.0\t30.0"
+        ));
+        // A box that crosses the dateline, where the query has to include the
+        // point on each side it wraps over.
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\tbox\t-10.0\t10.0\t170.0\t-170.0"
+        ));
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\tdistance\t15.0\t15.0\t200000.0"
+        ));
+        // A circle that also crosses the dateline.
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\tdistance\t0.0\t179.5\t200000.0"
+        ));
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\tpolygon\tPOLYGON ((5 5, 25 5, 25 25, 5 25, 5 5))"
+        ));
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\tmultipolygon\tPOLYGON ((0 0, 5 0, 5 5, 0 5, 0 0))#POLYGON ((22 22, 27 22, 27 27, 22 27, 22 22))"
+        ));
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\trectangle\t0.0\t30.0\t0.0\t30.0"
+        ));
+        // A rectangle that crosses the dateline, which becomes two components.
+        lines.push(format!(
+            "query\tlatLonPoint\t{relation}\trectangle\t-10.0\t10.0\t170.0\t-170.0"
+        ));
+        lines.push(format!("query\tlatLonPoint\t{relation}\tpoint\t15.0\t15.0"));
+    }
 
     let relations = ["intersects", "within", "disjoint", "contains"];
     for relation in relations {
@@ -244,6 +296,11 @@ impl Session {
                 number(parts, 3)?,
                 number(parts, 4)?,
             )?,
+            ("latLonPoint", "point") => lat_lon_point::point_indexable_fields(
+                "shape",
+                number(parts, 3)?,
+                number(parts, 4)?,
+            )?,
             ("xyShape", "polygon") => {
                 let polygon = as_xy_polygon(&polygon(parts[3])?)?;
                 xy_shape::polygon_indexable_fields("shape", &polygon, flag(parts, 4)?)?
@@ -311,6 +368,49 @@ impl Session {
                     number(parts, 5)?,
                     number(parts, 6)?,
                 )?],
+            )?,
+            ("latLonPoint", "point") => lat_lon_point::new_geometry_query(
+                "shape",
+                relation,
+                &[GeometryRef::Point(&Point::new(
+                    number(parts, 4)?,
+                    number(parts, 5)?,
+                )?)],
+            )?,
+            // A box or a distance query has no relation of its own: it always
+            // asks whether an indexed point is inside the region.
+            ("latLonPoint", "box") => lat_lon_point::new_box_query(
+                "shape",
+                number(parts, 4)?,
+                number(parts, 5)?,
+                number(parts, 6)?,
+                number(parts, 7)?,
+            )?,
+            ("latLonPoint", "distance") => lat_lon_point::new_distance_query(
+                "shape",
+                number(parts, 4)?,
+                number(parts, 5)?,
+                number(parts, 6)?,
+            )?,
+            ("latLonPoint", "polygon") => lat_lon_point::new_geometry_query(
+                "shape",
+                relation,
+                &[GeometryRef::Polygon(&polygon(parts[4])?)],
+            )?,
+            ("latLonPoint", "multipolygon") => {
+                let owned = polygons(parts[4])?;
+                let refs: Vec<GeometryRef<'_>> = owned.iter().map(GeometryRef::Polygon).collect();
+                lat_lon_point::new_geometry_query("shape", relation, &refs)?
+            }
+            ("latLonPoint", "rectangle") => lat_lon_point::new_geometry_query(
+                "shape",
+                relation,
+                &[GeometryRef::Rectangle(&Rectangle::new(
+                    number(parts, 4)?,
+                    number(parts, 5)?,
+                    number(parts, 6)?,
+                    number(parts, 7)?,
+                )?)],
             )?,
             ("xyShape", "box") => xy_shape::new_box_query(
                 "shape",
