@@ -33,6 +33,19 @@ use super::{IndexReader, SegmentData, SegmentInfo, SegmentWriter};
 /// The conventional name of the exclusive lock an [`IndexWriter`] holds.
 pub const WRITE_LOCK_NAME: &str = "write.lock";
 
+/// One deletion buffered until the next commit.
+///
+/// A deletion only applies to documents that existed when it was recorded, both
+/// in already-committed segments and in the buffer. `buffered_docs` is the
+/// buffer's document count at that moment, so documents buffered afterwards (for
+/// example the replacement of [`IndexWriter::update_documents`]) survive even if
+/// they match the term — Lucene's generation rule.
+struct PendingDelete {
+    field: String,
+    term: String,
+    buffered_docs: i32,
+}
+
 /// Adds documents to an index and makes them searchable on commit.
 pub struct IndexWriter {
     /// The configuration this writer was created with.
@@ -40,7 +53,7 @@ pub struct IndexWriter {
     /// The directory the index is written to.
     pub directory: Box<dyn Directory>,
     buffer: SegmentWriter,
-    pending_deletes: Vec<(String, String)>,
+    pending_deletes: Vec<PendingDelete>,
     pending_indices: Vec<SegmentData>,
     commit_data: BTreeMap<String, String>,
     merge_policy: Box<dyn MergePolicy>,
@@ -132,13 +145,32 @@ impl IndexWriter {
         self.buffer.add_document(&document)
     }
 
+    /// Buffers every document in `documents` for indexing, in order.
+    ///
+    /// Lucene's `IndexWriter.addDocuments`.
+    pub fn add_documents<I>(&mut self, documents: I) -> Result<()>
+    where
+        I: IntoIterator<Item = Document>,
+    {
+        for document in documents {
+            self.add_document(document)?;
+        }
+        Ok(())
+    }
+
     /// Buffers deletion of every document containing `term` in `field`.
     ///
     /// Deletions take effect at the next [`commit`](IndexWriter::commit), and
-    /// apply to already-committed segments as well as buffered documents.
+    /// apply to already-committed segments as well as to documents already in
+    /// the buffer. Documents buffered *after* this call are left alone, so an
+    /// [`update_document`](IndexWriter::update_document) replacement that matches
+    /// the term survives.
     pub fn delete_documents(&mut self, field: &str, term: &str) {
-        self.pending_deletes
-            .push((field.to_string(), term.to_string()));
+        self.pending_deletes.push(PendingDelete {
+            field: field.to_string(),
+            term: term.to_string(),
+            buffered_docs: self.buffer.doc_count(),
+        });
     }
 
     /// Deletes every document in the index.
@@ -157,6 +189,19 @@ impl IndexWriter {
     pub fn update_document(&mut self, field: &str, term: &str, document: Document) -> Result<()> {
         self.delete_documents(field, term);
         self.add_document(document)
+    }
+
+    /// Deletes every document containing `term` in `field`, then indexes each
+    /// document in `documents` as a replacement.
+    ///
+    /// Lucene's `IndexWriter.updateDocuments`: the deletion and the additions
+    /// become visible together at the next commit.
+    pub fn update_documents<I>(&mut self, field: &str, term: &str, documents: I) -> Result<()>
+    where
+        I: IntoIterator<Item = Document>,
+    {
+        self.delete_documents(field, term);
+        self.add_documents(documents)
     }
 
     /// The number of documents buffered but not yet committed.
@@ -203,8 +248,8 @@ impl IndexWriter {
             let ranges = reader.segment_ranges();
 
             let mut matched = HashSet::new();
-            for (field, term) in &pending_deletes {
-                matched.extend(reader.postings(field, term)?);
+            for delete in &pending_deletes {
+                matched.extend(reader.postings(&delete.field, &delete.term)?);
             }
 
             for (index, old) in infos.segments().iter().enumerate() {
@@ -698,10 +743,11 @@ fn carry_over_user_data(
 /// Computes the live docs for a buffered segment after applying `deletes`.
 ///
 /// Returns `None` when no document is deleted.
-fn live_docs_for_data(data: &SegmentData, deletes: &[(String, String)]) -> Option<Vec<bool>> {
-    let mut deleted = HashSet::new();
-    for (field, term) in deletes {
-        let Some(info) = data.field_infos.field_info(field) else {
+fn live_docs_for_data(data: &SegmentData, deletes: &[PendingDelete]) -> Option<Vec<bool>> {
+    let mut live = vec![true; data.max_doc as usize];
+    let mut deleted = false;
+    for delete in deletes {
+        let Some(info) = data.field_infos.field_info(&delete.field) else {
             continue;
         };
         let number = info.number();
@@ -712,17 +758,20 @@ fn live_docs_for_data(data: &SegmentData, deletes: &[(String, String)]) -> Optio
         else {
             continue;
         };
-        if let Some(postings) = field_postings.terms.get(term) {
-            deleted.extend(postings.iter().map(|posting| posting.doc));
+        let Some(postings) = field_postings.terms.get(&delete.term) else {
+            continue;
+        };
+        for posting in postings {
+            // Only documents buffered before the deletion was recorded match it.
+            if posting.doc < delete.buffered_docs {
+                live[posting.doc as usize] = false;
+                deleted = true;
+            }
         }
     }
 
-    if deleted.is_empty() {
+    if !deleted {
         return None;
-    }
-    let mut live = vec![true; data.max_doc as usize];
-    for doc in deleted {
-        live[doc as usize] = false;
     }
     Some(live)
 }

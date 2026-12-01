@@ -303,6 +303,84 @@ fn update_document_replaces_the_previous_version() {
 }
 
 #[test]
+fn add_documents_buffers_a_batch() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let terms = ["alpha", "beta", "gamma"];
+    let documents = terms.iter().map(|body| {
+        let mut document = Document::new();
+        document.add(Field::text("body", *body));
+        document
+    });
+    writer.add_documents(documents).unwrap();
+    assert_eq!(writer.buffered_documents(), 3);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 3);
+    for (doc, term) in terms.iter().enumerate() {
+        assert_eq!(reader.postings("body", term).unwrap(), vec![doc as i32]);
+    }
+}
+
+#[test]
+fn update_documents_replaces_a_group() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "First", "shared alpha", Some("group"));
+    add_document(&mut writer, "Second", "shared beta", Some("group"));
+    writer.commit().unwrap();
+
+    // Replace both documents tagged `group` with two fresh ones, in one call.
+    let replacements = ["one", "two"].iter().map(|title| {
+        let mut document = Document::new();
+        document.add(Field::string("tag", "group"));
+        document.add(Field::stored("title", *title));
+        document
+    });
+    writer
+        .update_documents("tag", "group", replacements)
+        .unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // The two originals are deleted, the two replacements are live.
+    assert_eq!(reader.max_doc(), 4);
+    assert_eq!(reader.num_docs(), 2);
+    assert!(reader.is_deleted(0));
+    assert!(reader.is_deleted(1));
+    let mut titles: Vec<&str> = (2..4)
+        .map(|doc| reader.stored_field(doc, "title").unwrap())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, vec!["one", "two"]);
+}
+
+#[test]
+fn delete_documents_only_affects_documents_buffered_before_it() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "Before", "shared alpha", Some("group"));
+
+    // The deletion sees the buffered document...
+    writer.delete_documents("tag", "group");
+    // ...but not this one, buffered afterwards, even though it matches.
+    add_document(&mut writer, "After", "shared beta", Some("group"));
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.max_doc(), 2);
+    assert_eq!(reader.num_docs(), 1);
+    assert!(reader.is_deleted(0));
+    assert_eq!(reader.stored_field(1, "title"), Some("After"));
+}
+
+#[test]
 fn term_vectors_are_stored_and_read_back() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
