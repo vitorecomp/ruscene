@@ -20,7 +20,7 @@ pub mod operations;
 pub use operations::{Automaton, MAX_CODE_POINT, RunAutomaton, Transition};
 
 /// Largest supported edit budget; Lucene supports the same upper bound.
-const MAX_SUPPORTED_EDITS: u8 = 2;
+pub const MAX_SUPPORTED_EDITS: u8 = 2;
 
 /// Upper bound on reachable DFA states, keeping construction bounded in memory.
 const MAX_DFA_STATES: usize = 10_000;
