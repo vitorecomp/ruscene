@@ -22,6 +22,7 @@ pub mod porter_stemmer;
 pub mod rslp;
 pub mod serbian;
 pub mod snowball;
+pub mod snowball_gen;
 pub mod standard_analyzer;
 pub mod stemmers;
 pub mod telugu;
@@ -85,6 +86,7 @@ pub use rslp::{
     PortugueseStemFilter, PortugueseStemmer,
 };
 pub use serbian::SerbianNormalizationFilter;
+pub use snowball_gen::hungarian::HungarianStemmer;
 pub use standard_analyzer::StandardAnalyzer;
 pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,
