@@ -7,6 +7,7 @@
 //! - [`store`] – the [`store::Directory`] abstraction and its IO primitives
 //! - [`analysis`] – tokenizers and analyzers
 //! - [`document`] – the in-memory document/field model
+//! - [`facet`] – facet fields and counts over a result set
 //! - [`codecs`] – on-disk file formats and their codec framing
 //! - [`index`] – index writing and reading
 //! - [`search`] – queries, scoring and ranked results
@@ -18,6 +19,7 @@ pub mod analysis;
 pub mod codecs;
 pub mod document;
 pub mod error;
+pub mod facet;
 pub mod index;
 pub mod search;
 pub mod store;

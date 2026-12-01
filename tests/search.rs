@@ -1,6 +1,7 @@
 //! End-to-end search tests: index documents, then rank them with queries.
 
 use ruscene::document::{Document, Field};
+use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
@@ -1227,6 +1228,82 @@ fn sorted_set_facets_count_distinct_values_per_document() {
     assert_eq!(counts.count("blue"), 1);
     assert_eq!(counts.count("green"), 1);
     assert_eq!(counts.len(), 3);
+}
+
+/// Adds a document carrying an `Author` facet field at `path`.
+fn add_facet(writer: &mut IndexWriter, path: &[&str]) {
+    let mut document = Document::new();
+    document.add(Field::text("body", "doc"));
+    document.add(FacetField::new("Author", path.iter().copied()).to_field());
+    writer.add_document(document).unwrap();
+}
+
+/// An index with an `Author` dimension: two `Bob` leaves, one `Bob/Junior`,
+/// one `Alice` and one `Carol/Junior`.
+fn build_faceted_searcher() -> IndexSearcher {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for path in [
+        &["Bob"][..],
+        &["Bob", "Junior"],
+        &["Bob"],
+        &["Alice"],
+        &["Carol", "Junior"],
+    ] {
+        add_facet(&mut writer, path);
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap())
+}
+
+#[test]
+fn facets_count_dimension_paths() {
+    let searcher = build_faceted_searcher();
+    let counts = FacetCounts::from_query(&searcher, &MatchAllDocsQuery, "Author", false).unwrap();
+
+    assert_eq!(counts.dimension(), "Author");
+    assert_eq!(counts.count(&["Bob"]), 2);
+    assert_eq!(counts.count(&["Alice"]), 1);
+    assert_eq!(counts.count(&["Bob", "Junior"]), 1);
+    assert_eq!(counts.count(&["Carol", "Junior"]), 1);
+    assert_eq!(counts.count(&["Nobody"]), 0);
+
+    // Top-level children, highest count first, ties by path. `Carol` only
+    // appears as the deeper path `Carol/Junior`, so it is not a child of root.
+    assert_eq!(
+        counts.top_children(&[], 10),
+        vec![(vec!["Bob".to_string()], 2), (vec!["Alice".to_string()], 1),]
+    );
+
+    // `Bob` has one child path, and its own count is 2.
+    let result = counts.result(&["Bob"]);
+    assert_eq!(result.value, 2);
+    assert_eq!(result.child_count, 1);
+    assert_eq!(result.path, vec!["Bob".to_string()]);
+}
+
+#[test]
+fn hierarchical_facets_roll_up_to_ancestors() {
+    let searcher = build_faceted_searcher();
+    let counts = FacetCounts::from_query(&searcher, &MatchAllDocsQuery, "Author", true).unwrap();
+
+    // Leaves keep their own counts.
+    assert_eq!(counts.count(&["Bob", "Junior"]), 1);
+    assert_eq!(counts.count(&["Carol", "Junior"]), 1);
+    // `Bob` counts its own two documents plus its child's roll-up.
+    assert_eq!(counts.count(&["Bob"]), 3);
+    assert_eq!(counts.count(&["Carol"]), 1);
+    // The root counts every document once.
+    assert_eq!(counts.count(&[]), 5);
+
+    let root = counts.result(&[]);
+    assert_eq!(root.value, 5);
+    assert_eq!(root.child_count, 3);
+    assert_eq!(
+        counts.top_children(&[], 2),
+        vec![(vec!["Bob".to_string()], 3), (vec!["Alice".to_string()], 1),]
+    );
 }
 
 #[test]
