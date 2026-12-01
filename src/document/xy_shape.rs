@@ -45,7 +45,7 @@ pub enum XyGeometryRef<'a> {
 
 impl<'a> XyGeometryRef<'a> {
     /// The geometry as the trait object the component builder takes.
-    fn as_geometry(self) -> &'a dyn XYGeometry {
+    pub(crate) fn as_geometry(self) -> &'a dyn XYGeometry {
         match self {
             XyGeometryRef::Rectangle(geometry) => geometry,
             XyGeometryRef::Point(geometry) => geometry,

@@ -13,10 +13,11 @@ pub mod lat_lon_point;
 pub mod lat_lon_shape;
 pub mod shape_field;
 pub mod spatial_query;
+pub mod xy_point;
 pub mod xy_shape;
 
 pub use document::Document;
 pub use field::Field;
 pub use field_type::FieldType;
 pub use shape_field::{DecodedTriangle, QueryRelation, TriangleType};
-pub use spatial_query::{LatLonPointQuery, LatLonShapeQuery, XYShapeQuery};
+pub use spatial_query::{LatLonPointQuery, LatLonShapeQuery, XYPointInGeometryQuery, XYShapeQuery};
