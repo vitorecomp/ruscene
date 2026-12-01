@@ -10,3 +10,7 @@ readme = "README.md"
 [dependencies]
 crc32fast = "1.5.6"
 thiserror = "2.0.21"
+
+[[bench]]
+name = "index_search"
+harness = false
