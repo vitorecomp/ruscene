@@ -19,7 +19,7 @@ use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexOutput, Lock};
 use crate::util::constants::{ID_LENGTH, Version};
-use crate::util::string_helper::random_id;
+use crate::util::string_helper::{long_to_base36, random_id};
 
 use super::deletion_policy::{IndexDeletionPolicy, KeepOnlyLastCommitDeletionPolicy};
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
@@ -463,7 +463,7 @@ impl IndexWriter {
         let live_file = segment
             .live_docs_file()
             .expect("del gen was just incremented to a non-negative value");
-        self.write_live_docs(&live_file, old.id(), live)?;
+        self.write_live_docs(&live_file, old.id(), live, segment.del_gen())?;
 
         let mut files = old.files().clone();
         files.insert(live_file);
@@ -678,7 +678,7 @@ impl IndexWriter {
         if let Some(live) = live {
             segment.set_del_gen(0);
             let live_file = segment.live_docs_file().expect("del gen 0 has a file name");
-            self.write_live_docs(&live_file, &id, live)?;
+            self.write_live_docs(&live_file, &id, live, segment.del_gen())?;
             files.insert(live_file);
         }
 
@@ -707,15 +707,27 @@ impl IndexWriter {
         Ok(segment)
     }
 
-    fn write_live_docs(&self, name: &str, id: &[u8; ID_LENGTH], live: &[bool]) -> Result<()> {
-        write_index_file(
-            &*self.directory,
-            name,
+    fn write_live_docs(
+        &self,
+        name: &str,
+        id: &[u8; ID_LENGTH],
+        live: &[bool],
+        del_gen: i64,
+    ) -> Result<()> {
+        // The generation goes into the index-header suffix in base 36, matching
+        // `IndexFileNames.fileNameFromGeneration` / `Lucene90LiveDocsFormat`.
+        let mut output =
+            ChecksumIndexOutput::new(self.directory.create_output(name, IOContext::DEFAULT)?);
+        write_index_header(
+            &mut output,
             live_docs::LIVE_DOCS_CODEC,
             live_docs::LIVE_DOCS_VERSION,
             id,
-            |out| live_docs::write(out, live),
-        )
+            &long_to_base36(del_gen),
+        )?;
+        live_docs::write(&mut output, live)?;
+        write_footer(&mut output)?;
+        output.close()
     }
 }
 

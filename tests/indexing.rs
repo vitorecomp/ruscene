@@ -1799,3 +1799,64 @@ fn conflicting_doc_values_types_for_one_name_are_rejected() {
     // A field cannot be numeric and sorted doc values at once.
     assert!(writer.add_document(document).is_err());
 }
+
+/// The live docs file written through a real deletion commit is Lucene's
+/// `.liv` layout byte-for-byte: the `Lucene90LiveDocs` index header, the
+/// base-36 generation suffix, the little-endian live-docs word with bit `1`
+/// meaning live, and the checksummed footer.
+#[test]
+fn live_docs_file_is_byte_for_byte_lucene90() {
+    use ruscene::codecs::check_header;
+    use ruscene::store::{ByteArrayDataInput, DataInput};
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    add_document(&mut writer, "Two", "beta gamma", None);
+    add_document(&mut writer, "Three", "gamma delta", None);
+    writer.commit().unwrap();
+    // First deletion pass: del gen 0, so the file is `<segment>.liv`.
+    writer.delete_documents("body", "gamma");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let live_file = directory
+        .list_all()
+        .unwrap()
+        .into_iter()
+        .find(|name| name.ends_with(".liv"))
+        .expect("a deletion commit writes a .liv file");
+
+    let mut file = directory
+        .open_input(&live_file, IOContext::DEFAULT)
+        .unwrap();
+    let length = file.length() as usize;
+    let mut bytes = vec![0u8; length];
+    file.read_bytes(&mut bytes).unwrap();
+    let mut input = ByteArrayDataInput::new(bytes);
+
+    // IndexHeader: magic, codec name `Lucene90LiveDocs`, version 0.
+    assert_eq!(
+        check_header(&mut input, "Lucene90LiveDocs", 0, 0).unwrap(),
+        0
+    );
+    // Object id (16 bytes) and the base-36 generation suffix ("0" for gen 0).
+    let mut id = [0u8; 16];
+    input.read_bytes(&mut id).unwrap();
+    let suffix_length = input.read_byte().unwrap() as usize;
+    let mut suffix = vec![0u8; suffix_length];
+    input.read_bytes(&mut suffix).unwrap();
+    assert_eq!(suffix, b"0");
+
+    // Bits: three documents, doc 0 live and docs 1 and 2 deleted => word == 1.
+    assert_eq!(input.read_long().unwrap() as u64, 1);
+
+    // The footer is present and checksums (read_footer verifies magic + CRC).
+    let mut footer_input = directory
+        .open_input(&live_file, IOContext::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        read_footer(&mut *footer_input).unwrap().len() as u64,
+        FOOTER_LENGTH
+    );
+}

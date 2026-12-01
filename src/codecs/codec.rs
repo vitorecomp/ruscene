@@ -1,18 +1,86 @@
 //! The [`Codec`] abstraction.
 //!
-//! Mirrors `org.apache.lucene.codecs.Codec`. Only the identity part is modelled
-//! for now: the per-format accessors (postings, doc values, stored fields, ...)
-//! arrive together with the first concrete codec.
+//! Mirrors `org.apache.lucene.codecs.Codec`: a named collection of the file
+//! formats that make up an index. Each format writes its own codec name into the
+//! header of the files it owns (through [`super::codec_util`]); the [`Codec`]
+//! is the registry that ties those names to a single index format version.
+//!
+//! [`Lucene90Codec`] is the first concrete codec. It names the format the same
+//! way Lucene's `Lucene90Codec` does, so a file it writes is recognisable
+//! byte-for-byte by a Lucene reader.
 
 use std::fmt;
 
 /// A named collection of the file formats that make up an index.
 ///
 /// Lucene's `Codec` is the extension point that decides how postings, doc
-/// values, stored fields and the rest are encoded on disk. At this stage only
-/// the name matters, because that name is what gets written into every file
-/// header by [`super::codec_util`].
+/// values, stored fields and the rest are encoded on disk. [`name`](Codec::name)
+/// is what gets written into index headers; the per-format accessors return the
+/// codec name each format writes into its own file headers.
 pub trait Codec: fmt::Debug + Send + Sync {
-    /// A short, stable name written into index and file headers.
+    /// A short, stable name written into index and file headers, Lucene's
+    /// `Codec.getName`.
     fn name(&self) -> &str;
+
+    /// The codec name written into a live docs (`.liv`) header.
+    fn live_docs_codec(&self) -> &str;
+}
+
+/// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
+///
+/// Only the identity and the live docs format are modelled so far; the
+/// remaining per-format accessors are added as each format is ported to its
+/// Lucene byte layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lucene90Codec;
+
+impl Lucene90Codec {
+    /// The codec name (`Codec.getName`).
+    pub const NAME: &'static str = "Lucene90";
+
+    /// Creates the codec.
+    pub fn new() -> Self {
+        Lucene90Codec
+    }
+}
+
+impl Codec for Lucene90Codec {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn live_docs_codec(&self) -> &str {
+        super::live_docs::LIVE_DOCS_CODEC
+    }
+}
+
+/// Looks up a codec by its [`name`](Codec::name), Lucene's `Codec.forName`.
+///
+/// Returns `None` for an unknown name, exactly as the registry does when a file
+/// names a codec the current build does not provide.
+pub fn by_name(name: &str) -> Option<Box<dyn Codec>> {
+    match name {
+        Lucene90Codec::NAME => Some(Box::new(Lucene90Codec)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lucene90_codec_names_match_lucene() {
+        let codec = Lucene90Codec;
+        assert_eq!(codec.name(), "Lucene90");
+        // The live docs header name is the one Lucene90LiveDocsFormat writes.
+        assert_eq!(codec.live_docs_codec(), "Lucene90LiveDocs");
+    }
+
+    #[test]
+    fn registry_resolves_known_names() {
+        assert!(by_name("Lucene90").is_some());
+        assert!(by_name("RusceneLiveDocs").is_none());
+        assert!(by_name("Lucene").is_none());
+    }
 }

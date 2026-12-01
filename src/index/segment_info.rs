@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::Result;
 use crate::store::{DataInput, DataOutput};
 use crate::util::constants::{ID_LENGTH, Version};
+use crate::util::string_helper::long_to_base36;
 
 /// Codec name written into every segment-info file header.
 pub const SEGMENT_INFO_CODEC: &str = "RusceneSegmentInfo";
@@ -58,11 +59,15 @@ impl SegmentInfo {
     }
 
     /// The live docs file name, or `None` if no documents have been deleted.
+    ///
+    /// Follows `IndexFileNames.fileNameFromGeneration`: generation `0` omits the
+    /// suffix (`<name>.liv`) and later generations use the base-36 value
+    /// (`<name>_<gen36>.liv`), exactly as Lucene names the file.
     pub fn live_docs_file(&self) -> Option<String> {
-        if self.del_gen < 0 {
-            None
-        } else {
-            Some(format!("{}_{}.liv", self.name, self.del_gen))
+        match self.del_gen {
+            -1 => None,
+            0 => Some(format!("{}.liv", self.name)),
+            generation => Some(format!("{}_{}.liv", self.name, long_to_base36(generation))),
         }
     }
 

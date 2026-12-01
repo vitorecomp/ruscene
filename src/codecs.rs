@@ -21,7 +21,7 @@ pub mod terms_dict;
 pub mod vector_index;
 pub mod vector_values;
 
-pub use codec::Codec;
+pub use codec::{Codec, Lucene90Codec, by_name as codec_by_name};
 pub use codec_util::{
     CODEC_MAGIC, FOOTER_LENGTH, FOOTER_MAGIC, check_footer, check_header, check_index_header,
     footer_length, read_footer, read_index_header, retrieve_checksum, write_footer, write_header,

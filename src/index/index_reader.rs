@@ -19,6 +19,7 @@ use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInp
 use crate::util::bkd::{BKDConfig, IntersectVisitor};
 use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
+use crate::util::string_helper::long_to_base36;
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
@@ -283,9 +284,9 @@ impl SegmentReader {
                     live_docs::LIVE_DOCS_VERSION,
                     live_docs::LIVE_DOCS_VERSION,
                     id,
-                    "",
+                    &long_to_base36(info.del_gen()),
                 )?;
-                let live = live_docs::read(&mut input)?;
+                let live = live_docs::read(&mut input, info.max_doc() as usize)?;
                 check_footer(&mut input)?;
                 if live.len() != info.max_doc() as usize {
                     return Err(crate::error::Error::corrupt(format!(
