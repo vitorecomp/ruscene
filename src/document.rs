@@ -6,6 +6,7 @@
 // Rust layout nests `document::document`. Keep the Lucene-parallel name and
 // silence clippy's module-inception lint.
 pub mod binary_point;
+pub mod doc_values_query;
 #[allow(clippy::module_inception)]
 pub mod document;
 pub mod double_point;
@@ -32,6 +33,10 @@ pub mod xy_doc_values;
 pub mod xy_point;
 pub mod xy_shape;
 
+pub use doc_values_query::{
+    NumericDocValuesRangeQuery, NumericDocValuesSetQuery, SortedSetDocValuesRangeQuery,
+    SortedSetDocValuesSetQuery,
+};
 pub use document::Document;
 pub use feature_field::{FeatureFunction, FeatureQuery};
 pub use field::Field;
