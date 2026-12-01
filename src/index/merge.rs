@@ -115,13 +115,13 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         match info.doc_values_type() {
             DocValuesType::None => {}
             DocValuesType::Numeric => {
-                let mut values = vec![0i64; merged_max_doc as usize];
+                let mut values = vec![None; merged_max_doc as usize];
                 for doc in 0..max_doc {
                     let merged = doc_map[doc as usize];
                     if merged >= 0
                         && let Some(value) = reader.numeric_doc_value(doc, name)
                     {
-                        values[merged as usize] = value;
+                        values[merged as usize] = Some(value);
                     }
                 }
                 doc_values.insert(number, DocValuesColumn::Numeric(values));

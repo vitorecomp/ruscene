@@ -1081,7 +1081,7 @@ impl IndexReader {
     /// The numeric doc value of a live document's field.
     pub fn numeric_doc_value(&self, doc_id: i32, field: &str) -> Option<i64> {
         match self.doc_value_column(doc_id, field)? {
-            (DocValuesColumn::Numeric(values), local) => values.get(local).copied(),
+            (DocValuesColumn::Numeric(values), local) => values.get(local).copied().flatten(),
             _ => None,
         }
     }

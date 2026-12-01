@@ -221,13 +221,15 @@ impl Query for FieldExistsQuery {
             docs.extend(reader.postings(&self.field, &term)?);
         }
 
-        // Sorted doc values: a live document with a value for the field exists.
-        // (A sorted set or sorted numeric field counts when it has any value.)
+        // Doc values: a live document with a value for the field exists. A
+        // single numeric value, a sorted term, a sorted numeric list and a
+        // sorted set are all consulted; each reports presence on its own terms.
         for doc in 0..reader.max_doc() {
             if reader.is_deleted(doc) {
                 continue;
             }
-            let has_value = reader.sorted_doc_value(doc, &self.field).is_some()
+            let has_value = reader.numeric_doc_value(doc, &self.field).is_some()
+                || reader.sorted_doc_value(doc, &self.field).is_some()
                 || !reader
                     .sorted_numeric_doc_values(doc, &self.field)
                     .is_empty()
