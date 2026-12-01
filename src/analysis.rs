@@ -11,6 +11,7 @@ pub mod pattern;
 pub mod porter_stemmer;
 pub mod snowball;
 pub mod standard_analyzer;
+pub mod stemmers;
 pub mod token_filter;
 pub mod tokenizer;
 pub mod word_delimiter;
@@ -38,6 +39,10 @@ pub use normalization::{
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
+pub use stemmers::{
+    ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,
+    HindiStemmer, PersianStemFilter, PersianStemmer, SoraniStemFilter, SoraniStemmer,
+};
 pub use token_filter::{
     ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, CapitalizationFilter, ClassicFilter,
     CodepointCountFilter, CommonGramsFilter, ConcatenateGraphFilter, ConditionalTokenFilter,
