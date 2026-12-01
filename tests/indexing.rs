@@ -7,7 +7,8 @@ use ruscene::codecs::{
 };
 use ruscene::document::{Document, Field};
 use ruscene::index::{
-    IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorSimilarityFunction,
+    DocValuesType, IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorEncoding,
+    VectorSimilarityFunction,
 };
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
 use ruscene::store::{ByteArrayDataInput, Directory, IOContext, RamDirectory};
@@ -2273,4 +2274,103 @@ fn term_vectors_files_are_byte_for_byte_lucene90() {
     assert_eq!(fox.freq, 2);
     assert_eq!(fox.positions, vec![2, 3]);
     assert_eq!(reader.term_vector(1, "body").unwrap().len(), 3);
+}
+
+/// The field infos file written by a real commit is Lucene's
+/// `Lucene94FieldInfosFormat` layout byte-for-byte: the `Lucene94FieldInfos`
+/// header at version 2, one entry per field in field-number order carrying its
+/// flags, index options, doc values type, doc-values generation, codec
+/// attributes, and the structured points and vector descriptions.
+#[test]
+fn field_infos_file_is_byte_for_byte_lucene94() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut document = Document::new();
+    document.add(Field::text("body", "the quick fox"));
+    document.add(Field::text_with_vectors("vec", "the lazy dog"));
+    document.add(Field::stored("title", "One"));
+    document.add(Field::string("tag", "alpha"));
+    document.add(Field::numeric("count", 7));
+    document.add(Field::sorted("sorted", "beta"));
+    document.add(Field::int_point("point", 42));
+    document.add(Field::vector(
+        "vector",
+        &[1.0, 2.0, 3.0],
+        VectorSimilarityFunction::Euclidean,
+    ));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let name = directory
+        .list_all()
+        .unwrap()
+        .into_iter()
+        .find(|name| name.ends_with(".fnm"))
+        .expect("a .fnm file was written");
+    let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+    let mut fnm = vec![0u8; input.length() as usize];
+    input.read_bytes(&mut fnm).unwrap();
+
+    let header = read_index_header(&mut ByteArrayDataInput::new(fnm.clone())).unwrap();
+    assert_eq!(&header[5..23], b"Lucene94FieldInfos");
+    assert_eq!(&header[23..27], &2i32.to_be_bytes());
+
+    // Captured from Lucene 10.6.0 indexing the same eight documents. Only the
+    // random segment id and the footer CRC differ.
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    let oracle = decode(concat!(
+        "3fd76c17124c7563656e6539344669656c64496e666f7300000002eefd5d0aa109a024f6",
+        "c9d02e305e1630000804626f64790000030000ffffffffffffffff021d5065724669656c",
+        "64506f7374696e6773466f726d61742e666f726d6174094c7563656e653130341d506572",
+        "4669656c64506f7374696e6773466f726d61742e73756666697801300000010003766563",
+        "0101030000ffffffffffffffff021d5065724669656c64506f7374696e6773466f726d61",
+        "742e666f726d6174094c7563656e653130341d5065724669656c64506f7374696e677346",
+        "6f726d61742e737566666978013000000100057469746c650200000000ffffffffffffff",
+        "ff0000000100037461670302010000ffffffffffffffff021d5065724669656c64506f73",
+        "74696e6773466f726d61742e666f726d6174094c7563656e653130341d5065724669656c",
+        "64506f7374696e6773466f726d61742e73756666697801300000010005636f756e740400",
+        "000100ffffffffffffffff021e5065724669656c64446f6356616c756573466f726d6174",
+        "2e666f726d6174084c7563656e6539301e5065724669656c64446f6356616c756573466f",
+        "726d61742e73756666697801300000010006736f727465640500000300ffffffffffffff",
+        "ff021e5065724669656c64446f6356616c756573466f726d61742e666f726d6174084c75",
+        "63656e6539301e5065724669656c64446f6356616c756573466f726d61742e7375666669",
+        "7801300000010005706f696e740600000000ffffffffffffffff00010104000100067665",
+        "63746f720700000000ffffffffffffffff021f5065724669656c644b6e6e566563746f72",
+        "73466f726d61742e666f726d6174194c7563656e653939486e7377566563746f7273466f",
+        "726d61741f5065724669656c644b6e6e566563746f7273466f726d61742e737566666978",
+        "013000030100c02893e80000000000000000c65a8b7f",
+    ));
+    assert_eq!(fnm.len(), oracle.len());
+    assert_eq!(
+        &fnm[header.len()..fnm.len() - FOOTER_LENGTH as usize],
+        &oracle[header.len()..oracle.len() - FOOTER_LENGTH as usize]
+    );
+
+    // And ruscene reads the entry list a real Lucene commit produced.
+    let oracle_header = read_index_header(&mut ByteArrayDataInput::new(oracle.clone())).unwrap();
+    let body = oracle[oracle_header.len()..oracle.len() - FOOTER_LENGTH as usize].to_vec();
+    let infos = ruscene::index::FieldInfos::read(&mut ByteArrayDataInput::new(body)).unwrap();
+    assert_eq!(infos.size(), 8);
+    let point = infos.field_info("point").unwrap();
+    assert_eq!(point.points_dimensions(), 1);
+    assert_eq!(point.points_bytes_per_dimension(), 4);
+    let vector = infos.field_info("vector").unwrap();
+    assert_eq!(vector.vector_dimensions(), Some(3));
+    assert_eq!(vector.vector_encoding(), Some(VectorEncoding::Float32));
+    assert_eq!(
+        vector.vector_similarity(),
+        Some(VectorSimilarityFunction::Euclidean)
+    );
+    assert!(infos.field_info("tag").unwrap().omits_norms());
+    assert!(infos.field_info("vec").unwrap().has_term_vectors());
+    assert_eq!(
+        infos.field_info("count").unwrap().doc_values_type(),
+        DocValuesType::Numeric
+    );
 }

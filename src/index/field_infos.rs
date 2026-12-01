@@ -2,7 +2,9 @@
 //!
 //! [`FieldNumbers`] owns the global mapping from field name to field number;
 //! [`FieldInfos`] is the immutable, per-segment collection of
-//! [`FieldInfo`] lookups.
+//! [`FieldInfo`] lookups. The on-disk layout is Lucene's
+//! `Lucene94FieldInfosFormat` (`.fnm`): a count of fields followed by each
+//! entry, framed by [`crate::codecs::codec_util`].
 
 use std::collections::BTreeMap;
 
@@ -12,10 +14,15 @@ use crate::store::{DataInput, DataOutput};
 use super::FieldInfo;
 
 /// Codec name written into every field-infos file header.
-pub const FIELD_INFOS_CODEC: &str = "RusceneFieldInfos";
+///
+/// Lucene's `Lucene94FieldInfosFormat.CODEC_NAME`.
+pub const FIELD_INFOS_CODEC: &str = "Lucene94FieldInfos";
 
 /// On-disk version of the field-infos layout.
-pub const FIELD_INFOS_VERSION: i32 = 1;
+///
+/// Lucene's `Lucene94FieldInfosFormat.FORMAT_CURRENT`, which adds the
+/// `docValuesSkipIndex` byte over the original Lucene 9.0 layout.
+pub const FIELD_INFOS_VERSION: i32 = 2;
 
 /// Assigns field names to the small, stable field numbers used across a whole
 /// index.

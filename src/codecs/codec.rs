@@ -57,6 +57,9 @@ pub trait Codec: fmt::Debug + Send + Sync {
 
     /// The codec name written into a term vectors metadata (`.tvm`) header.
     fn term_vectors_meta_codec(&self) -> &str;
+
+    /// The codec name written into a field infos (`.fnm`) header.
+    fn field_infos_codec(&self) -> &str;
 }
 
 /// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
@@ -129,6 +132,10 @@ impl Codec for Lucene90Codec {
     fn term_vectors_meta_codec(&self) -> &str {
         super::lucene90_term_vectors::TERM_VECTORS_META_CODEC
     }
+
+    fn field_infos_codec(&self) -> &str {
+        crate::index::field_infos::FIELD_INFOS_CODEC
+    }
 }
 
 /// Looks up a codec by its [`name`](Codec::name), Lucene's `Codec.forName`.
@@ -175,6 +182,7 @@ mod tests {
             codec.term_vectors_meta_codec(),
             "Lucene90TermVectorsIndexMeta"
         );
+        assert_eq!(codec.field_infos_codec(), "Lucene94FieldInfos");
     }
 
     #[test]
