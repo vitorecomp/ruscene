@@ -6,8 +6,10 @@
 //! [`xy_encoding_utils::encode`](crate::geo::xy_encoding_utils::encode) instead
 //! of a latitude/longitude pair.
 //!
-//! The doc-value variants of Lucene's factories — `createDocValueField` and the
-//! `XYShapeDocValues` it builds — are not ported yet.
+//! The doc-value variants of Lucene's factories store the same tessellation as
+//! one packed binary doc value instead of a points tree (see
+//! [`shape_doc_values`](super::shape_doc_values)); they are the
+//! `*_doc_values_field` functions and [`new_slow_doc_values_box_query`].
 //!
 //! # Queries
 //!
@@ -18,12 +20,14 @@
 //! dateline split.
 
 use super::field::Field;
-use super::shape_field::{self, QueryRelation};
+use super::shape_doc_values::{self, ShapeDocValues, ShapeDocValuesQuery};
+use super::shape_field::{self, DecodedTriangle, QueryRelation, TriangleType};
 use super::spatial_query::XYShapeQuery;
 use crate::error::{Error, Result};
 use crate::geo::xy_encoding_utils::encode;
 use crate::geo::{
-    XYCircle, XYGeometry, XYLine, XYPoint, XYPolygon, XYRectangle, tessellate_xy, xy_geometry,
+    Geometry, XYCircle, XYGeometry, XYLine, XYPoint, XYPolygon, XYRectangle, tessellate_xy,
+    xy_geometry,
 };
 use crate::search::{BooleanQuery, ConstantScoreQuery, Occur, Query};
 
@@ -100,6 +104,99 @@ pub fn point_indexable_fields(name: impl Into<String>, x: f32, y: f32) -> Result
     Ok(vec![shape_field::flat_triangle_field(
         name, x, y, x, y, x, y,
     )?])
+}
+
+/// The doc-value field for a cartesian polygon, Lucene's
+/// `XYShape.createDocValueField(String, XYPolygon, boolean)`.
+///
+/// Lucene returns an `XYShapeDocValuesField`; ruscene returns the [`Field`] to
+/// add, and a [`ShapeDocValues`] built from the same tessellation carries the
+/// centroid and bounding box.
+pub fn polygon_doc_values_field(
+    name: impl Into<String>,
+    polygon: &XYPolygon,
+    check_self_intersections: bool,
+) -> Result<Field> {
+    let name = name.into();
+    let tessellation = tessellate_xy(polygon, check_self_intersections)?;
+    let components = shape_doc_values::polygon_components(&tessellation);
+    let values = ShapeDocValues::xy(&components)?;
+    Ok(Field::binary_doc_values(name, values.binary_value()))
+}
+
+/// The doc-value field for a cartesian linestring, Lucene's
+/// `XYShape.createDocValueField(String, XYLine)`.
+pub fn line_doc_values_field(name: impl Into<String>, line: &XYLine) -> Result<Field> {
+    let name = name.into();
+    let num_points = line.num_points();
+    let mut components = Vec::with_capacity(num_points.saturating_sub(1));
+    for vertex in 0..num_points.saturating_sub(1) {
+        let next = vertex + 1;
+        let a_x = encode(line.x(vertex))?;
+        let a_y = encode(line.y(vertex))?;
+        let b_x = encode(line.x(next))?;
+        let b_y = encode(line.y(next))?;
+        components.push(DecodedTriangle {
+            a_x,
+            a_y,
+            b_x,
+            b_y,
+            c_x: a_x,
+            c_y: a_y,
+            ab: true,
+            bc: true,
+            ca: true,
+            triangle_type: TriangleType::Line,
+        });
+    }
+    let values = ShapeDocValues::xy(&components)?;
+    Ok(Field::binary_doc_values(name, values.binary_value()))
+}
+
+/// The doc-value field for a cartesian point, Lucene's
+/// `XYShape.createDocValueField(String, float, float)`.
+pub fn point_doc_values_field(name: impl Into<String>, x: f32, y: f32) -> Result<Field> {
+    let name = name.into();
+    let x = encode(x)?;
+    let y = encode(y)?;
+    let components = vec![DecodedTriangle {
+        a_x: x,
+        a_y: y,
+        b_x: x,
+        b_y: y,
+        c_x: x,
+        c_y: y,
+        ab: true,
+        bc: true,
+        ca: true,
+        triangle_type: TriangleType::Point,
+    }];
+    let values = ShapeDocValues::xy(&components)?;
+    Ok(Field::binary_doc_values(name, values.binary_value()))
+}
+
+/// The doc-value field for an already packed shape, Lucene's
+/// `XYShape.createDocValueField(String, BytesRef)`.
+pub fn doc_values_field_from_binary(name: impl Into<String>, binary: &[u8]) -> Field {
+    Field::binary_doc_values(name, binary)
+}
+
+/// Creates a doc-values query matching stored shapes that have `relation` with
+/// the cartesian bounding box, Lucene's `XYShape.newSlowDocValuesBoxQuery`.
+pub fn new_slow_doc_values_box_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Result<Box<dyn Query>> {
+    let rectangle = XYRectangle::new(min_x, max_x, min_y, max_y)?;
+    Ok(Box::new(ShapeDocValuesQuery::xy(
+        field,
+        relation,
+        rectangle.to_component_2d()?,
+    )?))
 }
 
 /// Creates a query matching indexed shapes that have `relation` with the
