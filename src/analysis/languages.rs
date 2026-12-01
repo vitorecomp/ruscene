@@ -12,6 +12,7 @@ use super::albanian::{AlbanianLightStemFilter, AlbanianNormalizationFilter, Alba
 use super::analyzer::Analyzer;
 use super::bulgarian::BulgarianStemFilter;
 use super::czech::CzechStemFilter;
+use super::greek::GreekStemFilter;
 use super::indic::IndicNormalizationFilter;
 use super::indonesian::IndonesianStemFilter;
 use super::latvian::LatvianStemFilter;
@@ -27,7 +28,8 @@ use super::stemmers::{
 };
 use super::telugu::{TeluguNormalizationFilter, TeluguStemFilter};
 use super::token_filter::{
-    DecimalDigitFilter, LowerCaseFilter, SetKeywordMarkerFilter, StopFilter, TokenFilter,
+    DecimalDigitFilter, GreekLowerCaseFilter, LowerCaseFilter, SetKeywordMarkerFilter, StopFilter,
+    TokenFilter,
 };
 use super::tokenizer::Token;
 
@@ -57,6 +59,8 @@ const BULGARIAN_STOPWORDS: &str = include_str!("stopwords/bg.txt");
 const ALBANIAN_STOPWORDS: &str = include_str!("stopwords/sq.txt");
 /// The Telugu default stop word list.
 const TELUGU_STOPWORDS: &str = include_str!("stopwords/te.txt");
+/// The Greek default stop word list.
+const GREEK_STOPWORDS: &str = include_str!("stopwords/el.txt");
 
 /// Parses a stop word list, Lucene's `WordlistLoader.getWordSet`.
 ///
@@ -180,6 +184,15 @@ impl LanguageState {
         self.stop_filter(tokens)
     }
 
+    /// The Greek prefix: tokenize, then the Greek lowercasing and diacritic
+    /// folding, and the stop words — Lucene's `GreekAnalyzer` order (there is
+    /// no digit folding and no stem exclusion set).
+    fn greek_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = GreekLowerCaseFilter::new().filter(tokens);
+        self.stop_filter(tokens)
+    }
+
     /// Marks the stem exclusions as keywords, if any are configured.
     fn mark_exclusions(&self, tokens: Vec<Token>) -> Vec<Token> {
         if self.stem_exclusions.is_empty() {
@@ -262,6 +275,11 @@ pub fn albanian_stopwords() -> Vec<String> {
 /// The default Telugu stop words.
 pub fn telugu_stopwords() -> Vec<String> {
     parse_wordlist(TELUGU_STOPWORDS)
+}
+
+/// The default Greek stop words.
+pub fn greek_stopwords() -> Vec<String> {
+    parse_wordlist(GREEK_STOPWORDS)
 }
 
 /// The Arabic analyzer, Lucene's `ArabicAnalyzer`.
@@ -1069,6 +1087,53 @@ impl Analyzer for TeluguAnalyzer {
     fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
         let tokens = self.state.telugu_prelude(text);
         TeluguStemFilter::new().filter(tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(self.clone())
+    }
+}
+
+/// The Greek analyzer, Lucene's `GreekAnalyzer`.
+///
+/// A standard tokenizer, the Greek lowercasing and diacritic folding (which
+/// also standardises the final sigma), the default stop words and the
+/// [`GreekStemFilter`].
+#[derive(Clone, Debug)]
+pub struct GreekAnalyzer {
+    state: LanguageState,
+}
+
+impl Default for GreekAnalyzer {
+    fn default() -> Self {
+        GreekAnalyzer::new()
+    }
+}
+
+impl GreekAnalyzer {
+    /// Creates an analyzer using the default Greek stop words.
+    pub fn new() -> Self {
+        GreekAnalyzer {
+            state: LanguageState::new(GREEK_STOPWORDS),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords`.
+    pub fn with_stopwords<I, S>(stopwords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        GreekAnalyzer {
+            state: LanguageState::with_stopwords(stopwords),
+        }
+    }
+}
+
+impl Analyzer for GreekAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let tokens = self.state.greek_prelude(text);
+        GreekStemFilter::new().filter(tokens)
     }
 
     fn clone_box(&self) -> Box<dyn Analyzer> {

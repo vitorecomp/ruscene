@@ -9,6 +9,7 @@ pub mod char_filter;
 pub mod classic;
 pub mod compound;
 pub mod czech;
+pub mod greek;
 pub mod hyphenation;
 pub mod indic;
 pub mod indonesian;
@@ -47,6 +48,7 @@ pub use compound::{
     DictionaryCompoundWordTokenFilter, TOKEN_TYPE_SUBWORD, WordSet,
 };
 pub use czech::{CzechStemFilter, CzechStemmer};
+pub use greek::{GreekStemFilter, GreekStemmer};
 pub use hyphenation::{
     ExceptionItem, Hyphen, Hyphenation, HyphenationCompoundWordTokenFilter, HyphenationTree,
     PatternParser, TernaryTree,
@@ -55,11 +57,11 @@ pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use indonesian::{IndonesianStemFilter, IndonesianStemmer};
 pub use languages::{
     AlbanianAnalyzer, ArabicAnalyzer, BengaliAnalyzer, BulgarianAnalyzer, CzechAnalyzer,
-    GalicianAnalyzer, HindiAnalyzer, IndonesianAnalyzer, LatvianAnalyzer, PersianAnalyzer,
-    PortugueseAnalyzer, SoraniAnalyzer, TeluguAnalyzer, albanian_stopwords, arabic_stopwords,
-    bengali_stopwords, bulgarian_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords,
-    indonesian_stopwords, latvian_stopwords, persian_stopwords, portuguese_stopwords,
-    sorani_stopwords, telugu_stopwords,
+    GalicianAnalyzer, GreekAnalyzer, HindiAnalyzer, IndonesianAnalyzer, LatvianAnalyzer,
+    PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer, TeluguAnalyzer, albanian_stopwords,
+    arabic_stopwords, bengali_stopwords, bulgarian_stopwords, czech_stopwords, galician_stopwords,
+    greek_stopwords, hindi_stopwords, indonesian_stopwords, latvian_stopwords, persian_stopwords,
+    portuguese_stopwords, sorani_stopwords, telugu_stopwords,
 };
 pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
