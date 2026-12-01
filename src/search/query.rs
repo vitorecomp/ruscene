@@ -1949,8 +1949,14 @@ impl Query for PointRangeQuery {
             )));
         }
         let width = config.bytes_per_point();
-        if width == 0 || self.min.len() != width || self.max.len() != width {
-            return Ok(Vec::new());
+        let query_width = self.min.len();
+        if query_width != width || self.max.len() != query_width {
+            return Err(Error::illegal_argument(format!(
+                "field=\"{}\" was indexed with bytesPerDim={} but this query has bytesPerDim={}",
+                self.field,
+                config.bytes_per_dim,
+                query_width / self.num_dims.max(1)
+            )));
         }
         if self.min > self.max {
             return Ok(Vec::new());
