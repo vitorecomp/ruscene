@@ -7,7 +7,7 @@
 use std::io::{self, Read, Write};
 
 use ruscene::analysis::phonetic::{
-    Caverphone2, ColognePhonetic, Encoder, Nysiis, RefinedSoundex, Soundex,
+    Caverphone2, ColognePhonetic, Encoder, Metaphone, Nysiis, RefinedSoundex, Soundex,
 };
 use ruscene::error::{Error, Result};
 
@@ -92,6 +92,12 @@ const WORDS: &[&str] = &[
     "Meyer",
     "Göring",
     "Goering",
+    "Phone",
+    "Smyth",
+    "Consciousness",
+    "Psychology",
+    "Chair",
+    "Character",
 ];
 
 /// The encoder names, matching the Java oracle.
@@ -104,6 +110,8 @@ const ENCODERS: &[&str] = &[
     "ColognePhonetic",
     "Nysiis",
     "NysiisLoose",
+    "Metaphone",
+    "Metaphone8",
 ];
 
 /// Encodes `word` with the named encoder, or `<error>` when the encoder
@@ -118,6 +126,8 @@ fn encode(name: &str, word: &str) -> String {
         "ColognePhonetic" => Ok(ColognePhonetic::new().cologne_phonetic(word)),
         "Nysiis" => Ok(Nysiis::new().nysiis(word)),
         "NysiisLoose" => Ok(Nysiis::with_strict(false).nysiis(word)),
+        "Metaphone" => Ok(Metaphone::new().metaphone(word)),
+        "Metaphone8" => Ok(Metaphone::with_max_code_len(8).metaphone(word)),
         other => Err(Error::Other(format!("unknown encoder {other}"))),
     };
     result.unwrap_or_else(|_| "<error>".to_string())

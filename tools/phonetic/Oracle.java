@@ -3,6 +3,7 @@ import java.io.InputStreamReader;
 
 import org.apache.commons.codec.language.Caverphone2;
 import org.apache.commons.codec.language.ColognePhonetic;
+import org.apache.commons.codec.language.Metaphone;
 import org.apache.commons.codec.language.Nysiis;
 import org.apache.commons.codec.language.RefinedSoundex;
 import org.apache.commons.codec.language.Soundex;
@@ -56,6 +57,13 @@ public class Oracle {
         return new Nysiis().encode(word);
       case "NysiisLoose":
         return new Nysiis(false).encode(word);
+      case "Metaphone":
+        return new Metaphone().encode(word);
+      case "Metaphone8": {
+        Metaphone metaphone = new Metaphone();
+        metaphone.setMaxCodeLen(8);
+        return metaphone.encode(word);
+      }
       default:
         return "?";
     }
