@@ -8,10 +8,10 @@ use ruscene::search::{
     DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery,
     GroupingSearch, IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery,
     LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur,
-    PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery,
-    SpanOrQuery, SpanTermQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
-    ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector,
-    WildcardQuery,
+    PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SortField, SpanNearQuery,
+    SpanNotQuery, SpanOrQuery, SpanTermQuery, SynonymQuery, TermInSetQuery, TermQuery,
+    TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector,
+    TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -1370,6 +1370,64 @@ fn sort_by_sorted_set_doc_values() {
             &MatchAllDocsQuery,
             10,
             &Sort::by_sorted_set("tag").reversed(),
+        )
+        .unwrap();
+    assert_eq!(docs.doc_ids(), vec![0, 1, 2]);
+}
+
+#[test]
+fn sort_by_sorted_numeric_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    // Doc 0's values: min 10, max 30.
+    let mut first = Document::new();
+    first.add(Field::text("body", "item"));
+    first.add(Field::sorted_numeric("price", 10));
+    first.add(Field::sorted_numeric("price", 30));
+    writer.add_document(first).unwrap();
+
+    // Doc 1's values: min 20, max 25.
+    let mut second = Document::new();
+    second.add(Field::text("body", "item"));
+    second.add(Field::sorted_numeric("price", 20));
+    second.add(Field::sorted_numeric("price", 25));
+    writer.add_document(second).unwrap();
+
+    // Doc 2 has no price: its sort value defaults to 0.
+    let mut third = Document::new();
+    third.add(Field::text("body", "item"));
+    writer.add_document(third).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // SortedNumericSortField's default selector is the maximum value, so the
+    // docs order by 30, 25 and the missing value's 0.
+    let docs = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_sorted_numeric("price"))
+        .unwrap();
+    assert_eq!(docs.doc_ids(), vec![2, 1, 0]);
+
+    // The minimum selector orders by 10, 20 and 0.
+    let sort = Sort::with_fields(vec![SortField::SortedNumeric {
+        field: "price".to_string(),
+        max: false,
+        reverse: false,
+    }]);
+    let docs = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &sort)
+        .unwrap();
+    assert_eq!(docs.doc_ids(), vec![2, 0, 1]);
+
+    // Reversed puts the greatest maximum first and the missing value last.
+    let docs = searcher
+        .search_sorted(
+            &MatchAllDocsQuery,
+            10,
+            &Sort::by_sorted_numeric("price").reversed(),
         )
         .unwrap();
     assert_eq!(docs.doc_ids(), vec![0, 1, 2]);

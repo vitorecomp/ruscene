@@ -7,8 +7,8 @@
 //! sorted and sorted-set values still sort before any present value. A numeric
 //! field reads its value from the numeric doc values when present, and otherwise
 //! from the minimum point of a single-dimension points field. Fields may be
-//! numeric, sorted, or sorted-set doc values; a sorted-set field compares each
-//! document's greatest (or least) value.
+//! numeric, sorted, sorted-set, or sorted-numeric doc values; a sorted-set or
+//! sorted-numeric field compares each document's greatest (or least) value.
 
 use std::cmp::Ordering;
 
@@ -42,6 +42,19 @@ pub enum SortField {
     },
     /// Sort by a sorted-set doc values field.
     SortedSet {
+        /// The field name.
+        field: String,
+        /// Whether to compare each document's greatest value (`true`) or its
+        /// least value (`false`).
+        max: bool,
+        /// Whether the order is descending.
+        reverse: bool,
+    },
+    /// Sort by a sorted-numeric doc values field.
+    ///
+    /// Lucene's `SortedNumericSortField`: a document with several numeric
+    /// values sorts by its greatest (`max`) or least value.
+    SortedNumeric {
         /// The field name.
         field: String,
         /// Whether to compare each document's greatest value (`true`) or its
@@ -88,12 +101,22 @@ impl SortField {
         }
     }
 
+    /// Sorts ascending by each document's greatest sorted-numeric value.
+    pub fn sorted_numeric(field: impl Into<String>) -> Self {
+        SortField::SortedNumeric {
+            field: field.into(),
+            max: true,
+            reverse: false,
+        }
+    }
+
     /// Reverses this field's order.
     pub fn reversed(mut self) -> Self {
         match &mut self {
             SortField::Numeric { reverse, .. }
             | SortField::Sorted { reverse, .. }
-            | SortField::SortedSet { reverse, .. } => {
+            | SortField::SortedSet { reverse, .. }
+            | SortField::SortedNumeric { reverse, .. } => {
                 *reverse = !*reverse;
             }
             SortField::Score | SortField::Doc => {}
@@ -166,6 +189,30 @@ impl SortField {
                     ordering
                 }
             }
+            SortField::SortedNumeric {
+                field,
+                max,
+                reverse,
+            } => {
+                let reader = searcher.reader();
+                let value_of = |doc: i32| -> Option<i64> {
+                    let values = reader.sorted_numeric_doc_values(doc, field);
+                    if *max {
+                        values.into_iter().max()
+                    } else {
+                        values.into_iter().min()
+                    }
+                };
+                // Lucene's numeric comparator defaults a missing value to 0.
+                let ordering = value_of(a.doc)
+                    .unwrap_or(0)
+                    .cmp(&value_of(b.doc).unwrap_or(0));
+                if *reverse {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
         }
     }
 }
@@ -208,6 +255,13 @@ impl Sort {
     pub fn by_sorted_set(field: impl Into<String>) -> Self {
         Sort {
             fields: vec![SortField::sorted_set(field)],
+        }
+    }
+
+    /// Sorts by a sorted-numeric doc values field.
+    pub fn by_sorted_numeric(field: impl Into<String>) -> Self {
+        Sort {
+            fields: vec![SortField::sorted_numeric(field)],
         }
     }
 
