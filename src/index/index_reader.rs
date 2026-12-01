@@ -16,6 +16,7 @@ use crate::codecs::{
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
 use crate::util::bkd::BKDConfig;
+use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
@@ -675,6 +676,70 @@ impl IndexReader {
             (DocValuesColumn::Numeric(values), local) => values.get(local).copied(),
             _ => None,
         }
+    }
+
+    /// The value used to sort a document by `field`, Lucene's numeric sort
+    /// source.
+    ///
+    /// Numeric doc values take precedence. Otherwise, when `field` is a
+    /// single-dimension points field, the minimum of the document's decoded
+    /// packed points is returned: a 4-byte int via
+    /// [`sortable_bytes_to_int`](crate::util::numeric::sortable_bytes_to_int) or
+    /// an 8-byte long via
+    /// [`sortable_bytes_to_long`](crate::util::numeric::sortable_bytes_to_long).
+    /// Multi-dimension points fields, and widths other than 4 or 8 bytes, yield
+    /// `None`, as Lucene does not support sorting them.
+    pub fn numeric_sort_value(&self, doc_id: i32, field: &str) -> Option<i64> {
+        self.numeric_sort_values_impl(field)
+            .get(doc_id as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// Every document's [`numeric_sort_value`](IndexReader::numeric_sort_value)
+    /// for `field`, a dense vector indexed by global document id.
+    ///
+    /// The doc-values-over-points precedence and the single-dimension/width
+    /// guards match [`numeric_sort_value`](IndexReader::numeric_sort_value); both
+    /// methods are computed together so they cannot diverge.
+    pub fn numeric_sort_values(&self, field: &str) -> Vec<Option<i64>> {
+        self.numeric_sort_values_impl(field)
+    }
+
+    /// Builds the dense sort-value column shared by [`numeric_sort_value`] and
+    /// [`numeric_sort_values`].
+    ///
+    /// A single points pass records each document's minimum point; a single
+    /// doc-values pass then overwrites any document that also has numeric doc
+    /// values.
+    ///
+    /// [`numeric_sort_value`]: IndexReader::numeric_sort_value
+    /// [`numeric_sort_values`]: IndexReader::numeric_sort_values
+    fn numeric_sort_values_impl(&self, field: &str) -> Vec<Option<i64>> {
+        let mut values: Vec<Option<i64>> = vec![None; self.max_doc() as usize];
+        if let Some(config) = self.points_config(field)
+            && config.num_dims == 1
+            && matches!(config.bytes_per_dim, 4 | 8)
+        {
+            for (doc, packed) in self.points(field) {
+                let point = if config.bytes_per_dim == 4 {
+                    i64::from(sortable_bytes_to_int(&packed))
+                } else {
+                    sortable_bytes_to_long(&packed)
+                };
+                let slot = &mut values[doc as usize];
+                *slot = Some(match *slot {
+                    Some(current) => current.min(point),
+                    None => point,
+                });
+            }
+        }
+        for (doc, slot) in values.iter_mut().enumerate() {
+            if let Some(value) = self.numeric_doc_value(doc as i32, field) {
+                *slot = Some(value);
+            }
+        }
+        values
     }
 
     /// The binary doc value of a live document's field.

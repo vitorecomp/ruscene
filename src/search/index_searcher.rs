@@ -128,9 +128,12 @@ impl IndexSearcher {
     ) -> Result<TopDocs> {
         let hits = self.sorted(query, sort)?;
         let total_hits = hits.len() as i64;
+        let keys = sort.precompute_numeric(&self.reader);
         let score_docs = hits
             .into_iter()
-            .filter(|hit| sort.compare(self, hit, after) == std::cmp::Ordering::Greater)
+            .filter(|hit| {
+                sort.compare_precomputed(self, &keys, hit, after) == std::cmp::Ordering::Greater
+            })
             .take(top_n)
             .collect();
         Ok(TopDocs {
@@ -156,7 +159,8 @@ impl IndexSearcher {
             .into_iter()
             .map(|(doc, score)| ScoreDoc { doc, score })
             .collect();
-        score_docs.sort_by(|a, b| sort.compare(self, a, b));
+        let keys = sort.precompute_numeric(&self.reader);
+        score_docs.sort_by(|a, b| sort.compare_precomputed(self, &keys, a, b));
         Ok(score_docs)
     }
 }

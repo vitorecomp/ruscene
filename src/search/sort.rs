@@ -2,11 +2,17 @@
 //!
 //! A [`Sort`] is an ordered list of [`SortField`]s. Documents are compared
 //! field by field; when every field ties, the lower document id comes first, as
-//! in Lucene. Missing sort values are treated as smaller than any present value.
-//! Fields may be numeric, sorted, or sorted-set doc values; a sorted-set field
-//! compares each document's greatest (or least) value.
+//! in Lucene. A missing numeric sort value defaults to `0` — Lucene's numeric
+//! comparator default — so such documents interleave with real zeros; missing
+//! sorted and sorted-set values still sort before any present value. A numeric
+//! field reads its value from the numeric doc values when present, and otherwise
+//! from the minimum point of a single-dimension points field. Fields may be
+//! numeric, sorted, or sorted-set doc values; a sorted-set field compares each
+//! document's greatest (or least) value.
 
 use std::cmp::Ordering;
+
+use crate::index::IndexReader;
 
 use super::{IndexSearcher, ScoreDoc};
 
@@ -93,14 +99,33 @@ impl SortField {
     }
 
     /// Compares two scored documents, ignoring the overall tie-break.
-    fn compare(&self, searcher: &IndexSearcher, a: &ScoreDoc, b: &ScoreDoc) -> Ordering {
+    ///
+    /// Numeric values come from the precomputed `keys` column when supplied and
+    /// from the reader otherwise; every other field ignores `keys`.
+    fn compare(
+        &self,
+        searcher: &IndexSearcher,
+        keys: Option<&[(String, Vec<Option<i64>>)]>,
+        a: &ScoreDoc,
+        b: &ScoreDoc,
+    ) -> Ordering {
         match self {
             SortField::Score => b.score.total_cmp(&a.score),
             SortField::Doc => a.doc.cmp(&b.doc),
             SortField::Numeric { field, reverse } => {
-                let a_value = searcher.reader().numeric_doc_value(a.doc, field);
-                let b_value = searcher.reader().numeric_doc_value(b.doc, field);
-                let ordering = compare_options(a_value, b_value);
+                let value_of = |doc: i32| -> Option<i64> {
+                    if let Some(keys) = keys {
+                        keys.iter()
+                            .find(|(name, _)| name.as_str() == field.as_str())
+                            .and_then(|(_, values)| values.get(doc as usize).copied().flatten())
+                    } else {
+                        searcher.reader().numeric_sort_value(doc, field)
+                    }
+                };
+                // Lucene's numeric comparator defaults a missing value to 0.
+                let ordering = value_of(a.doc)
+                    .unwrap_or(0)
+                    .cmp(&value_of(b.doc).unwrap_or(0));
                 if *reverse {
                     ordering.reverse()
                 } else {
@@ -208,8 +233,57 @@ impl Sort {
 
     /// Compares two scored documents, with document id as the final tie-break.
     pub fn compare(&self, searcher: &IndexSearcher, a: &ScoreDoc, b: &ScoreDoc) -> Ordering {
+        self.compare_inner(searcher, None, a, b)
+    }
+
+    /// Precomputes the numeric sort columns for `reader`, in field order.
+    ///
+    /// Each entry pairs a [`SortField::Numeric`] field's name with its dense
+    /// [`numeric_sort_values`](IndexReader::numeric_sort_values) column. Drivers
+    /// pass the result to
+    /// [`compare_precomputed`](Sort::compare_precomputed) so a comparison avoids
+    /// a per-document reader lookup.
+    pub fn precompute_numeric(&self, reader: &IndexReader) -> Vec<(String, Vec<Option<i64>>)> {
+        self.fields
+            .iter()
+            .filter_map(|field| match field {
+                SortField::Numeric { field, .. } => {
+                    Some((field.clone(), reader.numeric_sort_values(field)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Compares two scored documents, resolving numeric values from precomputed
+    /// `keys` instead of the reader.
+    ///
+    /// Behaves exactly like [`compare`](Sort::compare), including the final
+    /// document id tie-break.
+    pub fn compare_precomputed(
+        &self,
+        searcher: &IndexSearcher,
+        keys: &[(String, Vec<Option<i64>>)],
+        a: &ScoreDoc,
+        b: &ScoreDoc,
+    ) -> Ordering {
+        self.compare_inner(searcher, Some(keys), a, b)
+    }
+
+    /// Shared comparison used by [`compare`](Sort::compare) and
+    /// [`compare_precomputed`](Sort::compare_precomputed).
+    ///
+    /// When `keys` is present, numeric fields resolve their value from it; when
+    /// absent, they fall back to the reader.
+    fn compare_inner(
+        &self,
+        searcher: &IndexSearcher,
+        keys: Option<&[(String, Vec<Option<i64>>)]>,
+        a: &ScoreDoc,
+        b: &ScoreDoc,
+    ) -> Ordering {
         for field in &self.fields {
-            let ordering = field.compare(searcher, a, b);
+            let ordering = field.compare(searcher, keys, a, b);
             if ordering != Ordering::Equal {
                 return ordering;
             }
