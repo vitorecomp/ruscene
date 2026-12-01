@@ -5,8 +5,9 @@
 //! and longitude, and is found either by intersecting that points tree with a
 //! packed box or by walking it with a geometry or distance predicate.
 //!
-//! The doc-value variants of Lucene's field — `LatLonDocValuesField` and the
-//! distance sort it drives — are not ported yet.
+//! The doc-value variant of Lucene's field — `LatLonDocValuesField` and the
+//! distance sort it drives — lives in
+//! [`lat_lon_doc_values`](super::lat_lon_doc_values).
 
 use std::fmt;
 
