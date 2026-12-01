@@ -8,14 +8,19 @@
 #[allow(clippy::module_inception)]
 pub mod document;
 pub mod double_point;
+pub mod double_range;
 pub mod field;
 pub mod field_type;
 pub mod float_point;
+pub mod float_range;
 pub mod inet_address_point;
 pub mod int_point;
+pub mod int_range;
 pub mod lat_lon_point;
 pub mod lat_lon_shape;
 pub mod long_point;
+pub mod long_range;
+pub mod range_field_query;
 pub mod shape_field;
 pub mod spatial_query;
 pub mod xy_point;
@@ -24,5 +29,6 @@ pub mod xy_shape;
 pub use document::Document;
 pub use field::Field;
 pub use field_type::FieldType;
+pub use range_field_query::{QueryType, RangeFieldQuery, RangeKind};
 pub use shape_field::{DecodedTriangle, QueryRelation, TriangleType};
 pub use spatial_query::{LatLonPointQuery, LatLonShapeQuery, XYPointInGeometryQuery, XYShapeQuery};
