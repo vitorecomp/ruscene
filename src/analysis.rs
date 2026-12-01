@@ -9,6 +9,7 @@ pub mod char_filter;
 pub mod classic;
 pub mod compound;
 pub mod czech;
+pub mod en_kstem;
 pub mod greek;
 pub mod hyphenation;
 pub mod indic;
@@ -50,6 +51,7 @@ pub use compound::{
     DictionaryCompoundWordTokenFilter, TOKEN_TYPE_SUBWORD, WordSet,
 };
 pub use czech::{CzechStemFilter, CzechStemmer};
+pub use en_kstem::{KStemFilter, KStemmer};
 pub use greek::{GreekStemFilter, GreekStemmer};
 pub use hyphenation::{
     ExceptionItem, Hyphen, Hyphenation, HyphenationCompoundWordTokenFilter, HyphenationTree,
