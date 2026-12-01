@@ -16,20 +16,26 @@ use super::greek::GreekStemFilter;
 use super::indic::IndicNormalizationFilter;
 use super::indonesian::IndonesianStemFilter;
 use super::latvian::LatvianStemFilter;
-use super::light_stemmers::PortugueseLightStemFilter;
+use super::light_stemmers::{
+    FrenchLightStemFilter, GermanLightStemFilter, ItalianLightStemFilter,
+    PortugueseLightStemFilter, SpanishLightStemFilter,
+};
 use super::normalization::{
     ArabicNormalizationFilter, BengaliNormalizationFilter, HindiNormalizationFilter,
     PersianNormalizationFilter, SoraniNormalizationFilter,
 };
 use super::rslp::GalicianStemFilter;
+use super::serbian::SerbianNormalizationFilter;
+use super::snowball_gen::{self, SnowballStemFilter};
 use super::standard_analyzer::StandardAnalyzer;
 use super::stemmers::{
     ArabicStemFilter, BengaliStemFilter, HindiStemFilter, PersianStemFilter, SoraniStemFilter,
 };
 use super::telugu::{TeluguNormalizationFilter, TeluguStemFilter};
 use super::token_filter::{
-    DecimalDigitFilter, GreekLowerCaseFilter, LowerCaseFilter, SetKeywordMarkerFilter, StopFilter,
-    TokenFilter,
+    ApostropheFilter, DecimalDigitFilter, ElisionFilter, GermanNormalizationFilter,
+    GreekLowerCaseFilter, IrishLowerCaseFilter, LowerCaseFilter, RomanianNormalizationFilter,
+    SetKeywordMarkerFilter, StopFilter, TokenFilter, TurkishLowerCaseFilter,
 };
 use super::tokenizer::Token;
 
@@ -61,6 +67,66 @@ const ALBANIAN_STOPWORDS: &str = include_str!("stopwords/sq.txt");
 const TELUGU_STOPWORDS: &str = include_str!("stopwords/te.txt");
 /// The Greek default stop word list.
 const GREEK_STOPWORDS: &str = include_str!("stopwords/el.txt");
+/// The Armenian default stop word list.
+const ARMENIAN_STOPWORDS: &str = include_str!("stopwords/hy.txt");
+/// The Basque default stop word list.
+const BASQUE_STOPWORDS: &str = include_str!("stopwords/eu.txt");
+/// The Catalan default stop word list.
+const CATALAN_STOPWORDS: &str = include_str!("stopwords/ca.txt");
+/// The Danish default stop word list.
+const DANISH_STOPWORDS: &str = include_str!("stopwords/da.txt");
+/// The Dutch default stop word list.
+const DUTCH_STOPWORDS: &str = include_str!("stopwords/nl.txt");
+/// The Estonian default stop word list.
+const ESTONIAN_STOPWORDS: &str = include_str!("stopwords/et.txt");
+/// The Finnish default stop word list.
+const FINNISH_STOPWORDS: &str = include_str!("stopwords/fi.txt");
+/// The French default stop word list.
+const FRENCH_STOPWORDS: &str = include_str!("stopwords/fr.txt");
+/// The German default stop word list.
+const GERMAN_STOPWORDS: &str = include_str!("stopwords/de.txt");
+/// The Hungarian default stop word list.
+const HUNGARIAN_STOPWORDS: &str = include_str!("stopwords/hu.txt");
+/// The Irish default stop word list.
+const IRISH_STOPWORDS: &str = include_str!("stopwords/ga.txt");
+/// The Italian default stop word list.
+const ITALIAN_STOPWORDS: &str = include_str!("stopwords/it.txt");
+/// The Lithuanian default stop word list.
+const LITHUANIAN_STOPWORDS: &str = include_str!("stopwords/lt.txt");
+/// The Nepali default stop word list.
+const NEPALI_STOPWORDS: &str = include_str!("stopwords/ne.txt");
+/// The Norwegian default stop word list.
+const NORWEGIAN_STOPWORDS: &str = include_str!("stopwords/no.txt");
+/// The Romanian default stop word list.
+const ROMANIAN_STOPWORDS: &str = include_str!("stopwords/ro.txt");
+/// The Russian default stop word list.
+const RUSSIAN_STOPWORDS: &str = include_str!("stopwords/ru.txt");
+/// The Serbian default stop word list.
+const SERBIAN_STOPWORDS: &str = include_str!("stopwords/sr.txt");
+/// The Spanish default stop word list.
+const SPANISH_STOPWORDS: &str = include_str!("stopwords/es.txt");
+/// The Swedish default stop word list.
+const SWEDISH_STOPWORDS: &str = include_str!("stopwords/sv.txt");
+/// The Tamil default stop word list.
+const TAMIL_STOPWORDS: &str = include_str!("stopwords/ta.txt");
+/// The Turkish default stop word list.
+const TURKISH_STOPWORDS: &str = include_str!("stopwords/tr.txt");
+
+/// The Catalan elision articles, `CatalanAnalyzer.DEFAULT_ARTICLES`.
+const CATALAN_ARTICLES: [&str; 6] = ["d", "l", "m", "n", "s", "t"];
+/// The French elision articles, `FrenchAnalyzer.DEFAULT_ARTICLES`.
+const FRENCH_ARTICLES: [&str; 13] = [
+    "l", "m", "t", "qu", "n", "s", "j", "d", "c", "jusqu", "quoiqu", "lorsqu", "puisqu",
+];
+/// The Italian elision articles, `ItalianAnalyzer.DEFAULT_ARTICLES`.
+const ITALIAN_ARTICLES: [&str; 21] = [
+    "c", "l", "all", "dall", "dell", "nell", "sull", "coll", "pell", "gl", "agl", "dagl", "degl",
+    "negl", "sugl", "un", "m", "t", "s", "v", "d",
+];
+/// The Irish hyphenated prefixes, `IrishAnalyzer.HYPHENATIONS`.
+const IRISH_HYPHENATIONS: [&str; 3] = ["h", "n", "t"];
+/// The Irish elision articles, `IrishAnalyzer.DEFAULT_ARTICLES`.
+const IRISH_ARTICLES: [&str; 3] = ["d", "m", "b"];
 
 /// Parses a stop word list, Lucene's `WordlistLoader.getWordSet`.
 ///
@@ -193,6 +259,77 @@ impl LanguageState {
         self.stop_filter(tokens)
     }
 
+    /// The prefix shared by Lucene's Snowball-based analyzers: tokenize,
+    /// lowercase, the stop words, then mark the stem exclusions — Lucene places
+    /// the exclusion marker *after* the stop list, so an excluded stop word is
+    /// still removed.
+    fn snowball_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = LowerCaseFilter::new().filter(tokens);
+        let tokens = self.stop_filter(tokens);
+        self.mark_exclusions(tokens)
+    }
+
+    /// The Nepali and Tamil prefix, which folds decimal digits and runs the
+    /// Indic normalizer *before* the stop list — Lucene's order in those
+    /// analyzers, whose exclusion marker sits between the two.
+    fn digit_indic_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = LowerCaseFilter::new().filter(tokens);
+        let tokens = DecimalDigitFilter::new().filter(tokens);
+        let tokens = self.mark_exclusions(tokens);
+        let tokens = IndicNormalizationFilter::new().filter(tokens);
+        self.stop_filter(tokens)
+    }
+
+    /// The Romanian prefix: tokenize, lowercase, the stop words, the
+    /// cedilla-to-comma normalizer, then mark the stem exclusions.
+    fn romanian_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = LowerCaseFilter::new().filter(tokens);
+        let tokens = self.stop_filter(tokens);
+        let tokens = RomanianNormalizationFilter::new().filter(tokens);
+        self.mark_exclusions(tokens)
+    }
+
+    /// The Catalan, French and Italian prefix: the elision filter runs *before*
+    /// lowercasing (its article set is compared case-insensitively), then the
+    /// stop words and the exclusion marker.
+    fn elision_prelude<I, S>(&self, text: &str, articles: I) -> Vec<Token>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = ElisionFilter::new(articles).filter(tokens);
+        let tokens = LowerCaseFilter::new().filter(tokens);
+        let tokens = self.stop_filter(tokens);
+        self.mark_exclusions(tokens)
+    }
+
+    /// The Irish prefix: the hyphenation stop list runs before the elision
+    /// filter and the Irish lowercasing, then the ordinary stop list and the
+    /// exclusion marker. Lucene builds the hyphenation set case-insensitively,
+    /// so an upper-case `T` or `N` is dropped too.
+    fn irish_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = StopFilter::new_ignore_case(IRISH_HYPHENATIONS).filter(tokens);
+        let tokens = ElisionFilter::new(IRISH_ARTICLES).filter(tokens);
+        let tokens = IrishLowerCaseFilter::new().filter(tokens);
+        let tokens = self.stop_filter(tokens);
+        self.mark_exclusions(tokens)
+    }
+
+    /// The Turkish prefix: tokenize, the apostrophe filter, the Turkish
+    /// lowercasing, the stop words, then the exclusion marker.
+    fn turkish_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = ApostropheFilter::new().filter(tokens);
+        let tokens = TurkishLowerCaseFilter::new().filter(tokens);
+        let tokens = self.stop_filter(tokens);
+        self.mark_exclusions(tokens)
+    }
+
     /// Marks the stem exclusions as keywords, if any are configured.
     fn mark_exclusions(&self, tokens: Vec<Token>) -> Vec<Token> {
         if self.stem_exclusions.is_empty() {
@@ -280,6 +417,116 @@ pub fn telugu_stopwords() -> Vec<String> {
 /// The default Greek stop words.
 pub fn greek_stopwords() -> Vec<String> {
     parse_wordlist(GREEK_STOPWORDS)
+}
+
+/// The default Armenian stop words.
+pub fn armenian_stopwords() -> Vec<String> {
+    parse_wordlist(ARMENIAN_STOPWORDS)
+}
+
+/// The default Basque stop words.
+pub fn basque_stopwords() -> Vec<String> {
+    parse_wordlist(BASQUE_STOPWORDS)
+}
+
+/// The default Catalan stop words.
+pub fn catalan_stopwords() -> Vec<String> {
+    parse_wordlist(CATALAN_STOPWORDS)
+}
+
+/// The default Danish stop words.
+pub fn danish_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(DANISH_STOPWORDS)
+}
+
+/// The default Dutch stop words.
+pub fn dutch_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(DUTCH_STOPWORDS)
+}
+
+/// The default Estonian stop words.
+pub fn estonian_stopwords() -> Vec<String> {
+    parse_wordlist(ESTONIAN_STOPWORDS)
+}
+
+/// The default Finnish stop words.
+pub fn finnish_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(FINNISH_STOPWORDS)
+}
+
+/// The default French stop words.
+pub fn french_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(FRENCH_STOPWORDS)
+}
+
+/// The default German stop words.
+pub fn german_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(GERMAN_STOPWORDS)
+}
+
+/// The default Hungarian stop words.
+pub fn hungarian_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(HUNGARIAN_STOPWORDS)
+}
+
+/// The default Irish stop words.
+pub fn irish_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(IRISH_STOPWORDS)
+}
+
+/// The default Italian stop words.
+pub fn italian_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(ITALIAN_STOPWORDS)
+}
+
+/// The default Lithuanian stop words.
+pub fn lithuanian_stopwords() -> Vec<String> {
+    parse_wordlist(LITHUANIAN_STOPWORDS)
+}
+
+/// The default Nepali stop words.
+pub fn nepali_stopwords() -> Vec<String> {
+    parse_wordlist(NEPALI_STOPWORDS)
+}
+
+/// The default Norwegian stop words.
+pub fn norwegian_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(NORWEGIAN_STOPWORDS)
+}
+
+/// The default Romanian stop words.
+pub fn romanian_stopwords() -> Vec<String> {
+    parse_wordlist(ROMANIAN_STOPWORDS)
+}
+
+/// The default Russian stop words.
+pub fn russian_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(RUSSIAN_STOPWORDS)
+}
+
+/// The default Serbian stop words.
+pub fn serbian_stopwords() -> Vec<String> {
+    parse_wordlist(SERBIAN_STOPWORDS)
+}
+
+/// The default Spanish stop words.
+pub fn spanish_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(SPANISH_STOPWORDS)
+}
+
+/// The default Swedish stop words.
+pub fn swedish_stopwords() -> Vec<String> {
+    parse_snowball_wordlist(SWEDISH_STOPWORDS)
+}
+
+/// The default Tamil stop words.
+pub fn tamil_stopwords() -> Vec<String> {
+    parse_wordlist(TAMIL_STOPWORDS)
+}
+
+/// The default Turkish stop words.
+pub fn turkish_stopwords() -> Vec<String> {
+    parse_wordlist(TURKISH_STOPWORDS)
 }
 
 /// The Arabic analyzer, Lucene's `ArabicAnalyzer`.
@@ -1141,12 +1388,201 @@ impl Analyzer for GreekAnalyzer {
     }
 }
 
+/// Declares a language analyzer carrying Lucene's three constructors.
+///
+/// The `$body` is the tail of `analyze`, run over a `tokens` binding the caller
+/// is expected to set up from one of the [`LanguageState`] preludes; the state
+/// and the input text are bound to the closure's two parameters so the macro
+/// stays hygienic.
+macro_rules! language_analyzer {
+    ($(#[$meta:meta])* $name:ident, $stopwords:expr, |$this:ident, $text:ident| $body:block) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug)]
+        pub struct $name {
+            state: LanguageState,
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                $name::new()
+            }
+        }
+
+        impl $name {
+            /// Creates an analyzer using the default stop words.
+            pub fn new() -> Self {
+                $name {
+                    state: LanguageState::new($stopwords),
+                }
+            }
+
+            /// Creates an analyzer removing `stopwords`.
+            pub fn with_stopwords<I, S>(stopwords: I) -> Self
+            where
+                I: IntoIterator<Item = S>,
+                S: Into<String>,
+            {
+                $name {
+                    state: LanguageState::with_stopwords(stopwords),
+                }
+            }
+
+            /// Creates an analyzer removing `stopwords` and sparing
+            /// `exclusions` from stemming.
+            pub fn with_stopwords_and_exclusions<I, S, J, T>(stopwords: I, exclusions: J) -> Self
+            where
+                I: IntoIterator<Item = S>,
+                S: Into<String>,
+                J: IntoIterator<Item = T>,
+                T: Into<String>,
+            {
+                $name {
+                    state: LanguageState::with_stopwords_and_exclusions(stopwords, exclusions),
+                }
+            }
+        }
+
+        impl Analyzer for $name {
+            fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+                let $this = self;
+                let $text = text;
+                $body
+            }
+
+            fn clone_box(&self) -> Box<dyn Analyzer> {
+                Box::new(self.clone())
+            }
+        }
+    };
+}
+
+language_analyzer!(ArmenianAnalyzer, ARMENIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::armenian::ArmenianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(BasqueAnalyzer, BASQUE_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::basque::BasqueStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(CatalanAnalyzer, CATALAN_STOPWORDS, |this, text| {
+    let tokens = this.state.elision_prelude(text, CATALAN_ARTICLES);
+    SnowballStemFilter::new(snowball_gen::catalan::CatalanStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(DanishAnalyzer, DANISH_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::danish::DanishStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(DutchAnalyzer, DUTCH_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::dutch::DutchStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(EstonianAnalyzer, ESTONIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::estonian::EstonianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(FinnishAnalyzer, FINNISH_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::finnish::FinnishStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(FrenchAnalyzer, FRENCH_STOPWORDS, |this, text| {
+    let tokens = this.state.elision_prelude(text, FRENCH_ARTICLES);
+    FrenchLightStemFilter::new().filter(tokens)
+});
+
+language_analyzer!(GermanAnalyzer, GERMAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    let tokens = GermanNormalizationFilter::new().filter(tokens);
+    GermanLightStemFilter::new().filter(tokens)
+});
+
+language_analyzer!(HungarianAnalyzer, HUNGARIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::hungarian::HungarianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(IrishAnalyzer, IRISH_STOPWORDS, |this, text| {
+    let tokens = this.state.irish_prelude(text);
+    SnowballStemFilter::new(snowball_gen::irish::IrishStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(ItalianAnalyzer, ITALIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.elision_prelude(text, ITALIAN_ARTICLES);
+    ItalianLightStemFilter::new().filter(tokens)
+});
+
+language_analyzer!(LithuanianAnalyzer, LITHUANIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::lithuanian::LithuanianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(NepaliAnalyzer, NEPALI_STOPWORDS, |this, text| {
+    let tokens = this.state.digit_indic_prelude(text);
+    SnowballStemFilter::new(snowball_gen::nepali::NepaliStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(NorwegianAnalyzer, NORWEGIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::norwegian::NorwegianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(RomanianAnalyzer, ROMANIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.romanian_prelude(text);
+    SnowballStemFilter::new(snowball_gen::romanian::RomanianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(RussianAnalyzer, RUSSIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::russian::RussianStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(SerbianAnalyzer, SERBIAN_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    let tokens = SnowballStemFilter::new(snowball_gen::serbian_snowball::SerbianStemmer::stem_str)
+        .filter(tokens);
+    SerbianNormalizationFilter::new().filter(tokens)
+});
+
+language_analyzer!(SpanishAnalyzer, SPANISH_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SpanishLightStemFilter::new().filter(tokens)
+});
+
+language_analyzer!(SwedishAnalyzer, SWEDISH_STOPWORDS, |this, text| {
+    let tokens = this.state.snowball_prelude(text);
+    SnowballStemFilter::new(snowball_gen::swedish::SwedishStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(TamilAnalyzer, TAMIL_STOPWORDS, |this, text| {
+    let tokens = this.state.digit_indic_prelude(text);
+    SnowballStemFilter::new(snowball_gen::tamil::TamilStemmer::stem_str).filter(tokens)
+});
+
+language_analyzer!(TurkishAnalyzer, TURKISH_STOPWORDS, |this, text| {
+    let tokens = this.state.turkish_prelude(text);
+    SnowballStemFilter::new(snowball_gen::turkish::TurkishStemmer::stem_str).filter(tokens)
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::light_stemmers::{
+        FrenchLightStemmer, GermanLightStemmer, ItalianLightStemmer, SpanishLightStemmer,
+    };
 
     fn terms(analyzer: &dyn Analyzer, text: &str) -> Vec<String> {
         analyzer.terms("f", text)
+    }
+
+    /// Wraps a term in a single [`Token`], for feeding a filter directly.
+    fn term_token(term: &str) -> Token {
+        Token::new(term.to_string(), 0, 0, term.len())
     }
 
     #[test]
@@ -1361,5 +1797,271 @@ mod tests {
             ["shkolle"],
         );
         assert_eq!(terms(&analyzer, "shkolle"), ["shkolle"]);
+    }
+
+    /// Reads one of the stride-sampled reference corpora.
+    fn corpus(language: &str) -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/snowball/");
+        std::fs::read_to_string(format!("{path}{language}/voc.txt")).expect("reference corpus")
+    }
+
+    /// The line's single lowercased token, if the tokenizer neither splits the
+    /// word nor strips anything from it.
+    ///
+    /// The reference corpora are raw word lists, one word per line, and the
+    /// `output.txt` beside them is the stem of that *whole line*. That is only
+    /// the analyzer's own input when the tokenizer leaves the line intact, so
+    /// every comparison below is limited to those lines.
+    fn intact_token(word: &str) -> Option<String> {
+        let tokens = LowerCaseFilter::new().filter(StandardAnalyzer::new().tokenize(word));
+        match tokens
+            .into_iter()
+            .map(|token| token.term)
+            .collect::<Vec<_>>()
+        {
+            single if single.len() == 1 && single[0] == word => Some(single[0].clone()),
+            _ => None,
+        }
+    }
+
+    /// Checks a plain `snowball_prelude` analyzer against the reference corpus:
+    /// for every word the tokenizer leaves intact, the analyzer must produce
+    /// exactly the stem Lucene's own Java produced for it (`output.txt`).
+    fn check_plain_snowball(language: &str, analyzer: &dyn Analyzer) {
+        let voc = corpus(language);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/snowball/");
+        let out = std::fs::read_to_string(format!("{path}{language}/output.txt")).unwrap();
+        let mut checked = 0usize;
+        for (word, expected) in voc.lines().zip(out.lines()) {
+            if intact_token(word).is_none() {
+                continue;
+            }
+            let analyzed = analyzer.terms("f", word);
+            // A stop word analyzes to nothing and is skipped.
+            if analyzed.is_empty() {
+                continue;
+            }
+            assert_eq!(analyzed, [expected], "{language}: {word}");
+            checked += 1;
+        }
+        assert!(checked > 100, "{language}: only {checked} words checked");
+    }
+
+    /// Checks an analyzer whose chain transforms the word before (or after)
+    /// stemming, using `expected` — the composition of that analyzer's own
+    /// filters, fed the intact word — as the oracle for the final term.
+    fn check_transformed(
+        language: &str,
+        analyzer: &dyn Analyzer,
+        expected: impl Fn(&str) -> String,
+    ) {
+        let voc = corpus(language);
+        let mut checked = 0usize;
+        for word in voc.lines() {
+            if intact_token(word).is_none() {
+                continue;
+            }
+            let analyzed = analyzer.terms("f", word);
+            if analyzed.is_empty() {
+                continue;
+            }
+            assert_eq!(analyzed, [expected(word)], "{language}: {word}");
+            checked += 1;
+        }
+        assert!(checked > 100, "{language}: only {checked} words checked");
+    }
+
+    #[test]
+    fn armenian_analyzer_matches_lucene() {
+        check_plain_snowball("armenian", &ArmenianAnalyzer::new());
+    }
+
+    #[test]
+    fn basque_analyzer_matches_lucene() {
+        check_plain_snowball("basque", &BasqueAnalyzer::new());
+    }
+
+    #[test]
+    fn danish_analyzer_matches_lucene() {
+        check_plain_snowball("danish", &DanishAnalyzer::new());
+    }
+
+    #[test]
+    fn dutch_analyzer_matches_lucene() {
+        check_plain_snowball("dutch", &DutchAnalyzer::new());
+    }
+
+    #[test]
+    fn estonian_analyzer_matches_lucene() {
+        check_plain_snowball("estonian", &EstonianAnalyzer::new());
+    }
+
+    #[test]
+    fn finnish_analyzer_matches_lucene() {
+        check_plain_snowball("finnish", &FinnishAnalyzer::new());
+    }
+
+    #[test]
+    fn hungarian_analyzer_matches_lucene() {
+        check_plain_snowball("hungarian", &HungarianAnalyzer::new());
+    }
+
+    #[test]
+    fn lithuanian_analyzer_matches_lucene() {
+        check_plain_snowball("lithuanian", &LithuanianAnalyzer::new());
+    }
+
+    #[test]
+    fn norwegian_analyzer_matches_lucene() {
+        check_plain_snowball("norwegian", &NorwegianAnalyzer::new());
+    }
+
+    #[test]
+    fn russian_analyzer_matches_lucene() {
+        check_plain_snowball("russian", &RussianAnalyzer::new());
+    }
+
+    #[test]
+    fn swedish_analyzer_matches_lucene() {
+        check_plain_snowball("swedish", &SwedishAnalyzer::new());
+    }
+
+    #[test]
+    fn catalan_analyzer_matches_lucene() {
+        check_transformed("catalan", &CatalanAnalyzer::new(), |word| {
+            let elided = ElisionFilter::new(CATALAN_ARTICLES).filter(vec![term_token(word)]);
+            snowball_gen::catalan::CatalanStemmer::stem_str(&elided[0].term)
+        });
+        // The elision filter strips a leading article before the apostrophe.
+        assert_eq!(terms(&CatalanAnalyzer::new(), "l'home"), ["hom"]);
+        assert_eq!(terms(&CatalanAnalyzer::new(), "d'ara"), ["ar"]);
+    }
+
+    #[test]
+    fn irish_analyzer_matches_lucene() {
+        check_transformed("irish", &IrishAnalyzer::new(), |word| {
+            snowball_gen::irish::IrishStemmer::stem_str(word)
+        });
+        // The hyphenation stop list drops a standalone h/n/t, so the `t` of a
+        // `t-` prefix disappears and only the stem survives.
+        assert_eq!(terms(&IrishAnalyzer::new(), "T-athair"), ["athair"]);
+        assert_eq!(terms(&IrishAnalyzer::new(), "a n-aois"), ["aois"]);
+        // A lenited consonant is stemmed, not folded by the lowercasing.
+        assert_eq!(terms(&IrishAnalyzer::new(), "bhean"), ["bean"]);
+    }
+
+    #[test]
+    fn french_analyzer_matches_lucene() {
+        check_transformed("french", &FrenchAnalyzer::new(), |word| {
+            let elided = ElisionFilter::new(FRENCH_ARTICLES).filter(vec![term_token(word)]);
+            FrenchLightStemmer::stem_str(&elided[0].term)
+        });
+        assert_eq!(terms(&FrenchAnalyzer::new(), "l'avion"), ["avion"]);
+        assert_eq!(terms(&FrenchAnalyzer::new(), "d'autres"), ["autr"]);
+        assert_eq!(terms(&FrenchAnalyzer::new(), "chevaux"), ["cheval"]);
+    }
+
+    #[test]
+    fn italian_analyzer_matches_lucene() {
+        check_transformed("italian", &ItalianAnalyzer::new(), |word| {
+            let elided = ElisionFilter::new(ITALIAN_ARTICLES).filter(vec![term_token(word)]);
+            ItalianLightStemmer::stem_str(&elided[0].term)
+        });
+        assert_eq!(terms(&ItalianAnalyzer::new(), "l'arte"), ["arte"]);
+        assert_eq!(terms(&ItalianAnalyzer::new(), "dall'italia"), ["ital"]);
+    }
+
+    #[test]
+    fn spanish_analyzer_matches_lucene() {
+        check_transformed("spanish", &SpanishAnalyzer::new(), |word| {
+            SpanishLightStemmer::stem_str(word)
+        });
+        // `los` is a stop word and goes; the plural is stemmed.
+        assert_eq!(terms(&SpanishAnalyzer::new(), "los perros"), ["perr"]);
+    }
+
+    #[test]
+    fn german_analyzer_matches_lucene() {
+        // The chain normalizes German spelling before the light stemmer, so the
+        // expected term is that composition rather than the stemmer alone.
+        check_transformed("german", &GermanAnalyzer::new(), |word| {
+            let normalized = GermanNormalizationFilter::new().filter(vec![term_token(word)]);
+            GermanLightStemmer::stem_str(&normalized[0].term)
+        });
+        assert_eq!(terms(&GermanAnalyzer::new(), "Stra\u{df}e"), ["strass"]);
+        assert_eq!(terms(&GermanAnalyzer::new(), "M\u{fc}tter"), ["mutt"]);
+        assert_eq!(terms(&GermanAnalyzer::new(), "H\u{e4}user"), ["haus"]);
+    }
+
+    #[test]
+    fn romanian_analyzer_matches_lucene() {
+        // The Romanian normalizer folds the cedilla forms before stemming.
+        check_transformed("romanian", &RomanianAnalyzer::new(), |word| {
+            let normalized = RomanianNormalizationFilter::new().filter(vec![term_token(word)]);
+            snowball_gen::romanian::RomanianStemmer::stem_str(&normalized[0].term)
+        });
+        assert_eq!(
+            terms(&RomanianAnalyzer::new(), "\u{15f}coal\u{103}"),
+            ["\u{219}coal"]
+        );
+        assert_eq!(terms(&RomanianAnalyzer::new(), "copiii"), ["copii"]);
+    }
+
+    #[test]
+    fn serbian_analyzer_matches_lucene() {
+        // Serbian stems first and normalizes the *stem* afterwards.
+        check_transformed("serbian", &SerbianAnalyzer::new(), |word| {
+            let stem = snowball_gen::serbian_snowball::SerbianStemmer::stem_str(word);
+            let normalized = SerbianNormalizationFilter::new().filter(vec![term_token(&stem)]);
+            normalized[0].term.clone()
+        });
+    }
+
+    #[test]
+    fn turkish_analyzer_matches_lucene() {
+        check_transformed("turkish", &TurkishAnalyzer::new(), |word| {
+            let cut = ApostropheFilter::new().filter(vec![term_token(word)]);
+            let lowered = TurkishLowerCaseFilter::new().filter(cut);
+            snowball_gen::turkish::TurkishStemmer::stem_str(&lowered[0].term)
+        });
+        // The Turkish lowercasing turns a dotless `I` into `\u{131}` before the
+        // stemmer sees the word.
+        assert_eq!(terms(&TurkishAnalyzer::new(), "ISPARTA"), ["ispar"]);
+        // The apostrophe filter cuts a proper-noun suffix off at the apostrophe.
+        assert_eq!(terms(&TurkishAnalyzer::new(), "Ankara'da"), ["ankar"]);
+        assert_eq!(terms(&TurkishAnalyzer::new(), "kitaplar"), ["kitap"]);
+    }
+
+    #[test]
+    fn nepali_analyzer_matches_lucene() {
+        check_transformed("nepali", &NepaliAnalyzer::new(), |word| {
+            let folded = DecimalDigitFilter::new().filter(vec![term_token(word)]);
+            let normalized = IndicNormalizationFilter::new().filter(folded);
+            snowball_gen::nepali::NepaliStemmer::stem_str(&normalized[0].term)
+        });
+        assert_eq!(
+            terms(&NepaliAnalyzer::new(), "\u{92a}\u{93e}\u{928}\u{940}"),
+            ["\u{92a}\u{93e}\u{928}\u{940}"]
+        );
+    }
+
+    #[test]
+    fn tamil_analyzer_matches_lucene() {
+        check_transformed("tamil", &TamilAnalyzer::new(), |word| {
+            let folded = DecimalDigitFilter::new().filter(vec![term_token(word)]);
+            let normalized = IndicNormalizationFilter::new().filter(folded);
+            snowball_gen::tamil::TamilStemmer::stem_str(&normalized[0].term)
+        });
+        assert_eq!(
+            terms(&TamilAnalyzer::new(), "\u{bae}\u{bb0}\u{bae}\u{bcd}"),
+            ["\u{bae}\u{bb0}\u{bae}"]
+        );
+    }
+
+    #[test]
+    fn new_analyzers_drop_their_default_stop_words() {
+        assert!(terms(&ArmenianAnalyzer::new(), "որ").is_empty());
+        assert!(terms(&BasqueAnalyzer::new(), "eta").is_empty());
+        assert!(terms(&DanishAnalyzer::new(), "og").is_empty());
     }
 }

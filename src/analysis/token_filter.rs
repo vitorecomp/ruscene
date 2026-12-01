@@ -71,6 +71,22 @@ impl StopFilter {
         }
     }
 
+    /// Creates a filter removing `words`, comparing case-insensitively — as
+    /// Lucene's `StopFilter` does whenever its `CharArraySet` was built with
+    /// `ignoreCase`.
+    pub fn new_ignore_case<I, S>(words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        StopFilter {
+            words: words
+                .into_iter()
+                .map(|word| word.into().to_lowercase())
+                .collect(),
+        }
+    }
+
     /// The standard English stop word set, matching Lucene's `StopAnalyzer`.
     pub fn english() -> Self {
         const ENGLISH: [&str; 33] = [
@@ -607,16 +623,21 @@ impl TokenFilter for TrimFilter {
 /// Strips a leading article before an apostrophe, as in French elision.
 ///
 /// Lucene's `ElisionFilter`: `"l'avion"` becomes `"avion"` when `l` is in the
-/// article set. The default set is Lucene's French one.
+/// article set. As in Lucene the apostrophe may be `'` or `’`, the article
+/// lookup ignores case (every Lucene article set is built with `ignoreCase`),
+/// the term may end up empty (`"l'"`), and the offsets keep covering the whole
+/// original word — Lucene rewrites only the term attribute here.
 #[derive(Clone, Debug)]
 pub struct ElisionFilter {
     articles: BTreeSet<String>,
-    delimiter: char,
+    delimiters: Vec<char>,
 }
 
 impl Default for ElisionFilter {
     fn default() -> Self {
-        ElisionFilter::new(["l", "d", "j", "qu", "n", "m", "t", "s", "c"])
+        ElisionFilter::new([
+            "l", "m", "t", "qu", "n", "s", "j", "d", "c", "jusqu", "quoiqu", "lorsqu", "puisqu",
+        ])
     }
 }
 
@@ -628,15 +649,23 @@ impl ElisionFilter {
         S: Into<String>,
     {
         ElisionFilter {
-            articles: articles.into_iter().map(Into::into).collect(),
-            delimiter: '\'',
+            articles: articles
+                .into_iter()
+                .map(|a| a.into().to_lowercase())
+                .collect(),
+            delimiters: vec!['\'', '\u{2019}'],
         }
     }
 
-    /// Sets the character that separates the article from the word.
+    /// Restricts the filter to a single apostrophe character.
     pub fn with_delimiter(mut self, delimiter: char) -> Self {
-        self.delimiter = delimiter;
+        self.delimiters = vec![delimiter];
         self
+    }
+
+    /// Whether `article` would be stripped.
+    pub fn is_article(&self, article: &str) -> bool {
+        self.articles.contains(&article.to_lowercase())
     }
 }
 
@@ -644,21 +673,19 @@ impl TokenFilter for ElisionFilter {
     fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
         tokens
             .into_iter()
-            .map(|token| {
-                let Some((prefix, rest)) = token.term.split_once(self.delimiter) else {
+            .map(|mut token| {
+                let Some((index, delimiter)) = token
+                    .term
+                    .char_indices()
+                    .find(|(_, c)| self.delimiters.contains(c))
+                else {
                     return token;
                 };
-                if !self.articles.contains(prefix) || rest.is_empty() {
+                if !self.is_article(&token.term[..index]) {
                     return token;
                 }
-                let removed = prefix.len() + self.delimiter.len_utf8();
-                Token {
-                    term: rest.to_string(),
-                    position: token.position,
-                    start_offset: token.start_offset + removed,
-                    end_offset: token.end_offset,
-                    ..Token::default()
-                }
+                token.term = token.term[index + delimiter.len_utf8()..].to_string();
+                token
             })
             .collect()
     }
@@ -1663,6 +1690,50 @@ impl TokenFilter for GermanNormalizationFilter {
     }
 }
 
+/// Normalizes Romanian spelling, Lucene's `RomanianNormalizationFilter`.
+///
+/// The cedilla forms of `ș`/`ț` — U+015E, U+015F, U+0162, U+0163 — are folded
+/// to the preferred comma-below forms U+0218, U+0219, U+021A, U+021B. The
+/// length never changes, so the offsets are untouched.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RomanianNormalizationFilter;
+
+impl RomanianNormalizationFilter {
+    /// Creates a Romanian-normalizing filter.
+    pub const fn new() -> Self {
+        RomanianNormalizationFilter
+    }
+}
+
+impl TokenFilter for RomanianNormalizationFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if token
+                .term
+                .chars()
+                .any(|c| matches!(c, '\u{015e}' | '\u{015f}' | '\u{0162}' | '\u{0163}'))
+            {
+                token.term = token
+                    .term
+                    .chars()
+                    .map(|c| match c {
+                        '\u{015e}' => '\u{0218}',
+                        '\u{015f}' => '\u{0219}',
+                        '\u{0162}' => '\u{021a}',
+                        '\u{0163}' => '\u{021b}',
+                        other => other,
+                    })
+                    .collect();
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 /// Folds Scandinavian characters, Lucene's `ScandinavianFoldingFilter`.
 ///
 /// `å`, `ä`, `æ` fold to `a` (`Å`, `Ä`, `Æ` to `A`) and `ø`, `ö` fold to `o`
@@ -1983,6 +2054,105 @@ impl TokenFilter for IrishLowerCaseFilter {
                 output.extend(c.to_lowercase());
             }
             token.term = output;
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Lowercases Turkish token text, Lucene's `TurkishLowerCaseFilter`.
+///
+/// Turkish has two kinds of `i`: the dotted `i`/`İ` and the dotless `ı`/`I`.
+/// An `I` followed by U+0307 COMBINING DOT ABOVE (possibly with other combining
+/// marks in between) becomes `i` and the dot is removed; any other `I` becomes
+/// `ı`. Every other code point takes its simple lowercase, as Java's
+/// `Character.toLowerCase` gives it — notably `İ` (U+0130) becomes a plain `i`
+/// rather than the `i` + U+0307 a full case mapping would produce.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TurkishLowerCaseFilter;
+
+impl TurkishLowerCaseFilter {
+    /// Creates a Turkish-lowercasing filter.
+    pub const fn new() -> Self {
+        TurkishLowerCaseFilter
+    }
+}
+
+/// U+0307 COMBINING DOT ABOVE, the mark Turkish treats as an integral part of
+/// a dotted `i`.
+const COMBINING_DOT_ABOVE: char = '\u{0307}';
+
+/// Whether `c` is a Unicode non-spacing mark.
+///
+/// Rust's standard library exposes no general-category data, so this covers the
+/// combining-mark blocks a word can actually contain; U+0307, the mark this
+/// filter acts on, is in the first of them.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}')
+}
+
+/// Whether a combining dot above follows `chars[start..]`, skipping over any
+/// other non-spacing marks, as Lucene's `isBeforeDot`.
+fn is_before_dot(chars: &[char], start: usize) -> bool {
+    for &c in &chars[start.min(chars.len())..] {
+        if !is_combining_mark(c) {
+            return false;
+        }
+        if c == COMBINING_DOT_ABOVE {
+            return true;
+        }
+    }
+    false
+}
+
+/// The simple lowercase of `code_point`, which is what Java's
+/// `Character.toLowerCase(int)` returns.
+fn simple_lowercase(code_point: char) -> char {
+    if code_point == '\u{0130}' {
+        return 'i';
+    }
+    code_point.to_lowercase().next().unwrap_or(code_point)
+}
+
+impl TokenFilter for TurkishLowerCaseFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let mut chars: Vec<char> = token.term.chars().collect();
+            let mut index = 0;
+            // Set when the current position follows an `I`, so the combining
+            // dot above that makes it a dotted `i` is handled here.
+            let mut after_i = false;
+            while index < chars.len() {
+                let c = chars[index];
+                after_i = c == 'I' || (after_i && is_combining_mark(c));
+                if after_i {
+                    if c == COMBINING_DOT_ABOVE {
+                        // Mirrors composed lowercasing: drop the dot entirely.
+                        chars.remove(index);
+                        continue;
+                    }
+                    if c == 'I' {
+                        if is_before_dot(&chars, index + 1) {
+                            chars[index] = 'i';
+                        } else {
+                            chars[index] = '\u{0131}';
+                            after_i = false;
+                        }
+                        index += 1;
+                        continue;
+                    }
+                }
+                chars[index] = simple_lowercase(c);
+                index += 1;
+            }
+            token.term = chars.into_iter().collect();
         }
         tokens
     }
@@ -3415,7 +3585,31 @@ mod tests {
         let tokens = filter.filter(vec![token("l'avion", 0), token("lune", 1)]);
         let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["avion", "lune"]);
-        assert_eq!(tokens[0].start_offset, 2);
+
+        // Lucene rewrites only the term: the offsets still cover the article.
+        let tokens = filter.filter(vec![Token::new("l'avion".to_string(), 0, 10, 17)]);
+        assert_eq!(tokens[0].term, "avion");
+        assert_eq!((tokens[0].start_offset, tokens[0].end_offset), (10, 17));
+
+        // The article comparison ignores case, `’` counts as an apostrophe, the
+        // default set holds Lucene's French elisions only, and a term that is
+        // nothing but an article plus an apostrophe becomes empty.
+        let tokens = filter.filter(vec![
+            token("L'École", 0),
+            token("L\u{2019}école", 1),
+            token("un'ami", 2),
+            token("l'", 3),
+        ]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["École", "école", "un'ami", ""]);
+        assert!(filter.is_article("JUSQU"));
+        assert!(filter.is_article("quoiqu"));
+        assert!(!filter.is_article("un"));
+
+        // Catalan, Italian and Irish use their own article sets.
+        let catalan = ElisionFilter::new(["d", "l", "m", "n", "s", "t"]);
+        assert!(catalan.is_article("l"));
+        assert!(!catalan.is_article("qu"));
     }
 
     #[test]

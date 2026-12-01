@@ -3,8 +3,9 @@
 //! The full analyzer applies Unicode text segmentation, lowercasing and a stop
 //! word filter. This port's implementation is deliberately simple but
 //! compatible in spirit: text is split into runs of alphanumeric characters and
-//! lowercased. Positions advance by one per token and character offsets are
-//! preserved.
+//! lowercased, with an apostrophe kept inside a word when it falls between two
+//! alphanumeric characters. Positions advance by one per token and character
+//! offsets are preserved.
 
 use super::tokenizer::Token;
 
@@ -21,20 +22,33 @@ impl StandardAnalyzer {
     /// Splits `text` into lowercased alphanumeric tokens.
     ///
     /// Runs of `char::is_alphanumeric` characters become tokens; everything
-    /// else separates them.
+    /// else separates them. An apostrophe (`'` or `’`) is part of the run when
+    /// it sits between two alphanumeric characters, so `l'avion`, `don't` and
+    /// `aujourd’hui` stay whole — Lucene's `StandardTokenizer` does the same,
+    /// and the elision filters of the Romance analyzers depend on it.
     pub fn tokenize(&self, text: &str) -> Vec<Token> {
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
         let mut tokens = Vec::new();
         let mut position = 0i32;
         let mut start: Option<usize> = None;
+        let mut previous_was_alphanumeric = false;
 
-        for (offset, ch) in text.char_indices() {
-            if ch.is_alphanumeric() {
+        for (index, &(offset, ch)) in chars.iter().enumerate() {
+            let is_word = ch.is_alphanumeric()
+                || (matches!(ch, '\'' | '\u{2019}')
+                    && previous_was_alphanumeric
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|&(_, next)| next.is_alphanumeric()));
+            if is_word {
                 if start.is_none() {
                     start = Some(offset);
                 }
+                previous_was_alphanumeric = ch.is_alphanumeric();
             } else if let Some(begin) = start.take() {
                 tokens.push(make_token(text, begin, offset, position));
                 position += 1;
+                previous_was_alphanumeric = false;
             }
         }
         if let Some(begin) = start {
@@ -68,6 +82,23 @@ mod tests {
 
         let positions: Vec<i32> = tokens.iter().map(|token| token.position).collect();
         assert_eq!(positions, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn keeps_an_apostrophe_inside_a_word() {
+        let analyzer = StandardAnalyzer::new();
+        let terms = |text: &str| -> Vec<String> {
+            analyzer
+                .tokenize(text)
+                .into_iter()
+                .map(|token| token.term)
+                .collect()
+        };
+        assert_eq!(terms("l'avion"), ["l'avion"]);
+        assert_eq!(terms("aujourd\u{2019}hui"), ["aujourd\u{2019}hui"]);
+        assert_eq!(terms("don't stop"), ["don't", "stop"]);
+        // A leading or trailing apostrophe is still a separator.
+        assert_eq!(terms("'quoted'"), ["quoted"]);
     }
 
     #[test]

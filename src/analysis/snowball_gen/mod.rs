@@ -58,6 +58,59 @@ pub mod tamil;
 pub mod turkish;
 pub mod yiddish;
 
+use std::fmt;
+
+use super::token_filter::TokenFilter;
+use super::tokenizer::Token;
+
+/// Stems every token with one of the generated Snowball stemmers, Lucene's
+/// `SnowballFilter`.
+///
+/// The stemmer is identified by its `stem_str` handle rather than by a boxed
+/// instance, since each generated stemmer keeps its whole mutable state inside
+/// the call and needs no setup between tokens:
+///
+/// ```
+/// use ruscene::analysis::snowball_gen::{SnowballStemFilter, armenian::ArmenianStemmer};
+///
+/// let filter = SnowballStemFilter::new(ArmenianStemmer::stem_str);
+/// ```
+///
+/// Tokens marked as [keywords](Token::keyword) are left unchanged, as Lucene's
+/// `SetKeywordMarkerFilter` intends.
+#[derive(Clone, Copy)]
+pub struct SnowballStemFilter {
+    stem: fn(&str) -> String,
+}
+
+impl fmt::Debug for SnowballStemFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnowballStemFilter").finish_non_exhaustive()
+    }
+}
+
+impl SnowballStemFilter {
+    /// Creates a stemming filter over `stem`.
+    pub const fn new(stem: fn(&str) -> String) -> Self {
+        SnowballStemFilter { stem }
+    }
+}
+
+impl TokenFilter for SnowballStemFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if !token.keyword {
+                token.term = (self.stem)(&token.term);
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 /// One entry of a Snowball `Among` table, Lucene's
 /// `org.tartarus.snowball.Among`.
 ///

@@ -58,12 +58,21 @@ pub use hyphenation::{
 pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use indonesian::{IndonesianStemFilter, IndonesianStemmer};
 pub use languages::{
-    AlbanianAnalyzer, ArabicAnalyzer, BengaliAnalyzer, BulgarianAnalyzer, CzechAnalyzer,
-    GalicianAnalyzer, GreekAnalyzer, HindiAnalyzer, IndonesianAnalyzer, LatvianAnalyzer,
-    PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer, TeluguAnalyzer, albanian_stopwords,
-    arabic_stopwords, bengali_stopwords, bulgarian_stopwords, czech_stopwords, galician_stopwords,
-    greek_stopwords, hindi_stopwords, indonesian_stopwords, latvian_stopwords, persian_stopwords,
-    portuguese_stopwords, sorani_stopwords, telugu_stopwords,
+    AlbanianAnalyzer, ArabicAnalyzer, ArmenianAnalyzer, BasqueAnalyzer, BengaliAnalyzer,
+    BulgarianAnalyzer, CatalanAnalyzer, CzechAnalyzer, DanishAnalyzer, DutchAnalyzer,
+    EstonianAnalyzer, FinnishAnalyzer, FrenchAnalyzer, GalicianAnalyzer, GermanAnalyzer,
+    GreekAnalyzer, HindiAnalyzer, HungarianAnalyzer, IndonesianAnalyzer, IrishAnalyzer,
+    ItalianAnalyzer, LatvianAnalyzer, LithuanianAnalyzer, NepaliAnalyzer, NorwegianAnalyzer,
+    PersianAnalyzer, PortugueseAnalyzer, RomanianAnalyzer, RussianAnalyzer, SerbianAnalyzer,
+    SoraniAnalyzer, SpanishAnalyzer, SwedishAnalyzer, TamilAnalyzer, TeluguAnalyzer,
+    TurkishAnalyzer, albanian_stopwords, arabic_stopwords, armenian_stopwords, basque_stopwords,
+    bengali_stopwords, bulgarian_stopwords, catalan_stopwords, czech_stopwords, danish_stopwords,
+    dutch_stopwords, estonian_stopwords, finnish_stopwords, french_stopwords, galician_stopwords,
+    german_stopwords, greek_stopwords, hindi_stopwords, hungarian_stopwords, indonesian_stopwords,
+    irish_stopwords, italian_stopwords, latvian_stopwords, lithuanian_stopwords, nepali_stopwords,
+    norwegian_stopwords, persian_stopwords, portuguese_stopwords, romanian_stopwords,
+    russian_stopwords, serbian_stopwords, sorani_stopwords, spanish_stopwords, swedish_stopwords,
+    tamil_stopwords, telugu_stopwords, turkish_stopwords,
 };
 pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
@@ -86,6 +95,7 @@ pub use rslp::{
     PortugueseStemFilter, PortugueseStemmer,
 };
 pub use serbian::SerbianNormalizationFilter;
+pub use snowball_gen::SnowballStemFilter;
 pub use standard_analyzer::StandardAnalyzer;
 pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,
@@ -102,12 +112,12 @@ pub use token_filter::{
     LimitTokenCountFilter, LimitTokenOffsetFilter, LimitTokenPositionFilter, LowerCaseFilter,
     NGramTokenFilter, NumericPayloadTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter,
     PayloadEncoder, PorterStemFilter, ProtectedTermFilter, RemoveDuplicatesTokenFilter,
-    ReverseStringFilter, SEP_LABEL, ScandinavianFoldingFilter, ScandinavianNormalizationFilter,
-    ScandinavianNormalizer, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
-    StemmerOverrideFilter, StemmerOverrideFilterBuilder, StemmerOverrideMap, StopFilter,
-    SynonymFilter, TokenFilter, TokenOffsetPayloadTokenFilter, TrimFilter, TruncateTokenFilter,
-    TypeAsPayloadTokenFilter, TypeAsSynonymFilter, TypeTokenFilter, UniqueTokenFilter,
-    UpperCaseFilter,
+    ReverseStringFilter, RomanianNormalizationFilter, SEP_LABEL, ScandinavianFoldingFilter,
+    ScandinavianNormalizationFilter, ScandinavianNormalizer, SetKeywordMarkerFilter, ShingleFilter,
+    SnowballFilter, StemmerOverrideFilter, StemmerOverrideFilterBuilder, StemmerOverrideMap,
+    StopFilter, SynonymFilter, TokenFilter, TokenOffsetPayloadTokenFilter, TrimFilter,
+    TruncateTokenFilter, TurkishLowerCaseFilter, TypeAsPayloadTokenFilter, TypeAsSynonymFilter,
+    TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
 };
 pub use token_filter::{
     decode_float_payload, decode_int_payload, encode_float_payload, encode_int_payload,
