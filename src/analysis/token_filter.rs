@@ -2197,6 +2197,141 @@ impl TokenFilter for DelimitedPayloadTokenFilter {
     }
 }
 
+/// A read-only map of stemmer overrides, Lucene's
+/// `StemmerOverrideFilter.StemmerOverrideMap`.
+///
+/// Lucene backs this with a `BYTE4` FST carrying byte-sequence outputs; this
+/// port uses an exact-key map instead. The two are observationally equivalent
+/// because Lucene's lookup walks every code point of the token and only accepts
+/// a final arc, i.e. an exact whole-token match.
+#[derive(Clone, Debug, Default)]
+pub struct StemmerOverrideMap {
+    entries: BTreeMap<String, String>,
+    ignore_case: bool,
+}
+
+impl StemmerOverrideMap {
+    /// Creates a map from already-normalized `(term, override)` entries.
+    pub fn new(entries: BTreeMap<String, String>, ignore_case: bool) -> Self {
+        StemmerOverrideMap {
+            entries,
+            ignore_case,
+        }
+    }
+
+    /// Whether lookups ignore case.
+    pub fn ignores_case(&self) -> bool {
+        self.ignore_case
+    }
+
+    /// The override for `term`, if the map has one.
+    pub fn get(&self, term: &str) -> Option<&str> {
+        if self.ignore_case {
+            let lower = lower_case_code_points(term);
+            self.entries.get(&lower).map(String::as_str)
+        } else {
+            self.entries.get(term).map(String::as_str)
+        }
+    }
+}
+
+/// Lowercases `text` one code point at a time, mirroring `Character.toLowerCase`.
+fn lower_case_code_points(text: &str) -> String {
+    text.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
+/// Builds a [`StemmerOverrideMap`], Lucene's `StemmerOverrideFilter.Builder`.
+#[derive(Clone, Debug, Default)]
+pub struct StemmerOverrideFilterBuilder {
+    entries: BTreeMap<String, String>,
+    ignore_case: bool,
+}
+
+impl StemmerOverrideFilterBuilder {
+    /// Creates a builder that respects case.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a builder that lowercases keys and lookups.
+    pub fn with_ignore_case(ignore_case: bool) -> Self {
+        StemmerOverrideFilterBuilder {
+            entries: BTreeMap::new(),
+            ignore_case,
+        }
+    }
+
+    /// Adds `input -> output`.
+    ///
+    /// Returns `false` when `input` was already added (the first wins), matching
+    /// Lucene's `BytesRefHash` behaviour.
+    pub fn add(&mut self, input: &str, output: &str) -> bool {
+        let key = if self.ignore_case {
+            lower_case_code_points(input)
+        } else {
+            input.to_string()
+        };
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(key, output.to_string());
+        true
+    }
+
+    /// Finishes the map.
+    pub fn build(self) -> StemmerOverrideMap {
+        StemmerOverrideMap {
+            entries: self.entries,
+            ignore_case: self.ignore_case,
+        }
+    }
+}
+
+/// Overrides a downstream keyword-aware stemmer with custom dictionary stems,
+/// Lucene's `StemmerOverrideFilter`.
+///
+/// A token whose term is in the dictionary is replaced by its override and
+/// marked as a [keyword](Token::keyword), so a later stemmer leaves it alone.
+/// Tokens already marked as keywords, and tokens absent from the dictionary, are
+/// untouched.
+#[derive(Clone, Debug)]
+pub struct StemmerOverrideFilter {
+    map: StemmerOverrideMap,
+}
+
+impl StemmerOverrideFilter {
+    /// Creates the filter over `map`.
+    pub fn new(map: StemmerOverrideMap) -> Self {
+        StemmerOverrideFilter { map }
+    }
+
+    /// The dictionary this filter consults.
+    pub fn map(&self) -> &StemmerOverrideMap {
+        &self.map
+    }
+}
+
+impl TokenFilter for StemmerOverrideFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if token.keyword {
+                continue;
+            }
+            if let Some(stem) = self.map.get(&token.term) {
+                token.term = stem.to_string();
+                token.keyword = true;
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2855,5 +2990,63 @@ mod tests {
             out[0].payload.as_ref().map(BytesRef::as_slice),
             Some(&7i32.to_le_bytes()[..])
         );
+    }
+
+    #[test]
+    fn stemmer_override_filter_replaces_and_keywords() {
+        let mut builder = StemmerOverrideFilterBuilder::new();
+        assert!(builder.add("running", "run-custom"));
+        assert!(!builder.add("running", "ignored"));
+        assert!(builder.add("ran", "run"));
+        let filter = StemmerOverrideFilter::new(builder.build());
+
+        let out = filter.filter(vec![
+            token("running", 0),
+            token("walking", 1),
+            token("ran", 2),
+        ]);
+        assert_eq!(out[0].term, "run-custom");
+        assert!(out[0].keyword);
+        assert_eq!(out[1].term, "walking");
+        assert!(!out[1].keyword);
+        assert_eq!(out[2].term, "run");
+        assert!(out[2].keyword);
+
+        // A token already marked as a keyword is not consulted.
+        let mut protected = token("running", 0);
+        protected.keyword = true;
+        let out = filter.filter(vec![protected]);
+        assert_eq!(out[0].term, "running");
+        assert!(out[0].keyword);
+
+        // An empty dictionary leaves every token untouched.
+        let empty = StemmerOverrideFilter::new(StemmerOverrideFilterBuilder::new().build());
+        let out = empty.filter(vec![token("running", 0)]);
+        assert_eq!(out[0].term, "running");
+        assert!(!out[0].keyword);
+    }
+
+    #[test]
+    fn stemmer_override_filter_ignores_case() {
+        let mut builder = StemmerOverrideFilterBuilder::with_ignore_case(true);
+        assert!(builder.add("Running", "run"));
+        let map = builder.build();
+        assert!(map.ignores_case());
+        assert_eq!(map.get("running"), Some("run"));
+        assert_eq!(map.get("RUNNING"), Some("run"));
+
+        let out = StemmerOverrideFilter::new(map).filter(vec![token("Running", 0)]);
+        assert_eq!(out[0].term, "run");
+        assert!(out[0].keyword);
+    }
+
+    #[test]
+    fn stemmer_override_then_snowball_keeps_the_override() {
+        let mut builder = StemmerOverrideFilterBuilder::new();
+        builder.add("running", "custom");
+        let overridden =
+            StemmerOverrideFilter::new(builder.build()).filter(vec![token("running", 0)]);
+        let stemmed = SnowballFilter::new().filter(overridden);
+        assert_eq!(stemmed[0].term, "custom");
     }
 }

@@ -31,7 +31,8 @@ pub use token_filter::{
     LowerCaseFilter, NGramTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter,
     PayloadEncoder, PorterStemFilter, ReverseStringFilter, ScandinavianFoldingFilter,
     ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
-    StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter,
+    StemmerOverrideFilter, StemmerOverrideFilterBuilder, StemmerOverrideMap, StopFilter,
+    SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter,
     UniqueTokenFilter, UpperCaseFilter,
 };
 pub use tokenizer::{
