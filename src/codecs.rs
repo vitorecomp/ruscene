@@ -18,6 +18,7 @@ pub mod postings;
 pub mod stored_fields;
 pub mod term_vectors;
 pub mod terms_dict;
+pub mod vector_index;
 pub mod vector_values;
 
 pub use codec::Codec;
@@ -41,6 +42,9 @@ pub use postings::{
 pub use term_vectors::{TERM_VECTORS_CODEC, TERM_VECTORS_VERSION, TermVector, TermVectorTerm};
 pub use terms_dict::{
     FieldTerms, TERMS_CODEC, TERMS_VERSION, TermsDictReader, TermsEnum, TermsFiles, TermsWriter,
+};
+pub use vector_index::{
+    FieldVectorGraph, VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION, VectorIndexNode, VectorIndexReader,
 };
 pub use vector_values::{
     FieldVectors, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorValuesFiles, VectorValuesReader,
