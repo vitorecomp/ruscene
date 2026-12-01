@@ -411,10 +411,15 @@ fn check_bits_per_value(bits_per_value: u32) -> Result<()> {
 /// `data` must hold a whole encoding — the blocks followed by the width's
 /// padding bytes. `get` for an index whose bytes fall past the end of `data`
 /// reads zeros, matching the padding Lucene appends.
+///
+/// [`with_offset`](DirectReader::with_offset) resolves a slice that begins
+/// before the encoding, the way Lucene's `getInstance(slice, bits, offset)`
+/// does for a block nested inside a larger file.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectReader<'a> {
     data: &'a [u8],
     bits_per_value: u32,
+    offset: usize,
 }
 
 impl<'a> DirectReader<'a> {
@@ -424,10 +429,20 @@ impl<'a> DirectReader<'a> {
     ///
     /// Returns [`Error::IllegalArgument`] for an unsupported width.
     pub fn new(data: &'a [u8], bits_per_value: u32) -> Result<Self> {
+        DirectReader::with_offset(data, bits_per_value, 0)
+    }
+
+    /// Creates a reader whose first value starts `offset` bytes into `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IllegalArgument`] for an unsupported width.
+    pub fn with_offset(data: &'a [u8], bits_per_value: u32, offset: usize) -> Result<Self> {
         check_bits_per_value(bits_per_value)?;
         Ok(DirectReader {
             data,
             bits_per_value,
+            offset,
         })
     }
 
@@ -477,7 +492,7 @@ impl<'a> DirectReader<'a> {
 
     /// Reads one byte, treating a position past the end as zero.
     fn byte(&self, offset: usize) -> u8 {
-        self.data.get(offset).copied().unwrap_or(0)
+        self.data.get(self.offset + offset).copied().unwrap_or(0)
     }
 
     /// Reads a little-endian `u16`, treating missing bytes as zero.
@@ -662,6 +677,22 @@ mod tests {
         // Finishing with the wrong number of values.
         let writer = DirectWriter::new(3, 8).unwrap();
         assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn direct_reader_honours_a_base_offset() {
+        let mut writer = DirectWriter::new(4, 12).unwrap();
+        for value in [5u64, 6, 7, 8] {
+            writer.add(value).unwrap();
+        }
+        let bytes = writer.finish().unwrap();
+        // Prefix the encoding so the reader has to skip a few bytes first.
+        let mut framed = vec![0xAB, 0xCD, 0xEF];
+        framed.extend_from_slice(&bytes);
+        let reader = DirectReader::with_offset(&framed, 12, 3).unwrap();
+        for (i, expected) in [5u64, 6, 7, 8].into_iter().enumerate() {
+            assert_eq!(reader.get(i as u64), expected);
+        }
     }
 
     #[test]
