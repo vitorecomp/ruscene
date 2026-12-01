@@ -36,6 +36,7 @@ pub use constants::Version;
 pub use group_vint::{MAX_LENGTH_PER_GROUP, read_group_vint, read_group_vints, write_group_vints};
 pub use hnsw::{HnswBuilder, HnswConfig, HnswGraph, HnswNode, search_level, search_level_filtered};
 pub use int_ref::{IntsRef, IntsRefBuilder};
+pub use packed::{DirectReader, DirectWriter};
 pub use priority_queue::BoundedPriorityQueue;
 pub use regex::Regex;
 pub use sparse_bitset::SparseFixedBitSet;
