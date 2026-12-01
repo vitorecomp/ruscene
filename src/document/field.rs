@@ -6,6 +6,9 @@
 //! [`Field::text`], [`Field::string`] and [`Field::stored`].
 
 use super::field_type::FieldType;
+use crate::error::Error;
+use crate::geo::xy_encoding_utils::encode as xy_encode;
+use crate::geo::{encode_latitude, encode_longitude};
 use crate::index::{DocValuesType, VectorEncoding, VectorSimilarityFunction};
 use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 
@@ -359,6 +362,48 @@ impl Field {
             values.push(f16_bits_to_f32(u16::from_le_bytes(half)));
         }
         Ok(values)
+    }
+
+    /// Creates an indexed latitude/longitude point, Lucene's `LatLonPoint`.
+    ///
+    /// The latitude and longitude are quantized to 32-bit integers and packed
+    /// into a two-dimensional points field, so a box, distance, polygon or
+    /// geometry query can answer off the points index. The precision lost is
+    /// the same as Lucene's (~4.2e-8 degrees for the latitude, ~8.4e-8 for the
+    /// longitude), because the quantization is the same.
+    ///
+    /// Returns an error when the latitude is outside `+/-90` or the longitude
+    /// outside `+/-180`.
+    pub fn lat_lon_point(
+        name: impl Into<String>,
+        latitude: f64,
+        longitude: f64,
+    ) -> Result<Self, Error> {
+        let encoded_lat = encode_latitude(latitude)?;
+        let encoded_lon = encode_longitude(longitude)?;
+        Ok(Field::with_type(
+            name,
+            format!("{encoded_lat},{encoded_lon}"),
+            FieldType::lat_lon_point(),
+        ))
+    }
+
+    /// Creates an indexed cartesian point, Lucene's `XYPointField`.
+    ///
+    /// The x and y are quantized to 32-bit integers through
+    /// [`xy_encoding_utils::encode`](crate::geo::xy_encoding_utils::encode) and
+    /// packed into a two-dimensional points field.
+    ///
+    /// Returns an error when either coordinate is `NaN` or outside the
+    /// encodable range.
+    pub fn xy_point(name: impl Into<String>, x: f32, y: f32) -> Result<Self, Error> {
+        let encoded_x = xy_encode(x)?;
+        let encoded_y = xy_encode(y)?;
+        Ok(Field::with_type(
+            name,
+            format!("{encoded_x},{encoded_y}"),
+            FieldType::xy_point(),
+        ))
     }
 
     /// Creates a field with an explicit [`FieldType`].

@@ -524,64 +524,95 @@ impl SegmentWriter {
 }
 
 /// Packs a points field's value into the sortable bytes the BKD tree stores.
+///
+/// A single-dimension field carries one number; a multi-dimensional field
+/// carries its dimensions joined by `,`. Each dimension is stored through the
+/// order-preserving encoding for its width, so the packed point sorts the same
+/// way as the value it came from. Quantized dimensions — a latitude/longitude
+/// pair or a tessellated triangle — arrive as the integers their encoder
+/// produced instead of the original doubles, which is what Lucene writes too.
 fn pack_point(
     field: &Field,
     num_dims: usize,
     bytes_per_dim: usize,
     point_float: bool,
 ) -> Result<Vec<u8>> {
-    if num_dims != 1 {
+    if num_dims == 0 {
         return Err(Error::illegal_argument(format!(
-            "field \"{}\" must have exactly one point dimension, got {num_dims}",
+            "points field \"{}\" declares no dimensions",
             field.name()
         )));
     }
-    match bytes_per_dim {
-        4 => {
-            if point_float {
-                let value = field.value().parse::<f32>().map_err(|_| {
-                    Error::illegal_argument(format!(
-                        "float points field \"{}\" has a non-float value \"{}\"",
-                        field.name(),
-                        field.value()
-                    ))
-                })?;
-                return Ok(float_to_sortable_bytes(value).to_vec());
+    let text = field.value();
+    let mut dims = text.split(',');
+    let mut packed = Vec::with_capacity(num_dims * bytes_per_dim);
+    for _ in 0..num_dims {
+        let Some(dim) = dims.next() else {
+            return Err(Error::illegal_argument(format!(
+                "points field \"{}\" declares {num_dims} dimensions but its value \"{text}\" \
+                 has fewer",
+                field.name()
+            )));
+        };
+        let dim = dim.trim();
+        match bytes_per_dim {
+            4 => {
+                if point_float {
+                    let value = dim.parse::<f32>().map_err(|_| {
+                        Error::illegal_argument(format!(
+                            "float points field \"{}\" has a non-float value \"{}\"",
+                            field.name(),
+                            field.value()
+                        ))
+                    })?;
+                    packed.extend_from_slice(&float_to_sortable_bytes(value));
+                } else {
+                    let value = dim.parse::<i32>().map_err(|_| {
+                        Error::illegal_argument(format!(
+                            "int points field \"{}\" has a non-integer value \"{}\"",
+                            field.name(),
+                            field.value()
+                        ))
+                    })?;
+                    packed.extend_from_slice(&int_to_sortable_bytes(value));
+                }
             }
-            let value = field.value().parse::<i32>().map_err(|_| {
-                Error::illegal_argument(format!(
-                    "int points field \"{}\" has a non-integer value \"{}\"",
-                    field.name(),
-                    field.value()
-                ))
-            })?;
-            Ok(int_to_sortable_bytes(value).to_vec())
-        }
-        8 => {
-            if point_float {
-                let value = field.value().parse::<f64>().map_err(|_| {
-                    Error::illegal_argument(format!(
-                        "double points field \"{}\" has a non-float value \"{}\"",
-                        field.name(),
-                        field.value()
-                    ))
-                })?;
-                return Ok(double_to_sortable_bytes(value).to_vec());
+            8 => {
+                if point_float {
+                    let value = dim.parse::<f64>().map_err(|_| {
+                        Error::illegal_argument(format!(
+                            "double points field \"{}\" has a non-float value \"{}\"",
+                            field.name(),
+                            field.value()
+                        ))
+                    })?;
+                    packed.extend_from_slice(&double_to_sortable_bytes(value));
+                } else {
+                    let value = dim.parse::<i64>().map_err(|_| {
+                        Error::illegal_argument(format!(
+                            "long points field \"{}\" has a non-integer value \"{}\"",
+                            field.name(),
+                            field.value()
+                        ))
+                    })?;
+                    packed.extend_from_slice(&long_to_sortable_bytes(value));
+                }
             }
-            let value = field.value().parse::<i64>().map_err(|_| {
-                Error::illegal_argument(format!(
-                    "long points field \"{}\" has a non-integer value \"{}\"",
-                    field.name(),
-                    field.value()
-                ))
-            })?;
-            Ok(long_to_sortable_bytes(value).to_vec())
+            other => {
+                return Err(Error::illegal_argument(format!(
+                    "unsupported point width {other} for field \"{}\"",
+                    field.name()
+                )));
+            }
         }
-        other => Err(Error::illegal_argument(format!(
-            "unsupported point width {other} for field \"{}\"",
-            field.name()
-        ))),
     }
+    if dims.next().is_some() {
+        return Err(Error::illegal_argument(format!(
+            "points field \"{}\" declares {num_dims} dimensions but its value \"{text}\" has more",
+            field.name()
+        )));
+    }
+    Ok(packed)
 }
 
 #[cfg(test)]

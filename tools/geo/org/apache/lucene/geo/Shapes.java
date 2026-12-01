@@ -188,7 +188,7 @@ public final class Shapes {
   }
 
   /** Reinterprets a WKT polygon's `(lon, lat)` pairs as cartesian `(x, y)`. */
-  private static XYPolygon xyFromLonLat(String wkt) throws java.io.IOException, ParseException {
+  public static XYPolygon xyFromLonLat(String wkt) throws java.io.IOException, ParseException {
     Polygon polygon = (Polygon) SimpleWKTShapeParser.parseExpectedType(wkt, SimpleWKTShapeParser.ShapeType.POLYGON);
     XYPolygon[] holes = new XYPolygon[polygon.numHoles()];
     for (int i = 0; i < holes.length; i++) {

@@ -100,6 +100,33 @@ impl FieldType {
             .set_point_float(true)
     }
 
+    /// The default for an indexed latitude/longitude point, Lucene's
+    /// `LatLonPoint`.
+    ///
+    /// The two dimensions are the quantized latitude and longitude, each four
+    /// bytes (see [`crate::document::Field::lat_lon_point`]).
+    pub const fn lat_lon_point() -> Self {
+        FieldType::new().set_point_dimensions(2, 4)
+    }
+
+    /// The default for an indexed cartesian point, Lucene's `XYPointField`.
+    ///
+    /// The two dimensions are the quantized x and y, each four bytes (see
+    /// [`crate::document::Field::xy_point`]).
+    pub const fn xy_point() -> Self {
+        FieldType::new().set_point_dimensions(2, 4)
+    }
+
+    /// The default for an indexed tessellated shape triangle, Lucene's
+    /// `ShapeField.Triangle`.
+    ///
+    /// Seven four-byte dimensions: the triangle's bounding box (min y, min x,
+    /// max y, max x), one extra vertex, and a bit field describing how to
+    /// reconstruct the triangle (see [`crate::document::shape_field`]).
+    pub const fn shape() -> Self {
+        FieldType::new().set_point_dimensions(7, 4)
+    }
+
     /// Whether the field is indexed as points.
     pub const fn has_points(&self) -> bool {
         self.point_num_dims > 0

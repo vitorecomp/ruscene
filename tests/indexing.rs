@@ -1165,6 +1165,99 @@ fn points_round_trip_through_the_index() {
 }
 
 #[test]
+fn multi_dimensional_points_round_trip_through_the_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let locations = [(0.0, 0.0), (45.5, 90.25), (-33.0, 151.0), (89.0, -179.0)];
+    for (latitude, longitude) in locations {
+        let mut document = Document::new();
+        document.add(Field::text("body", "doc"));
+        document.add(Field::lat_lon_point("location", latitude, longitude).unwrap());
+        writer.add_document(document).unwrap();
+    }
+    // A cartesian point field, which happens to share the same shape.
+    let mut document = Document::new();
+    document.add(Field::xy_point("place", 1.5, -2.25).unwrap());
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let config = reader.points_config("location").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (2, 4));
+
+    // Every point is present, and the packed value is the encoded pair.
+    let all = reader.points("location");
+    assert_eq!(all.len(), locations.len());
+    for ((latitude, longitude), (_, packed)) in locations.iter().zip(&all) {
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&int_to_sortable_bytes(
+            ruscene::geo::encode_latitude(*latitude).unwrap(),
+        ));
+        expected.extend_from_slice(&int_to_sortable_bytes(
+            ruscene::geo::encode_longitude(*longitude).unwrap(),
+        ));
+        assert_eq!(*packed, expected);
+    }
+
+    // A box over both dimensions picks out just the inside points.
+    let min = {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&int_to_sortable_bytes(
+            ruscene::geo::encode_latitude(40.0).unwrap(),
+        ));
+        bytes.extend_from_slice(&int_to_sortable_bytes(
+            ruscene::geo::encode_longitude(80.0).unwrap(),
+        ));
+        bytes
+    };
+    let max = {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&int_to_sortable_bytes(
+            ruscene::geo::encode_latitude(50.0).unwrap(),
+        ));
+        bytes.extend_from_slice(&int_to_sortable_bytes(
+            ruscene::geo::encode_longitude(100.0).unwrap(),
+        ));
+        bytes
+    };
+    let mut docs = Vec::new();
+    reader.points_intersect("location", &min, &max, &mut |doc, _| {
+        docs.push(doc);
+        true
+    });
+    assert_eq!(docs, vec![1]);
+
+    // The cartesian field indexed alongside it.
+    assert_eq!(reader.points_config("place").unwrap().num_dims, 2);
+    assert_eq!(reader.points("place").len(), 1);
+}
+
+#[test]
+fn shape_fields_round_trip_through_the_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for fields in [
+        ruscene::document::lat_lon_shape::point_indexable_fields("shape", 45.0, 90.0).unwrap(),
+        ruscene::document::xy_shape::point_indexable_fields("shape", 1.0, 2.0).unwrap(),
+    ] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "shape"));
+        for field in fields {
+            document.add(field);
+        }
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let config = reader.points_config("shape").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (7, 4));
+    assert_eq!(reader.points("shape").len(), 2);
+}
+
+#[test]
 fn float_points_round_trip_through_the_index() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
