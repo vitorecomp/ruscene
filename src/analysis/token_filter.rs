@@ -128,6 +128,34 @@ impl TokenFilter for PorterStemFilter {
     }
 }
 
+/// Stems English tokens with the Snowball (Porter2) algorithm, Lucene's
+/// `SnowballFilter` over the generated English stemmer. Tokens marked as
+/// [keywords](Token::keyword) are left unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnowballFilter;
+
+impl SnowballFilter {
+    /// Creates a Snowball English stemming filter.
+    pub const fn new() -> Self {
+        SnowballFilter
+    }
+}
+
+impl TokenFilter for SnowballFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if !token.keyword {
+                token.term = super::snowball::stem(&token.term);
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 /// Drops tokens whose term is shorter than `min` or longer than `max` bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct LengthFilter {
@@ -2426,5 +2454,18 @@ mod tests {
         assert_eq!(filtered(&filter, "na"), "na");
         assert_eq!(filtered(&filter, "nÁr"), "n-ár");
         assert_eq!(filtered(&filter, "CAT"), "cat");
+    }
+
+    #[test]
+    fn snowball_filter_stems_and_respects_keywords() {
+        let filter = SnowballFilter::new();
+        assert_eq!(filtered(&filter, "running"), "run");
+        assert_eq!(filtered(&filter, "hopefulness"), "hope");
+
+        // A keyword-marked token is left alone.
+        let mut protected = token("running", 0);
+        protected.keyword = true;
+        let stemmed = filter.filter(vec![protected]);
+        assert_eq!(stemmed[0].term, "running");
     }
 }

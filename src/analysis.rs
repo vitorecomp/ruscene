@@ -6,6 +6,7 @@ pub mod analyzer;
 pub mod char_filter;
 pub mod pattern;
 pub mod porter_stemmer;
+pub mod snowball;
 pub mod standard_analyzer;
 pub mod token_filter;
 pub mod tokenizer;
@@ -28,8 +29,8 @@ pub use token_filter::{
     IrishLowerCaseFilter, KeepWordFilter, KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter,
     LowerCaseFilter, NGramTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter,
     PorterStemFilter, ReverseStringFilter, ScandinavianFoldingFilter,
-    ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, StopFilter,
-    SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter,
+    ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
+    StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter,
     UniqueTokenFilter, UpperCaseFilter,
 };
 pub use tokenizer::{
