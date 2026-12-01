@@ -14,6 +14,7 @@ pub mod index_searcher;
 pub mod intervals;
 pub mod join;
 pub mod more_like_this;
+pub mod payloads;
 pub mod query;
 pub mod query_parser;
 pub mod range_facet;
@@ -42,6 +43,10 @@ pub use index_searcher::IndexSearcher;
 pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJoinQuery};
 pub use more_like_this::MoreLikeThis;
+pub use payloads::{
+    AveragePayloadFunction, MaxPayloadFunction, MinPayloadFunction, PayloadDecoder,
+    PayloadFunction, PayloadScoreQuery, SumPayloadFunction,
+};
 pub use query::{
     AutomatonQuery, BlendedRewrite, BlendedTerm, BlendedTermQuery, BlendedTermQueryBuilder,
     BooleanQuery, BoostQuery, BoostingQuery, ByteVectorSimilarityQuery, CombinedFieldQuery,

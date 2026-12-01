@@ -109,3 +109,154 @@ fn payloads_survive_a_merge() {
         .collect();
     assert_eq!(weights, vec![1.5, 2.5]);
 }
+
+/// Builds a searcher over two documents whose `body` field carries float
+/// payloads: doc 0 has `fox` weights 1 and 2, doc 1 has weights 4 and 8.
+fn payload_searcher() -> ruscene::search::IndexSearcher {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(payload_analyzer())),
+        Box::new(directory.clone()),
+    );
+    for value in ["fox|1 fox|2", "fox|4 fox|8"] {
+        let mut document = Document::new();
+        document.add(Field::text_with_payloads("body", value));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+    }
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    ruscene::search::IndexSearcher::new(reader)
+}
+
+fn payload_query(
+    function: Box<dyn ruscene::search::PayloadFunction>,
+) -> ruscene::search::PayloadScoreQuery {
+    ruscene::search::PayloadScoreQuery::new(
+        Box::new(ruscene::search::SpanTermQuery::new("body", "fox")),
+        function,
+        ruscene::search::PayloadDecoder::Float,
+        false,
+    )
+}
+
+#[test]
+fn payload_function_averages_payload_scores() {
+    use ruscene::search::AveragePayloadFunction;
+
+    let searcher = payload_searcher();
+    let top = searcher
+        .search(&payload_query(Box::new(AveragePayloadFunction)), 10)
+        .unwrap();
+    assert_eq!(top.total_hits, 2);
+    // Scores are the mean payloads, so doc 1 (mean 6) leads doc 0 (mean 1.5).
+    assert_eq!(top.score_docs[0].doc, 1);
+    assert!((top.score_docs[0].score - 6.0).abs() < 1e-6);
+    assert!((top.score_docs[1].score - 1.5).abs() < 1e-6);
+}
+
+#[test]
+fn payload_function_sums_payload_scores() {
+    use ruscene::search::SumPayloadFunction;
+
+    let searcher = payload_searcher();
+    let top = searcher
+        .search(&payload_query(Box::new(SumPayloadFunction)), 10)
+        .unwrap();
+    assert!((top.score_docs[0].score - 12.0).abs() < 1e-6);
+    assert!((top.score_docs[1].score - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn payload_function_takes_extremes() {
+    use ruscene::search::{MaxPayloadFunction, MinPayloadFunction};
+
+    let searcher = payload_searcher();
+    let top = searcher
+        .search(&payload_query(Box::new(MaxPayloadFunction)), 10)
+        .unwrap();
+    assert!((top.score_docs[0].score - 8.0).abs() < 1e-6);
+    assert!((top.score_docs[1].score - 2.0).abs() < 1e-6);
+
+    let top = searcher
+        .search(&payload_query(Box::new(MinPayloadFunction)), 10)
+        .unwrap();
+    assert!((top.score_docs[0].score - 4.0).abs() < 1e-6);
+    assert!((top.score_docs[1].score - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn including_the_span_score_multiplies_the_payload_score() {
+    use ruscene::search::{AveragePayloadFunction, PayloadScoreQuery, SpanTermQuery};
+
+    let searcher = payload_searcher();
+    let span_scores = searcher
+        .search(&SpanTermQuery::new("body", "fox"), 10)
+        .unwrap();
+
+    let query = PayloadScoreQuery::new(
+        Box::new(SpanTermQuery::new("body", "fox")),
+        Box::new(AveragePayloadFunction),
+        ruscene::search::PayloadDecoder::Float,
+        true,
+    );
+    let top = searcher.search(&query, 10).unwrap();
+
+    // Each score is the span score times the mean payload.
+    let span = |doc: i32| {
+        span_scores
+            .score_docs
+            .iter()
+            .find(|hit| hit.doc == doc)
+            .unwrap()
+            .score
+    };
+    let hit = |doc: i32| {
+        top.score_docs
+            .iter()
+            .find(|hit| hit.doc == doc)
+            .unwrap()
+            .score
+    };
+    assert!((hit(0) - span(0) * 1.5).abs() < 1e-5);
+    assert!((hit(1) - span(1) * 6.0).abs() < 1e-5);
+}
+
+#[test]
+fn first_byte_decoder_reads_the_payload_byte() {
+    use ruscene::search::{MinPayloadFunction, PayloadDecoder, PayloadScoreQuery, SpanTermQuery};
+
+    // `PayloadEncoder::Identity` writes the payload text's raw bytes, so the
+    // default decoder reads the first byte of each.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(
+            TokenizerAnalyzer::new(WhitespaceTokenizer::new())
+                .with_filter(DelimitedPayloadTokenFilter::new(PayloadEncoder::Identity)),
+        )),
+        Box::new(directory.clone()),
+    );
+    let mut document = Document::new();
+    // `\u{5}` and `\u{2}` are not whitespace, so each stays inside its token.
+    document.add(Field::text_with_payloads("body", "fox|\u{5} fox|\u{2}"));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let searcher = ruscene::search::IndexSearcher::new(reader);
+    let query = PayloadScoreQuery::new(
+        Box::new(SpanTermQuery::new("body", "fox")),
+        Box::new(MinPayloadFunction),
+        PayloadDecoder::FirstByte,
+        false,
+    );
+    let top = searcher.search(&query, 10).unwrap();
+    assert_eq!(top.total_hits, 1);
+    assert!(
+        (top.score_docs[0].score - 2.0).abs() < 1e-6,
+        "score = {}",
+        top.score_docs[0].score
+    );
+}
