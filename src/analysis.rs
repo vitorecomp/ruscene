@@ -20,6 +20,7 @@ pub mod normalization;
 pub mod pattern;
 pub mod porter_stemmer;
 pub mod rslp;
+pub mod serbian;
 pub mod snowball;
 pub mod standard_analyzer;
 pub mod stemmers;
@@ -83,6 +84,7 @@ pub use rslp::{
     GalicianStemFilter, GalicianStemmer, PortugueseMinimalStemFilter, PortugueseMinimalStemmer,
     PortugueseStemFilter, PortugueseStemmer,
 };
+pub use serbian::SerbianNormalizationFilter;
 pub use standard_analyzer::StandardAnalyzer;
 pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,
