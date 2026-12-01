@@ -3,6 +3,7 @@ import java.io.InputStreamReader;
 
 import org.apache.commons.codec.language.Caverphone2;
 import org.apache.commons.codec.language.ColognePhonetic;
+import org.apache.commons.codec.language.DoubleMetaphone;
 import org.apache.commons.codec.language.Metaphone;
 import org.apache.commons.codec.language.Nysiis;
 import org.apache.commons.codec.language.RefinedSoundex;
@@ -64,6 +65,10 @@ public class Oracle {
         metaphone.setMaxCodeLen(8);
         return metaphone.encode(word);
       }
+      case "DoubleMetaphone":
+        return new DoubleMetaphone().encode(word);
+      case "DoubleMetaphoneAlt":
+        return new DoubleMetaphone().doubleMetaphone(word, true);
       default:
         return "?";
     }

@@ -12,6 +12,7 @@
 
 pub mod caverphone2;
 pub mod cologne_phonetic;
+pub mod double_metaphone;
 pub mod metaphone;
 pub mod nysiis;
 pub mod refined_soundex;
@@ -20,6 +21,7 @@ pub mod soundex_utils;
 
 pub use caverphone2::Caverphone2;
 pub use cologne_phonetic::ColognePhonetic;
+pub use double_metaphone::DoubleMetaphone;
 pub use metaphone::Metaphone;
 pub use nysiis::Nysiis;
 pub use refined_soundex::RefinedSoundex;
@@ -72,9 +74,11 @@ pub fn encoder_by_name(name: &str) -> Result<Box<dyn Encoder>> {
         "COLOGNEPHONETIC" => Ok(Box::new(ColognePhonetic::new())),
         "NYSIIS" => Ok(Box::new(Nysiis::new())),
         "METAPHONE" => Ok(Box::new(Metaphone::new())),
+        "DOUBLEMETAPHONE" => Ok(Box::new(DoubleMetaphone::new())),
         other => Err(Error::illegal_argument(format!(
             "unknown phonetic encoder '{other}': expected one of Soundex, \
-             RefinedSoundex, Caverphone, ColognePhonetic, Nysiis or Metaphone"
+             RefinedSoundex, Caverphone, ColognePhonetic, Nysiis, Metaphone or \
+             DoubleMetaphone"
         ))),
     }
 }
@@ -186,6 +190,8 @@ mod tests {
         assert!(encoder_by_name("nysiis").is_ok());
         assert!(encoder_by_name("Metaphone").is_ok());
         assert!(encoder_by_name("metaphone").is_ok());
+        assert!(encoder_by_name("DoubleMetaphone").is_ok());
+        assert!(encoder_by_name("doublemetaphone").is_ok());
         assert!(matches!(
             encoder_by_name("Nope").unwrap_err(),
             Error::IllegalArgument(_)

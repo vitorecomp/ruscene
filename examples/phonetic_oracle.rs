@@ -7,7 +7,8 @@
 use std::io::{self, Read, Write};
 
 use ruscene::analysis::phonetic::{
-    Caverphone2, ColognePhonetic, Encoder, Metaphone, Nysiis, RefinedSoundex, Soundex,
+    Caverphone2, ColognePhonetic, DoubleMetaphone, Encoder, Metaphone, Nysiis, RefinedSoundex,
+    Soundex,
 };
 use ruscene::error::{Error, Result};
 
@@ -112,6 +113,8 @@ const ENCODERS: &[&str] = &[
     "NysiisLoose",
     "Metaphone",
     "Metaphone8",
+    "DoubleMetaphone",
+    "DoubleMetaphoneAlt",
 ];
 
 /// Encodes `word` with the named encoder, or `<error>` when the encoder
@@ -128,6 +131,12 @@ fn encode(name: &str, word: &str) -> String {
         "NysiisLoose" => Ok(Nysiis::with_strict(false).nysiis(word)),
         "Metaphone" => Ok(Metaphone::new().metaphone(word)),
         "Metaphone8" => Ok(Metaphone::with_max_code_len(8).metaphone(word)),
+        "DoubleMetaphone" => Ok(DoubleMetaphone::new()
+            .double_metaphone(word)
+            .unwrap_or_else(|| "null".to_string())),
+        "DoubleMetaphoneAlt" => Ok(DoubleMetaphone::new()
+            .double_metaphone_with(word, true)
+            .unwrap_or_else(|| "null".to_string())),
         other => Err(Error::Other(format!("unknown encoder {other}"))),
     };
     result.unwrap_or_else(|_| "<error>".to_string())
