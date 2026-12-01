@@ -26,6 +26,7 @@ pub mod long_range;
 pub mod range_field_query;
 pub mod shape_field;
 pub mod spatial_query;
+pub mod xy_doc_values;
 pub mod xy_point;
 pub mod xy_shape;
 
@@ -37,3 +38,4 @@ pub use lat_lon_doc_values::{LatLonDocValuesBoxQuery, LatLonDocValuesQuery};
 pub use range_field_query::{QueryType, RangeFieldQuery, RangeKind};
 pub use shape_field::{DecodedTriangle, QueryRelation, TriangleType};
 pub use spatial_query::{LatLonPointQuery, LatLonShapeQuery, XYPointInGeometryQuery, XYShapeQuery};
+pub use xy_doc_values::XYDocValuesPointInGeometryQuery;
