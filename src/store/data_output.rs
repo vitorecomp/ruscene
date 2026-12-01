@@ -48,6 +48,47 @@ pub trait DataOutput {
         self.write_bytes(&value.to_be_bytes())
     }
 
+    /// Writes every `i16` in `values` little-endian.
+    ///
+    /// The counterpart of [`DataInput::read_shorts`](super::DataInput::read_shorts);
+    /// Lucene spells out the same loop at each `writeShort` call site.
+    fn write_shorts(&mut self, values: &[i16]) -> Result<()> {
+        for value in values {
+            self.write_short(*value)?;
+        }
+        Ok(())
+    }
+
+    /// Writes every `i32` in `values` little-endian.
+    ///
+    /// The counterpart of [`DataInput::read_ints`](super::DataInput::read_ints).
+    fn write_ints(&mut self, values: &[i32]) -> Result<()> {
+        for value in values {
+            self.write_int(*value)?;
+        }
+        Ok(())
+    }
+
+    /// Writes every `i64` in `values` little-endian.
+    ///
+    /// The counterpart of [`DataInput::read_longs`](super::DataInput::read_longs).
+    fn write_longs(&mut self, values: &[i64]) -> Result<()> {
+        for value in values {
+            self.write_long(*value)?;
+        }
+        Ok(())
+    }
+
+    /// Writes every `f32` in `values` little-endian, as its `i32` bit pattern.
+    ///
+    /// The counterpart of [`DataInput::read_floats`](super::DataInput::read_floats).
+    fn write_floats(&mut self, values: &[f32]) -> Result<()> {
+        for value in values {
+            self.write_int(value.to_bits() as i32)?;
+        }
+        Ok(())
+    }
+
     /// Writes a 7-bit variable length `i32`.
     fn write_vint(&mut self, mut value: i32) -> Result<()> {
         while (value & !0x7F) != 0 {

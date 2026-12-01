@@ -56,6 +56,47 @@ pub trait DataInput {
         Ok(i64::from_be_bytes(buf))
     }
 
+    /// Reads exactly `values.len()` little-endian `i16`s into `values`.
+    ///
+    /// Lucene's `DataInput.readShorts`.
+    fn read_shorts(&mut self, values: &mut [i16]) -> Result<()> {
+        for value in values {
+            *value = self.read_short()?;
+        }
+        Ok(())
+    }
+
+    /// Reads exactly `values.len()` little-endian `i32`s into `values`.
+    ///
+    /// Lucene's `DataInput.readInts`.
+    fn read_ints(&mut self, values: &mut [i32]) -> Result<()> {
+        for value in values {
+            *value = self.read_int()?;
+        }
+        Ok(())
+    }
+
+    /// Reads exactly `values.len()` little-endian `i64`s into `values`.
+    ///
+    /// Lucene's `DataInput.readLongs`.
+    fn read_longs(&mut self, values: &mut [i64]) -> Result<()> {
+        for value in values {
+            *value = self.read_long()?;
+        }
+        Ok(())
+    }
+
+    /// Reads exactly `values.len()` little-endian `f32`s into `values`.
+    ///
+    /// Lucene's `DataInput.readFloats`: each float is the little-endian `i32`
+    /// bit pattern of its `f32`.
+    fn read_floats(&mut self, values: &mut [f32]) -> Result<()> {
+        for value in values {
+            *value = f32::from_bits(self.read_int()? as u32);
+        }
+        Ok(())
+    }
+
     /// Reads a 7-bit variable length `i32`.
     fn read_vint(&mut self) -> Result<i32> {
         let mut value = 0i32;
@@ -206,6 +247,34 @@ mod tests {
             let mut input = ByteArrayDataInput::new(out.into_bytes());
             assert_eq!(input.read_vint().unwrap(), value);
         }
+    }
+
+    #[test]
+    fn bulk_array_io_round_trips() {
+        let shorts = [-1i16, 0, 1, i16::MIN, i16::MAX];
+        let ints = [-1i32, 0, 1, i32::MIN, i32::MAX];
+        let longs = [-1i64, 0, 1, i64::MIN, i64::MAX];
+        let floats = [0.0f32, -1.5, 3.25, f32::MIN, f32::MAX];
+
+        let mut out = ByteArrayDataOutput::new();
+        out.write_shorts(&shorts).unwrap();
+        out.write_ints(&ints).unwrap();
+        out.write_longs(&longs).unwrap();
+        out.write_floats(&floats).unwrap();
+
+        let mut input = ByteArrayDataInput::new(out.into_bytes());
+        let mut read_shorts = [0i16; 5];
+        input.read_shorts(&mut read_shorts).unwrap();
+        assert_eq!(read_shorts, shorts);
+        let mut read_ints = [0i32; 5];
+        input.read_ints(&mut read_ints).unwrap();
+        assert_eq!(read_ints, ints);
+        let mut read_longs = [0i64; 5];
+        input.read_longs(&mut read_longs).unwrap();
+        assert_eq!(read_longs, longs);
+        let mut read_floats = [0f32; 5];
+        input.read_floats(&mut read_floats).unwrap();
+        assert_eq!(read_floats, floats);
     }
 
     #[test]
