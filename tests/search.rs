@@ -4,11 +4,11 @@ use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
-    DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, IndexSearcher, IntervalQuery, Intervals,
-    KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
-    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort,
-    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery,
-    TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
+    IntervalQuery, Intervals, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
+    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser,
+    RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery,
+    TermQuery, TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -2093,4 +2093,132 @@ fn knn_filter_spans_segments() {
     let drop =
         KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 2).with_filter(TermQuery::new("tag", "drop"));
     assert_eq!(searcher.search(&drop, 10).unwrap().doc_ids(), vec![3, 4]);
+}
+
+/// A corpus with a `category` sorted doc-values field, for grouping tests.
+fn grouping_searcher() -> IndexSearcher {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let corpus = [
+        ("fruit", "apple apple"),
+        ("vegetable", "carrot"),
+        ("fruit", "banana apple"),
+        ("vegetable", "potato potato"),
+        ("fruit", "cherry"),
+    ];
+    for (category, body) in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        document.add(Field::sorted("category", category));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap())
+}
+
+#[test]
+fn grouping_search_buckets_by_field() {
+    let searcher = grouping_searcher();
+    let result = GroupingSearch::new("category")
+        .with_top_hits_per_group(2)
+        .search(&searcher, &MatchAllDocsQuery)
+        .unwrap();
+
+    assert_eq!(result.total_hits, 5);
+    assert_eq!(result.total_groups, 2);
+    assert_eq!(result.len(), 2);
+
+    // Every score ties, so groups fall back to key order: fruit, vegetable.
+    assert_eq!(result.groups[0].group_value.as_deref(), Some("fruit"));
+    assert_eq!(result.groups[0].total_hits, 3);
+    assert_eq!(result.groups[0].doc_ids(), vec![0, 2]);
+
+    assert_eq!(result.groups[1].group_value.as_deref(), Some("vegetable"));
+    assert_eq!(result.groups[1].total_hits, 2);
+    assert_eq!(result.groups[1].doc_ids(), vec![1, 3]);
+}
+
+#[test]
+fn grouping_search_orders_groups_by_best_score() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // fruit repeats "apple" three times, vegetable once, so fruit outscores it.
+    for (category, body) in [("vegetable", "apple"), ("fruit", "apple apple apple")] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        document.add(Field::sorted("category", category));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let result = GroupingSearch::new("category")
+        .search(&searcher, &TermQuery::new("body", "apple"))
+        .unwrap();
+    assert_eq!(result.total_hits, 2);
+    assert_eq!(result.total_groups, 2);
+    assert_eq!(result.groups[0].group_value.as_deref(), Some("fruit"));
+    assert!(result.groups[0].max_score > result.groups[1].max_score);
+    // The default keeps one document per group.
+    assert_eq!(result.groups[0].doc_ids().len(), 1);
+}
+
+#[test]
+fn grouping_search_applies_group_limits() {
+    let searcher = grouping_searcher();
+
+    let limited = GroupingSearch::new("category")
+        .with_group_limit(1)
+        .search(&searcher, &MatchAllDocsQuery)
+        .unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited.total_groups, 2);
+    assert_eq!(limited.groups[0].group_value.as_deref(), Some("fruit"));
+
+    let offset = GroupingSearch::new("category")
+        .with_group_offset(1)
+        .search(&searcher, &MatchAllDocsQuery)
+        .unwrap();
+    assert_eq!(offset.len(), 1);
+    assert_eq!(offset.groups[0].group_value.as_deref(), Some("vegetable"));
+
+    // Zero documents per group keeps the group metadata only.
+    let head_only = GroupingSearch::new("category")
+        .with_top_hits_per_group(0)
+        .search(&searcher, &MatchAllDocsQuery)
+        .unwrap();
+    assert_eq!(head_only.len(), 2);
+    assert!(head_only.groups[0].top_docs.is_empty());
+    assert_eq!(head_only.groups[0].total_hits, 3);
+}
+
+#[test]
+fn grouping_search_keeps_documents_without_a_group_value() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let mut tagged = Document::new();
+    tagged.add(Field::text("body", "apple"));
+    tagged.add(Field::sorted("category", "fruit"));
+    writer.add_document(tagged).unwrap();
+    let mut untagged = Document::new();
+    untagged.add(Field::text("body", "apple"));
+    writer.add_document(untagged).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let result = GroupingSearch::new("category")
+        .search(&searcher, &TermQuery::new("body", "apple"))
+        .unwrap();
+    assert_eq!(result.total_hits, 2);
+    assert_eq!(result.total_groups, 2);
+    // Both score the same, so the null group sorts first by key.
+    let values: Vec<Option<&str>> = result
+        .groups
+        .iter()
+        .map(|group| group.group_value.as_deref())
+        .collect();
+    assert_eq!(values, vec![None, Some("fruit")]);
 }

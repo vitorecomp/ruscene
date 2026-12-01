@@ -8,6 +8,7 @@ pub mod doc_id_set;
 pub mod explanation;
 pub mod facet;
 pub mod function_score;
+pub mod grouping;
 pub mod highlighter;
 pub mod index_searcher;
 pub mod intervals;
@@ -29,6 +30,7 @@ pub use doc_id_set::{BitDocIdSet, BitSetIterator, DocIdSet, DocIdSetIterator, NO
 pub use explanation::Explanation;
 pub use facet::FacetCounts;
 pub use function_score::{FunctionScoreQuery, ScoreMode};
+pub use grouping::{GroupedTopDocs, GroupingSearch, TopGroups};
 pub use highlighter::Highlighter;
 pub use index_searcher::IndexSearcher;
 pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
