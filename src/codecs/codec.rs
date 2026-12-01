@@ -39,6 +39,15 @@ pub trait Codec: fmt::Debug + Send + Sync {
 
     /// The codec name written into a doc values presence (`.dvp`) header.
     fn doc_values_disi_codec(&self) -> &str;
+
+    /// The format name written into a stored fields data (`.fdt`) header.
+    fn stored_fields_format_codec(&self) -> &str;
+
+    /// The codec name written into a stored fields index (`.fdx`) header.
+    fn stored_fields_index_codec(&self) -> &str;
+
+    /// The codec name written into a stored fields metadata (`.fdm`) header.
+    fn stored_fields_meta_codec(&self) -> &str;
 }
 
 /// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
@@ -87,6 +96,18 @@ impl Codec for Lucene90Codec {
     fn doc_values_disi_codec(&self) -> &str {
         super::lucene90_doc_values::DOC_VALUES_DISI_CODEC
     }
+
+    fn stored_fields_format_codec(&self) -> &str {
+        super::lucene90_stored_fields::STORED_FIELDS_FORMAT_NAME
+    }
+
+    fn stored_fields_index_codec(&self) -> &str {
+        super::lucene90_stored_fields::STORED_FIELDS_INDEX_CODEC
+    }
+
+    fn stored_fields_meta_codec(&self) -> &str {
+        super::lucene90_stored_fields::STORED_FIELDS_META_CODEC
+    }
 }
 
 /// Looks up a codec by its [`name`](Codec::name), Lucene's `Codec.forName`.
@@ -118,6 +139,12 @@ mod tests {
             "Lucene90DocValuesMetadata"
         );
         assert_eq!(codec.doc_values_disi_codec(), "Lucene90DocValuesDISI");
+        assert_eq!(
+            codec.stored_fields_format_codec(),
+            "Lucene90StoredFieldsFastData"
+        );
+        assert_eq!(codec.stored_fields_index_codec(), "Lucene90FieldsIndexIdx");
+        assert_eq!(codec.stored_fields_meta_codec(), "Lucene90FieldsIndexMeta");
     }
 
     #[test]

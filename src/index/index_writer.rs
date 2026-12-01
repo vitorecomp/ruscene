@@ -2,7 +2,8 @@
 //!
 //! On [`commit`](IndexWriter::commit) the buffered documents are flushed as a
 //! new segment: its field infos (`.fnm`), postings (`.pst`), norms
-//! (`.nvd`/`.nvm`), doc values (`.dvd`/`.dvm`/`.dvp`), stored fields (`.stf`)
+//! (`.nvd`/`.nvm`), doc values (`.dvd`/`.dvm`/`.dvp`), stored fields
+//! (`.fdt`/`.fdx`/`.fdm`)
 //! and segment info (`.si`) are written, and a fresh `segments_N` commit point
 //! lists every live segment. Deletions buffered with
 //! [`delete_documents`](IndexWriter::delete_documents) are applied as a live
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, live_docs, lucene90_doc_values,
-    norms, points, postings, stored_fields, term_vectors, vector_index, vector_values,
+    lucene90_stored_fields, norms, points, postings, term_vectors, vector_index, vector_values,
     write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
@@ -658,16 +659,7 @@ impl IndexWriter {
             files.insert(vex_file);
         }
 
-        let stored_file = format!("{name}.stf");
-        write_index_file(
-            &*self.directory,
-            &stored_file,
-            stored_fields::STORED_FIELDS_CODEC,
-            stored_fields::STORED_FIELDS_VERSION,
-            &id,
-            |out| stored_fields::write(out, &data.stored),
-        )?;
-        files.insert(stored_file);
+        files.extend(write_stored_fields(&*self.directory, name, &id, data)?);
 
         if let Some(live) = live {
             segment.set_del_gen(0);
@@ -890,4 +882,41 @@ fn write_doc_values(
         output.close()?;
     }
     Ok(vec![dvd_file, dvm_file, dvp_file])
+}
+
+/// Writes a segment's stored fields as Lucene's `.fdt` / `.fdx` / `.fdm` trio.
+///
+/// The `.fdt` / `.fdx` pointers are absolute file pointers, so all three files
+/// are built together, exactly as `Lucene90CompressingStoredFieldsWriter` does.
+/// Returns the names of the files that were written.
+fn write_stored_fields(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<Vec<String>> {
+    let fdt_file = format!("{name}.fdt");
+    let fdx_file = format!("{name}.fdx");
+    let fdm_file = format!("{name}.fdm");
+
+    let fields: Vec<(i32, &str)> = data
+        .field_infos
+        .as_slice()
+        .iter()
+        .map(|info| (info.number(), info.name()))
+        .collect();
+    let files = lucene90_stored_fields::write_all(id, &data.stored, &fields)?;
+    // Each header is already part of the buffer, so append the footer and close.
+    for (file_name, bytes) in [
+        (&fdt_file, &files.fdt),
+        (&fdx_file, &files.fdx),
+        (&fdm_file, &files.fdm),
+    ] {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(file_name, IOContext::DEFAULT)?);
+        output.write_bytes(bytes)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    Ok(vec![fdt_file, fdx_file, fdm_file])
 }

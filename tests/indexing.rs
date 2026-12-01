@@ -2,7 +2,8 @@
 //! them back with an `IndexReader`.
 
 use ruscene::codecs::{
-    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, read_footer, read_index_header,
+    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, lucene90_stored_fields, read_footer,
+    read_index_header,
 };
 use ruscene::document::{Document, Field};
 use ruscene::index::{
@@ -687,8 +688,8 @@ fn corruption_is_detected_when_opening() {
     writer.commit().unwrap();
     writer.close().unwrap();
 
-    // Flip a byte inside the first stored value, leaving the footer intact.
-    let name = "_0.stf";
+    // Flip a byte inside the stored fields body, leaving the footer intact.
+    let name = "_0.fdt";
     let length = directory.file_length(name).unwrap();
     let mut bytes = vec![0u8; length as usize];
     {
@@ -923,7 +924,7 @@ fn writer_can_pack_segments_into_compound_files() {
     assert!(files.iter().any(|file| file.ends_with(".cfs")));
     assert!(files.iter().any(|file| file.ends_with(".cfe")));
     assert!(!files.iter().any(|file| file.ends_with(".pst")));
-    assert!(!files.iter().any(|file| file.ends_with(".stf")));
+    assert!(!files.iter().any(|file| file.ends_with(".fdt")));
 
     let reader = IndexReader::open(Box::new(directory)).unwrap();
     assert_eq!(reader.num_docs(), 2);
@@ -2047,4 +2048,113 @@ ffffffff0000000000000000ffffff0200000000000000ffffffff01f9ffffffffffffff31\
     assert_eq!(reader.sorted_doc_value(0, "color"), Some("red"));
     assert_eq!(reader.sorted_doc_value(1, "color"), Some("blue"));
     assert_eq!(reader.binary_doc_value(0, "blob"), Some(&b"xyz"[..]));
+}
+
+/// The stored fields files written by a real commit are Lucene's
+/// `Lucene90StoredFieldsFormat` layout byte-for-byte: the
+/// `Lucene90StoredFieldsFastData` / `Lucene90FieldsIndexIdx` /
+/// `Lucene90FieldsIndexMeta` headers, the chunked documents compressed with LZ4
+/// against a preset dictionary, and the monotonic indexes in `.fdx`.
+#[test]
+fn stored_fields_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    first.add(Field::stored("title", "One"));
+    first.add(Field::stored("note", "first"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "beta"));
+    second.add(Field::stored("title", "Two"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let fdt = read_file(".fdt");
+    let fdx = read_file(".fdx");
+    let fdm = read_file(".fdm");
+
+    // The three headers name the codecs, carry version 1 (fields/metadata) or 0
+    // (index) and share one segment id.
+    let fdt_header = read_index_header(&mut ByteArrayDataInput::new(fdt.clone())).unwrap();
+    let fdx_header = read_index_header(&mut ByteArrayDataInput::new(fdx.clone())).unwrap();
+    let fdm_header = read_index_header(&mut ByteArrayDataInput::new(fdm.clone())).unwrap();
+    assert_eq!(&fdt_header[5..33], b"Lucene90StoredFieldsFastData");
+    assert_eq!(&fdx_header[5..27], b"Lucene90FieldsIndexIdx");
+    assert_eq!(&fdm_header[5..28], b"Lucene90FieldsIndexMeta");
+    assert_eq!(&fdt_header[33..37], &1i32.to_be_bytes());
+    assert_eq!(&fdx_header[27..31], &0i32.to_be_bytes());
+    assert_eq!(&fdm_header[28..32], &1i32.to_be_bytes());
+    assert_eq!(&fdt_header[37..53], &fdm_header[32..48]);
+    assert_eq!(&fdt_header[37..53], &fdx_header[31..47]);
+
+    // The bytes below were captured from Lucene 10.6.0 indexing the same two
+    // documents. Only the random segment id and (hence) the footer CRC differ,
+    // so every byte between the header and footer must match.
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    let oracle_fdt = decode(
+        "3fd76c171c4c7563656e65393053746f7265644669656c64734661737444617461000000016d8788\
+         64666eaa71d0a1443c57ce207600000a080201080c0500020103030303030303030200200803204f6e\
+         206510200566206972207374200803205477106fc02893e800000000000000003c9abe3a",
+    );
+    let oracle_fdx = decode(
+        "3fd76c17164c7563656e6539304669656c6473496e646578496478000000006d878864666eaa71d0a1\
+         443c57ce207600c02893e8000000000000000050ae5bd5",
+    );
+    let oracle_fdm = decode(
+        "3fd76c17174c7563656e6539304669656c6473496e6465784d657461000000016d878864666eaa71d0\
+         a1443c57ce207600808005020000000a00000002000000300000000000000000000000000000000000\
+         00400000000000000000003000000000000000360000000000000000003c4200000000000000000030\
+         000000000000006500000000000000010102c02893e80000000000000000a6a4d4df",
+    );
+    fn body(bytes: &[u8]) -> Vec<u8> {
+        let header = read_index_header(&mut ByteArrayDataInput::new(bytes.to_vec()))
+            .unwrap()
+            .len();
+        bytes[header..bytes.len() - FOOTER_LENGTH as usize].to_vec()
+    }
+    assert_eq!(body(&fdt), body(&oracle_fdt));
+    assert_eq!(body(&fdx), body(&oracle_fdx));
+    assert_eq!(body(&fdm), body(&oracle_fdm));
+
+    // And ruscene reads the bytes a real Lucene commit produced.
+    let fields = [(0, "body"), (1, "title"), (2, "note")];
+    let documents =
+        lucene90_stored_fields::read(&oracle_fdt, &oracle_fdx, &oracle_fdm, &fields).unwrap();
+    assert_eq!(
+        documents,
+        vec![
+            vec![
+                ("title".to_string(), "One".to_string()),
+                ("note".to_string(), "first".to_string()),
+            ],
+            vec![("title".to_string(), "Two".to_string())],
+        ]
+    );
+
+    // And the documents come back through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.stored_field(0, "title"), Some("One"));
+    assert_eq!(reader.stored_field(0, "note"), Some("first"));
+    assert_eq!(reader.stored_field(1, "title"), Some("Two"));
+    assert_eq!(reader.stored_field(1, "note"), None);
 }

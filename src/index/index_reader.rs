@@ -12,7 +12,7 @@ use crate::codecs::{
     TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
     VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
     VectorValuesReader, check_footer, check_index_header, compound_entries_file_name, live_docs,
-    lucene90_doc_values, norms, retrieve_checksum, stored_fields, term_vectors,
+    lucene90_doc_values, lucene90_stored_fields, norms, retrieve_checksum, term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -73,6 +73,37 @@ fn read_doc_values_payload(
     retrieve_checksum(&mut *input)?;
     let length = input.length() as usize;
     input.seek(0)?;
+    let mut bytes = vec![0u8; length];
+    input.read_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads a codec file whole, verifying its index header and CRC footer.
+///
+/// Unlike [`read_framed_payload`], the header bytes are kept, because a stored
+/// fields chunk pointer is absolute from the start of its file.
+fn read_verified_file(
+    directory: &dyn Directory,
+    name: &str,
+    codec: &str,
+    version: i32,
+    id: &[u8],
+) -> Result<Vec<u8>> {
+    // First pass: check the header and the checksum over header plus body.
+    let mut checksum = ChecksumIndexInput::new(directory.open_input(name, IOContext::DEFAULT)?);
+    check_index_header(&mut checksum, codec, version, version, id, "")?;
+    let length = checksum.length() as usize;
+    let header = checksum.file_pointer() as usize;
+    let remaining = length
+        .checked_sub(FOOTER_LENGTH as usize)
+        .and_then(|body| body.checked_sub(header))
+        .ok_or_else(|| Error::corrupt(format!("{name} is shorter than its footer")))?;
+    let mut scratch = vec![0u8; remaining];
+    checksum.read_bytes(&mut scratch)?;
+    check_footer(&mut checksum)?;
+
+    // Second pass: return every byte, header included.
+    let mut input = directory.open_input(name, IOContext::DEFAULT)?;
     let mut bytes = vec![0u8; length];
     input.read_bytes(&mut bytes)?;
     Ok(bytes)
@@ -147,20 +178,33 @@ impl SegmentReader {
         };
 
         let stored = {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.stf"), IOContext::DEFAULT)?,
-            );
-            check_index_header(
-                &mut input,
-                stored_fields::STORED_FIELDS_CODEC,
-                stored_fields::STORED_FIELDS_VERSION,
-                stored_fields::STORED_FIELDS_VERSION,
+            let fields: Vec<(i32, &str)> = field_infos
+                .as_slice()
+                .iter()
+                .map(|info| (info.number(), info.name()))
+                .collect();
+            let fdt = read_verified_file(
+                directory,
+                &format!("{name}.fdt"),
+                lucene90_stored_fields::STORED_FIELDS_FORMAT_NAME,
+                lucene90_stored_fields::STORED_FIELDS_VERSION,
                 id,
-                "",
             )?;
-            let documents = stored_fields::read(&mut input)?;
-            check_footer(&mut input)?;
-            documents
+            let fdx = read_verified_file(
+                directory,
+                &format!("{name}.fdx"),
+                lucene90_stored_fields::STORED_FIELDS_INDEX_CODEC,
+                lucene90_stored_fields::STORED_FIELDS_INDEX_VERSION,
+                id,
+            )?;
+            let fdm = read_verified_file(
+                directory,
+                &format!("{name}.fdm"),
+                lucene90_stored_fields::STORED_FIELDS_META_CODEC,
+                lucene90_stored_fields::STORED_FIELDS_VERSION,
+                id,
+            )?;
+            lucene90_stored_fields::read(&fdt, &fdx, &fdm, &fields)?
         };
 
         let norms = {

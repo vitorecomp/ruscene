@@ -2,16 +2,18 @@
 //!
 //! Mirrors Lucene's `org.apache.lucene.codecs` package. [`codec_util`] wraps
 //! every codec file in a versioned header and a CRC32 footer; the format modules
-//! ([`postings`], [`stored_fields`], [`norms`], [`term_vectors`],
+//! ([`postings`], [`lucene90_stored_fields`], [`norms`], [`term_vectors`],
 //! [`lucene90_doc_values`], [`terms_dict`]) encode a segment's inverted index,
 //! stored fields, norms, term vectors, columnar doc values and its FST-backed
 //! term dictionary.
 //!
 //! Formats ported to Lucene's exact byte layout advertise their codec through
 //! [`codec::Lucene90Codec`]: [`live_docs`] (`.liv`), [`norms`]
-//! (`.nvd`/`.nvm`), both built on the [`indexed_disi`] doc-set encoding, and
+//! (`.nvd`/`.nvm`), both built on the [`indexed_disi`] doc-set encoding,
 //! [`lucene90_doc_values`] (`.dvd`/`.dvm`/`.dvp`), which shares
-//! [`doc_values::DocValuesColumn`] as its in-memory model.
+//! [`doc_values::DocValuesColumn`] as its in-memory model, and
+//! [`lucene90_stored_fields`] (`.fdt`/`.fdx`/`.fdm`), which compresses the
+//! stored fields with [`crate::util::lz4`].
 
 pub mod codec;
 pub mod codec_util;
@@ -20,10 +22,10 @@ pub mod doc_values;
 pub mod indexed_disi;
 pub mod live_docs;
 pub mod lucene90_doc_values;
+pub mod lucene90_stored_fields;
 pub mod norms;
 pub mod points;
 pub mod postings;
-pub mod stored_fields;
 pub mod term_vectors;
 pub mod terms_dict;
 pub mod vector_index;
