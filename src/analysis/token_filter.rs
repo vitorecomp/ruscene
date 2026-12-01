@@ -5,7 +5,7 @@
 //! vector. Filters that drop tokens (like [`StopFilter`]) leave position gaps
 //! intact so phrase queries still see the original spacing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::error::Result;
@@ -436,23 +436,59 @@ impl TokenFilter for EdgeNGramTokenFilter {
     }
 }
 
+/// The filler term inserted where a position has no token.
+pub const DEFAULT_FILLER_TOKEN: &str = "_";
+
+/// The token type Lucene gives to multi-token shingles.
+pub const DEFAULT_SHINGLE_TOKEN_TYPE: &str = "shingle";
+
+/// One slot of the shingle window: a real token or a filler standing in for a
+/// skipped position.
+#[derive(Clone, Debug)]
+struct WindowToken {
+    token: Token,
+    filler: bool,
+}
+
 /// Joins adjacent tokens into word n-grams ("shingles").
+///
+/// Lucene's `ShingleFilter`. Unlike the rest of this module's filters, a
+/// shingle's position is not copied from the input: Lucene emits position
+/// *increments* and this filter rewrites them, so the output is renumbered from
+/// zero. A gap in the input — a token whose position jumped because an earlier
+/// filter dropped words — is filled with filler tokens (at most `max - 1`, so
+/// every shingle still contains a real token), and the stream's trailing
+/// position increment is filled the same way.
 #[derive(Clone, Debug)]
 pub struct ShingleFilter {
     min: usize,
     max: usize,
     separator: String,
+    filler: String,
     output_unigrams: bool,
+    output_unigrams_if_no_shingles: bool,
+    token_type: String,
 }
 
 impl ShingleFilter {
-    /// Creates a filter combining `[min, max]` adjacent tokens, joined by a space.
+    /// Creates a filter combining `[min, max]` adjacent tokens, joined by a
+    /// space, with unigrams emitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `2 <= min <= max`, as Lucene's setters do.
     pub fn new(min: usize, max: usize) -> Self {
+        assert!(max >= 2, "max shingle size must be >= 2");
+        assert!(min >= 2, "min shingle size must be >= 2");
+        assert!(min <= max, "min shingle size must be <= max shingle size");
         ShingleFilter {
             min,
             max,
             separator: " ".to_string(),
+            filler: DEFAULT_FILLER_TOKEN.to_string(),
             output_unigrams: true,
+            output_unigrams_if_no_shingles: false,
+            token_type: DEFAULT_SHINGLE_TOKEN_TYPE.to_string(),
         }
     }
 
@@ -462,50 +498,225 @@ impl ShingleFilter {
         self
     }
 
+    /// Sets the term inserted at each skipped position.
+    pub fn with_filler(mut self, filler: impl Into<String>) -> Self {
+        self.filler = filler.into();
+        self
+    }
+
     /// Sets whether the original single tokens are also emitted.
     pub fn with_output_unigrams(mut self, output_unigrams: bool) -> Self {
         self.output_unigrams = output_unigrams;
         self
     }
+
+    /// Sets whether a lone unigram is emitted when the input is too short for
+    /// any shingle. Ignored while unigrams are already emitted.
+    pub fn with_output_unigrams_if_no_shingles(
+        mut self,
+        output_unigrams_if_no_shingles: bool,
+    ) -> Self {
+        self.output_unigrams_if_no_shingles = output_unigrams_if_no_shingles;
+        self
+    }
+
+    /// Sets the token type given to multi-token shingles.
+    pub fn with_token_type(mut self, token_type: impl Into<String>) -> Self {
+        self.token_type = token_type.into();
+        self
+    }
+
+    /// Applies the filter, carrying the analyzer's trailing position increment
+    /// through to the result — Lucene's `ShingleFilter` reproduces its input's
+    /// end state.
+    ///
+    /// `final_offset` is the offset one past the last character of the analyzed
+    /// text (Lucene's `end()`-time `OffsetAttribute`), which is where the
+    /// trailing fillers the end increment calls for are placed.
+    pub fn filter_with_end(
+        &self,
+        tokens: Vec<Token>,
+        end_increment: i32,
+        final_offset: usize,
+    ) -> (Vec<Token>, i32) {
+        self.shingle(tokens, end_increment, final_offset)
+    }
+
+    /// A filler standing in for the positions skipped before `token`.
+    ///
+    /// Lucene clones the *following* token's attributes (type, payload,
+    /// keyword) onto the filler, and gives it an empty span at that token's
+    /// start.
+    fn filler_before(&self, token: &Token) -> WindowToken {
+        WindowToken {
+            token: Token {
+                term: self.filler.clone(),
+                position: token.position,
+                start_offset: token.start_offset,
+                end_offset: token.start_offset,
+                token_type: token.token_type.clone(),
+                payload: token.payload.clone(),
+                keyword: token.keyword,
+                ..Token::default()
+            },
+            filler: true,
+        }
+    }
+
+    /// Expands the input into the window stream: the tokens, the gap fillers,
+    /// and the trailing fillers, renumbered to window indices.
+    fn expand(
+        &self,
+        tokens: &[Token],
+        end_increment: i32,
+        final_offset: usize,
+    ) -> Vec<WindowToken> {
+        let mut expanded = Vec::new();
+        let mut previous = -1i32;
+        for token in tokens {
+            let increment = token.position - previous;
+            previous = token.position;
+            if increment > 1 {
+                for _ in 0..((increment - 1) as usize).min(self.max - 1) {
+                    expanded.push(self.filler_before(token));
+                }
+            }
+            expanded.push(WindowToken {
+                token: token.clone(),
+                filler: false,
+            });
+        }
+        for _ in 0..((end_increment.max(0)) as usize).min(self.max - 1) {
+            expanded.push(WindowToken {
+                token: Token {
+                    term: self.filler.clone(),
+                    start_offset: final_offset,
+                    end_offset: final_offset,
+                    ..Token::default()
+                },
+                filler: true,
+            });
+        }
+        // Lucene's positions are emission counts, so renumber the window stream
+        // from zero — the input's absolute positions are only used for gaps.
+        for (index, slot) in expanded.iter_mut().enumerate() {
+            slot.token.position = index as i32;
+        }
+        expanded
+    }
+
+    /// The shingle state machine: a sliding window of at most `max` slots and a
+    /// cyclic gram size `1, min..=max` (the `1` only while unigrams are
+    /// emitted).
+    fn shingle(
+        &self,
+        tokens: Vec<Token>,
+        end_increment: i32,
+        final_offset: usize,
+    ) -> (Vec<Token>, i32) {
+        let expanded = self.expand(&tokens, end_increment, final_offset);
+        let mut window: VecDeque<WindowToken> = VecDeque::new();
+        let mut cursor = 0usize;
+        let mut min_value = if self.output_unigrams { 1 } else { self.min };
+        let mut value = min_value;
+        let mut builder = String::new();
+        let mut no_shingle_output = true;
+        let mut result = Vec::new();
+        // The number of grams already in `builder`, which persists across
+        // iterations until a shift clears it — Lucene's `builtGramSize`.
+        let mut built = 0usize;
+
+        // Advances the cyclic gram size, wrapping past `max`.
+        macro_rules! advance {
+            () => {{
+                if value == 1 {
+                    value = self.min;
+                } else if value == self.max {
+                    value = min_value;
+                } else {
+                    value += 1;
+                }
+            }};
+        }
+
+        loop {
+            if value == min_value || window.len() < value {
+                // Drop the leftmost slot and refill the window to `max`.
+                if !window.is_empty() {
+                    window.pop_front();
+                }
+                while window.len() < self.max && cursor < expanded.len() {
+                    window.push_back(expanded[cursor].clone());
+                    cursor += 1;
+                }
+                if self.output_unigrams_if_no_shingles
+                    && no_shingle_output
+                    && min_value > 1
+                    && window.len() < self.min
+                {
+                    min_value = 1;
+                }
+                value = min_value;
+                builder.clear();
+                built = 0;
+            }
+            if window.len() >= value {
+                let mut all_filler = true;
+                let mut last_end = None;
+                let mut gram_num = 1usize;
+                let mut index = 0usize;
+                while index < window.len() {
+                    if built >= value {
+                        break;
+                    }
+                    let slot = &window[index];
+                    last_end = Some(slot.token.end_offset);
+                    if built < gram_num {
+                        if built > 0 {
+                            builder.push_str(&self.separator);
+                        }
+                        builder.push_str(&slot.token.term);
+                        built += 1;
+                    }
+                    if all_filler && slot.filler {
+                        if gram_num == value {
+                            advance!();
+                        }
+                    } else {
+                        all_filler = false;
+                    }
+                    gram_num += 1;
+                    index += 1;
+                }
+                if !all_filler && built == value {
+                    let first = &window[0];
+                    let mut token = first.token.clone();
+                    token.term = builder.clone();
+                    if value > 1 {
+                        token.token_type = self.token_type.clone();
+                        no_shingle_output = false;
+                    }
+                    token.end_offset = last_end.expect("a window slot was visited");
+                    token.position_length = if self.output_unigrams {
+                        built as i32
+                    } else {
+                        (built as i32 - self.min as i32 + 1).max(1)
+                    };
+                    result.push(token);
+                    advance!();
+                    continue;
+                }
+            }
+            break;
+        }
+        (result, end_increment)
+    }
 }
 
 impl TokenFilter for ShingleFilter {
     fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
-        let mut result = Vec::new();
-        for start in 0..tokens.len() {
-            if self.output_unigrams {
-                result.push(tokens[start].clone());
-            }
-            for size in self.min..=self.max {
-                let end = start + size;
-                if end > tokens.len() {
-                    break;
-                }
-                let term = tokens[start..end]
-                    .iter()
-                    .map(|token| token.term.as_str())
-                    .collect::<Vec<_>>()
-                    .join(&self.separator);
-                let size = (end - start) as i32;
-                result.push(Token {
-                    term,
-                    position: tokens[start].position,
-                    start_offset: tokens[start].start_offset,
-                    end_offset: tokens[end - 1].end_offset,
-                    // Lucene: with unigrams emitted the shingle spans `size`
-                    // positions; without them its graph starts at the first
-                    // shingle size, so the span shrinks by `min - 1`.
-                    position_length: if self.output_unigrams {
-                        size
-                    } else {
-                        (size - self.min as i32 + 1).max(1)
-                    },
-                    token_type: "shingle".to_string(),
-                    ..Token::default()
-                });
-            }
-        }
-        result
+        let final_offset = tokens.last().map_or(0, |token| token.end_offset);
+        self.shingle(tokens, 0, final_offset).0
     }
 
     fn clone_box(&self) -> Box<dyn TokenFilter> {
@@ -3649,6 +3860,160 @@ mod tests {
         assert_eq!(length_of(&without_unigrams, "a_b"), 1);
         assert_eq!(length_of(&without_unigrams, "a_b_c"), 2);
         assert_eq!(length_of(&without_unigrams, "b_c"), 1);
+    }
+
+    /// A token with a real span, for the offsets the filler rules produce.
+    fn spanned(term: &str, position: i32, start: usize, end: usize) -> Token {
+        Token {
+            term: term.to_string(),
+            position,
+            start_offset: start,
+            end_offset: end,
+            ..Token::default()
+        }
+    }
+
+    /// Renders `term\tposition\tstart\tend\tposition_length\ttype` per token, the
+    /// shape the Java oracle prints (verified identical there).
+    fn rows(tokens: &[Token]) -> Vec<String> {
+        tokens
+            .iter()
+            .map(|token| {
+                format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    token.term,
+                    token.position,
+                    token.start_offset,
+                    token.end_offset,
+                    token.position_length,
+                    token.token_type
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shingle_matches_lucene_on_a_dropped_word() {
+        // "cat in dog" with "in" removed by a stop filter: one position is
+        // skipped between the survivors, so a filler stands in for it.
+        let tokens = ShingleFilter::new(2, 3)
+            .filter(vec![spanned("cat", 0, 0, 3), spanned("dog", 2, 7, 10)]);
+        assert_eq!(
+            rows(&tokens),
+            [
+                "cat\t0\t0\t3\t1\tword",
+                "cat _\t0\t0\t7\t2\tshingle",
+                "cat _ dog\t0\t0\t10\t3\tshingle",
+                "_ dog\t1\t7\t10\t2\tshingle",
+                "dog\t2\t7\t10\t1\tword",
+            ]
+        );
+    }
+
+    #[test]
+    fn shingle_trailing_filler_uses_the_final_offset() {
+        // "cat sat the" with "the" removed: the trailing skip becomes a filler
+        // placed at the analyzed text's end (11), not the last token's end.
+        let filter = ShingleFilter::new(2, 4);
+        let (tokens, end) = filter.filter_with_end(
+            vec![spanned("cat", 0, 0, 3), spanned("sat", 1, 4, 7)],
+            1,
+            11,
+        );
+        assert_eq!(end, 1);
+        assert_eq!(
+            rows(&tokens),
+            [
+                "cat\t0\t0\t3\t1\tword",
+                "cat sat\t0\t0\t7\t2\tshingle",
+                "cat sat _\t0\t0\t11\t3\tshingle",
+                "sat\t1\t4\t7\t1\tword",
+                "sat _\t1\t4\t11\t2\tshingle",
+            ]
+        );
+    }
+
+    #[test]
+    fn shingle_emits_a_lone_unigram_only_when_asked() {
+        let tokens = ShingleFilter::new(2, 3)
+            .with_output_unigrams(false)
+            .filter(vec![token("a", 0)]);
+        assert!(tokens.is_empty());
+
+        let tokens = ShingleFilter::new(2, 3)
+            .with_output_unigrams(false)
+            .with_output_unigrams_if_no_shingles(true)
+            .filter(vec![token("a", 0)]);
+        assert_eq!(terms(&tokens), ["a"]);
+        // The lone unigram is typed and sized like Lucene's.
+        assert_eq!(tokens[0].position_length, 1);
+        assert_eq!(tokens[0].token_type, "word");
+    }
+
+    #[test]
+    fn shingle_without_unigrams_spans_shrink_from_the_minimum() {
+        // "a b c d" with min 2 max 3: each shingle's position length is how many
+        // smaller shingles it stands for, so a bigram is 1 and a trigram is 2.
+        let tokens = ShingleFilter::new(2, 3)
+            .with_output_unigrams(false)
+            .filter(vec![
+                token("a", 0),
+                token("b", 1),
+                token("c", 2),
+                token("d", 3),
+            ]);
+        assert_eq!(
+            rows(&tokens),
+            [
+                "a b\t0\t0\t0\t1\tshingle",
+                "a b c\t0\t0\t0\t2\tshingle",
+                "b c\t1\t0\t0\t1\tshingle",
+                "b c d\t1\t0\t0\t2\tshingle",
+                "c d\t2\t0\t0\t1\tshingle",
+            ]
+        );
+    }
+
+    #[test]
+    fn shingle_respects_a_custom_separator_and_filler() {
+        let tokens = ShingleFilter::new(2, 3)
+            .with_separator("-")
+            .with_filler("*")
+            .filter(vec![
+                token("a", 0),
+                token("b", 1),
+                token("c", 2),
+                token("d", 3),
+            ]);
+        assert_eq!(
+            terms(&tokens),
+            ["a", "a-b", "a-b-c", "b", "b-c", "b-c-d", "c", "c-d", "d"]
+        );
+
+        let tokens = ShingleFilter::new(2, 3)
+            .with_separator(" ")
+            .with_filler("*")
+            .filter(vec![token("a", 0), token("b", 2)]);
+        assert_eq!(terms(&tokens), ["a", "a *", "a * b", "* b", "b"]);
+    }
+
+    #[test]
+    fn shingle_emits_nothing_for_an_empty_stream() {
+        assert!(ShingleFilter::new(2, 2).filter(Vec::new()).is_empty());
+        // A trailing increment with no tokens still yields nothing: a lone
+        // filler is an "only hole" shingle, which Lucene never emits.
+        let filter = ShingleFilter::new(2, 2);
+        let (tokens, _) = filter.filter_with_end(Vec::new(), 2, 5);
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn shingle_rejects_sizes_below_two() {
+        assert!(std::panic::catch_unwind(|| ShingleFilter::new(1, 2)).is_err());
+        assert!(std::panic::catch_unwind(|| ShingleFilter::new(2, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| ShingleFilter::new(3, 2)).is_err());
+        // The valid boundary is accepted.
+        assert!(std::panic::catch_unwind(|| ShingleFilter::new(2, 2)).is_ok());
     }
 
     #[test]

@@ -124,7 +124,8 @@ pub use token_filter::{
     TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
 };
 pub use token_filter::{
-    decode_float_payload, decode_int_payload, encode_float_payload, encode_int_payload,
+    DEFAULT_FILLER_TOKEN, DEFAULT_SHINGLE_TOKEN_TYPE, decode_float_payload, decode_int_payload,
+    encode_float_payload, encode_int_payload,
 };
 pub use token_stream_to_automaton::{HOLE, POS_SEP, TokenStreamToAutomaton};
 pub use tokenizer::{
