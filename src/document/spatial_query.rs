@@ -74,6 +74,37 @@ impl Coord {
             Coord::Xy => f64::from(xy_encoding_utils::decode(encoded)),
         }
     }
+
+    /// Encodes a component-space x back into this system's integer.
+    fn encode_x(self, value: f64) -> Result<i32> {
+        match self {
+            Coord::LatLon => encode_longitude(value),
+            Coord::Xy => xy_encoding_utils::encode(value as f32),
+        }
+    }
+
+    /// Encodes a component-space y back into this system's integer.
+    fn encode_y(self, value: f64) -> Result<i32> {
+        match self {
+            Coord::LatLon => encode_latitude(value),
+            Coord::Xy => xy_encoding_utils::encode(value as f32),
+        }
+    }
+
+    /// Decodes a point value's two dimensions into component-space `(x, y)`.
+    ///
+    /// A latitude/longitude value packs the latitude first and the longitude
+    /// second, so its dimensions are `(y, x)`; a cartesian value packs x first,
+    /// so its dimensions already are `(x, y)`.
+    fn component_point(self, dim0: i32, dim1: i32) -> (f64, f64) {
+        match self {
+            Coord::LatLon => (decode_longitude(dim1), decode_latitude(dim0)),
+            Coord::Xy => (
+                f64::from(xy_encoding_utils::decode(dim0)),
+                f64::from(xy_encoding_utils::decode(dim1)),
+            ),
+        }
+    }
 }
 
 /// How the query region relates to each cell of the points tree and to each
@@ -463,38 +494,43 @@ impl SpatialVisitor for ShapeSpatialVisitor<'_> {
     }
 }
 
-/// The shared body of a latitude/longitude point query, Lucene's `SpatialQuery`
-/// as used by `LatLonPointQuery`.
+/// The shared body of a point query, Lucene's `SpatialQuery` as used by
+/// `LatLonPointQuery` and `XYPointInGeometryQuery`.
 ///
 /// It is a [`ShapeQuery`] that decodes two integers per value instead of a
 /// triangle, and whose cell relation is taken in the encoded space first: a cell
-/// whose quantized latitude or longitude range misses the query region's own
-/// encoded range is outside regardless of what the region says.
+/// whose quantized range misses the query region's own encoded range is outside
+/// regardless of what the region says. The coordinate system decides how the
+/// two dimensions decode.
 pub(crate) struct PointQuery {
     field: String,
     relation: QueryRelation,
+    coord: Coord,
     component: Box<dyn Component2D>,
     bounds: EncodedBounds,
 }
 
-/// A query region's bounding box in the encoded latitude/longitude space.
+/// A query region's bounding box in the encoded space of one coordinate system.
+///
+/// Dimension 0 is a latitude/longitude value's latitude and a cartesian value's
+/// x; dimension 1 is the other coordinate.
 #[derive(Clone, Copy, Debug)]
 struct EncodedBounds {
-    min_lat: i32,
-    max_lat: i32,
-    min_lon: i32,
-    max_lon: i32,
+    dim0_min: i32,
+    dim0_max: i32,
+    dim1_min: i32,
+    dim1_max: i32,
 }
 
 impl EncodedBounds {
     /// Encodes a component's bounding box, Lucene's
     /// `SpatialQuery.getSpatialVisitor`.
-    fn of(component: &dyn Component2D) -> Result<EncodedBounds> {
+    fn of(component: &dyn Component2D, coord: Coord) -> Result<EncodedBounds> {
         Ok(EncodedBounds {
-            min_lat: encode_latitude(component.min_y())?,
-            max_lat: encode_latitude(component.max_y())?,
-            min_lon: encode_longitude(component.min_x())?,
-            max_lon: encode_longitude(component.max_x())?,
+            dim0_min: coord.encode_y(component.min_y())?,
+            dim0_max: coord.encode_y(component.max_y())?,
+            dim1_min: coord.encode_x(component.min_x())?,
+            dim1_max: coord.encode_x(component.max_x())?,
         })
     }
 }
@@ -504,16 +540,18 @@ impl PointQuery {
     pub(crate) fn new(
         field: impl Into<String>,
         relation: QueryRelation,
+        coord: Coord,
         component: Box<dyn Component2D>,
     ) -> Result<PointQuery> {
         let field = field.into();
         if field.is_empty() {
             return Err(Error::illegal_argument("field must not be null"));
         }
-        let bounds = EncodedBounds::of(&*component)?;
+        let bounds = EncodedBounds::of(&*component, coord)?;
         Ok(PointQuery {
             field,
             relation,
+            coord,
             component,
             bounds,
         })
@@ -537,6 +575,7 @@ impl PointQuery {
     /// The visitor that decodes an indexed point and tests it.
     pub(crate) fn visitor(&self) -> PointSpatialVisitor<'_> {
         PointSpatialVisitor {
+            coord: self.coord,
             component: &*self.component,
             bounds: self.bounds,
         }
@@ -566,12 +605,13 @@ impl fmt::Debug for PointQuery {
 
 /// Decodes an indexed point and tests it against the query region.
 pub(crate) struct PointSpatialVisitor<'a> {
+    coord: Coord,
     component: &'a dyn Component2D,
     bounds: EncodedBounds,
 }
 
 impl PointSpatialVisitor<'_> {
-    /// The encoded `(latitude, longitude)` of an indexed value.
+    /// The two encoded dimensions of an indexed value.
     fn decode(packed: &[u8]) -> (i32, i32) {
         (
             sortable_bytes_to_int(&packed[..BYTES]),
@@ -586,30 +626,25 @@ impl PointSpatialVisitor<'_> {
     /// only say inside, outside or ask the region, so testing the region
     /// directly gives the same answer. ruscene always takes the direct route.
     fn contains_value(&self, packed: &[u8]) -> bool {
-        let (lat, lon) = Self::decode(packed);
-        self.component
-            .contains(decode_longitude(lon), decode_latitude(lat))
+        let (dim0, dim1) = Self::decode(packed);
+        let (x, y) = self.coord.component_point(dim0, dim1);
+        self.component.contains(x, y)
     }
 }
 
 impl SpatialVisitor for PointSpatialVisitor<'_> {
     fn relate(&self, min: &[u8], max: &[u8]) -> Relation {
-        let min_lat = sortable_bytes_to_int(&min[..BYTES]);
-        let max_lat = sortable_bytes_to_int(&max[..BYTES]);
-        if min_lat > self.bounds.max_lat || max_lat < self.bounds.min_lat {
+        let (dim0_min, dim1_min) = Self::decode(min);
+        let (dim0_max, dim1_max) = Self::decode(max);
+        if dim0_min > self.bounds.dim0_max || dim0_max < self.bounds.dim0_min {
             return Relation::CellOutsideQuery;
         }
-        let min_lon = sortable_bytes_to_int(&min[BYTES..2 * BYTES]);
-        let max_lon = sortable_bytes_to_int(&max[BYTES..2 * BYTES]);
-        if min_lon > self.bounds.max_lon || max_lon < self.bounds.min_lon {
+        if dim1_min > self.bounds.dim1_max || dim1_max < self.bounds.dim1_min {
             return Relation::CellOutsideQuery;
         }
-        let cell_min_lat = decode_latitude(min_lat);
-        let cell_min_lon = decode_longitude(min_lon);
-        let cell_max_lat = decode_latitude(max_lat);
-        let cell_max_lon = decode_longitude(max_lon);
-        self.component
-            .relate(cell_min_lon, cell_max_lon, cell_min_lat, cell_max_lat)
+        let (min_x, min_y) = self.coord.component_point(dim0_min, dim1_min);
+        let (max_x, max_y) = self.coord.component_point(dim0_max, dim1_max);
+        self.component.relate(min_x, max_x, min_y, max_y)
     }
 
     fn intersects(&self, packed: &[u8]) -> bool {
@@ -621,9 +656,9 @@ impl SpatialVisitor for PointSpatialVisitor<'_> {
     }
 
     fn contains(&self, packed: &[u8]) -> WithinRelation {
-        let (lat, lon) = Self::decode(packed);
-        self.component
-            .within_point(decode_longitude(lon), decode_latitude(lat))
+        let (dim0, dim1) = Self::decode(packed);
+        let (x, y) = self.coord.component_point(dim0, dim1);
+        self.component.within_point(x, y)
     }
 }
 
@@ -643,7 +678,7 @@ impl LatLonPointQuery {
         component: Box<dyn Component2D>,
     ) -> Result<LatLonPointQuery> {
         Ok(LatLonPointQuery {
-            inner: PointQuery::new(field, relation, component)?,
+            inner: PointQuery::new(field, relation, Coord::LatLon, component)?,
         })
     }
 }
@@ -664,7 +699,48 @@ impl fmt::Debug for LatLonPointQuery {
     }
 }
 
-/// The `toString` of a point query, Lucene's `LatLonPointQuery.toString`.
+impl fmt::Debug for XYPointInGeometryQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "XYPointInGeometryQuery({:?})", self.inner)
+    }
+}
+
+/// A query over the points indexed by an `XYPointField`,
+/// Lucene's `XYPointInGeometryQuery`.
+///
+/// Unlike [`LatLonPointQuery`], Lucene's cartesian point query has no relation:
+/// a point either falls inside the query region or it does not. It is the
+/// membership test [`QueryRelation::Intersects`] gives a point.
+///
+/// See the factory functions on [`xy_point`](super::xy_point).
+pub struct XYPointInGeometryQuery {
+    inner: PointQuery,
+}
+
+impl XYPointInGeometryQuery {
+    /// Creates a query from an already built query region.
+    pub(crate) fn from_component(
+        field: impl Into<String>,
+        component: Box<dyn Component2D>,
+    ) -> Result<XYPointInGeometryQuery> {
+        Ok(XYPointInGeometryQuery {
+            inner: PointQuery::new(field, QueryRelation::Intersects, Coord::Xy, component)?,
+        })
+    }
+}
+
+impl Query for XYPointInGeometryQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        self.inner.matches(searcher)
+    }
+
+    fn describe(&self) -> String {
+        describe_point("XYPointInGeometryQuery", &self.inner)
+    }
+}
+
+/// The human-readable description of a point query, shared by
+/// [`LatLonPointQuery`] and [`XYPointInGeometryQuery`].
 fn describe_point(name: &str, query: &PointQuery) -> String {
     let component = query.component();
     format!(

@@ -11,7 +11,9 @@
 use std::io::{self, Read, Write};
 
 use ruscene::document::lat_lon_shape::GeometryRef;
-use ruscene::document::{Document, Field, QueryRelation, lat_lon_point, lat_lon_shape, xy_shape};
+use ruscene::document::{
+    Document, Field, QueryRelation, lat_lon_point, lat_lon_shape, xy_point, xy_shape,
+};
 use ruscene::error::{Error, Result};
 use ruscene::geo::{
     Circle, Point, Polygon, Rectangle, ShapeType, WktShape, XYCircle, XYLine, XYPolygon,
@@ -153,6 +155,34 @@ fn script() -> Vec<String> {
             "query\tlatLonPoint\t{relation}\trectangle\t-10.0\t10.0\t170.0\t-170.0"
         ));
         lines.push(format!("query\tlatLonPoint\t{relation}\tpoint\t15.0\t15.0"));
+    }
+
+    // 18: a cartesian point inside the query box.
+    lines.push("doc".to_string());
+    field!("xyPoint", "point\t15.0\t15.0");
+    // 19: one far outside it.
+    lines.push("doc".to_string());
+    field!("xyPoint", "point\t80.0\t80.0");
+    // 20: two values, one in the box and one out, so a `WITHIN`/`DISJOINT`
+    //     verdict has to consider both.
+    lines.push("doc".to_string());
+    field!("xyPoint", "point\t0.0\t0.0");
+    field!("xyPoint", "point\t80.0\t80.0");
+
+    let relations = ["intersects", "within", "disjoint", "contains"];
+    for relation in relations {
+        lines.push(format!(
+            "query\txyPoint\t{relation}\tbox\t0.0\t30.0\t0.0\t30.0"
+        ));
+        lines.push(format!(
+            "query\txyPoint\t{relation}\tdistance\t15.0\t15.0\t20.0"
+        ));
+        lines.push(format!(
+            "query\txyPoint\t{relation}\tpolygon\tPOLYGON ((5 5, 25 5, 25 25, 5 25, 5 5))"
+        ));
+        lines.push(format!(
+            "query\txyPoint\t{relation}\tmultipolygon\tPOLYGON ((0 0, 5 0, 5 5, 0 5, 0 0))#POLYGON ((22 22, 27 22, 27 27, 22 27, 22 22))"
+        ));
     }
 
     let relations = ["intersects", "within", "disjoint", "contains"];
@@ -318,6 +348,11 @@ impl Session {
                 let y = number(parts, 4)? as f32;
                 xy_shape::point_indexable_fields("shape", x, y)?
             }
+            ("xyPoint", "point") => xy_point::point_indexable_fields(
+                "shape",
+                number(parts, 3)? as f32,
+                number(parts, 4)? as f32,
+            )?,
             (shape, geometry) => {
                 return Err(Error::illegal_argument(format!(
                     "unknown field {shape}/{geometry}"
@@ -454,6 +489,33 @@ impl Session {
                     number(parts, 6)? as f32,
                 )?],
             )?,
+            // A cartesian point query has no relation either; the relation the
+            // script names is ignored.
+            ("xyPoint", "box") => xy_point::new_box_query(
+                "shape",
+                number(parts, 4)? as f32,
+                number(parts, 5)? as f32,
+                number(parts, 6)? as f32,
+                number(parts, 7)? as f32,
+            )?,
+            ("xyPoint", "distance") => xy_point::new_distance_query(
+                "shape",
+                number(parts, 4)? as f32,
+                number(parts, 5)? as f32,
+                number(parts, 6)? as f32,
+            )?,
+            ("xyPoint", "polygon") => {
+                let polygon = as_xy_polygon(&polygon(parts[4])?)?;
+                xy_point::new_polygon_query("shape", &[&polygon])?
+            }
+            ("xyPoint", "multipolygon") => {
+                let mut owned = Vec::new();
+                for wkt in parts[4].split('#') {
+                    owned.push(as_xy_polygon(&polygon(wkt)?)?);
+                }
+                let refs: Vec<&XYPolygon> = owned.iter().collect();
+                xy_point::new_polygon_query("shape", &refs)?
+            }
             (shape, geometry) => {
                 return Err(Error::illegal_argument(format!(
                     "unknown query {shape}/{geometry}"

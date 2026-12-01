@@ -7,7 +7,9 @@
 //! that only a multi-geometry query takes.
 
 use ruscene::document::lat_lon_shape::GeometryRef;
-use ruscene::document::{Document, Field, QueryRelation, lat_lon_point, lat_lon_shape, xy_shape};
+use ruscene::document::{
+    Document, Field, QueryRelation, lat_lon_point, lat_lon_shape, xy_point, xy_shape,
+};
 use ruscene::error::Result;
 use ruscene::geo::{Polygon, XYPolygon};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
@@ -450,4 +452,68 @@ fn a_point_query_rejects_a_within_line_query() {
         )
         .is_err()
     );
+}
+
+/// An indexed cartesian point field.
+fn cartesian_point(x: f32, y: f32) -> Vec<Field> {
+    xy_point::point_indexable_fields("shape", x, y).unwrap()
+}
+
+/// Three cartesian point documents: (0,0), (80,80) and a two-valued
+/// (15,15)+(80,80).
+fn cartesian_points() -> Vec<Vec<Field>> {
+    vec![
+        cartesian_point(0.0, 0.0),
+        cartesian_point(80.0, 80.0),
+        [cartesian_point(15.0, 15.0), cartesian_point(80.0, 80.0)].concat(),
+    ]
+}
+
+#[test]
+fn a_cartesian_point_box_query_filters_on_both_coordinates() {
+    let directory = index(&cartesian_points());
+    let query = xy_point::new_box_query("shape", 0.0, 30.0, 0.0, 30.0).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), vec![0, 2]);
+}
+
+#[test]
+fn a_cartesian_point_distance_query_uses_the_circle() {
+    let directory = index(&cartesian_points());
+    let near = xy_point::new_distance_query("shape", 15.0, 15.0, 20.0).unwrap();
+    assert_eq!(hits(&directory, near.as_ref()).unwrap(), vec![2]);
+
+    let tiny = xy_point::new_distance_query("shape", 0.0, 0.0, 1.0).unwrap();
+    assert_eq!(hits(&directory, tiny.as_ref()).unwrap(), vec![0]);
+}
+
+#[test]
+fn a_cartesian_point_polygon_query_selects_one_coordinate_pair() {
+    let directory = index(&cartesian_points());
+    let around = XYPolygon::new(
+        vec![5.0, 25.0, 25.0, 5.0, 5.0],
+        vec![5.0, 5.0, 25.0, 25.0, 5.0],
+        Vec::new(),
+    )
+    .unwrap();
+    let query = xy_point::new_polygon_query("shape", &[&around]).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), vec![2]);
+}
+
+#[test]
+fn a_cartesian_point_geometry_query_matches_the_union_of_its_polygons() {
+    let directory = index(&cartesian_points());
+    let first = XYPolygon::new(
+        vec![0.0, 5.0, 5.0, 0.0, 0.0],
+        vec![0.0, 0.0, 5.0, 5.0, 0.0],
+        Vec::new(),
+    )
+    .unwrap();
+    let second = XYPolygon::new(
+        vec![70.0, 85.0, 85.0, 70.0, 70.0],
+        vec![70.0, 70.0, 85.0, 85.0, 70.0],
+        Vec::new(),
+    )
+    .unwrap();
+    let query = xy_point::new_polygon_query("shape", &[&first, &second]).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), vec![0, 1, 2]);
 }

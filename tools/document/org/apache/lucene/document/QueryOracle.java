@@ -148,6 +148,13 @@ public final class QueryOracle {
           }
           return;
         }
+      case "xyPoint/point":
+        {
+          pending.add(
+              new org.apache.lucene.document.XYPointField(
+                  "shape", Float.parseFloat(p[3]), Float.parseFloat(p[4])));
+          return;
+        }
       default:
         throw new IllegalArgumentException("unknown field " + p[1] + "/" + p[2]);
     }
@@ -230,6 +237,28 @@ public final class QueryOracle {
             "shape",
             relation,
             new org.apache.lucene.geo.Point(Double.parseDouble(p[4]), Double.parseDouble(p[5])));
+      case "xyPoint/box":
+        return org.apache.lucene.document.XYPointField.newBoxQuery(
+            "shape",
+            Float.parseFloat(p[4]),
+            Float.parseFloat(p[5]),
+            Float.parseFloat(p[6]),
+            Float.parseFloat(p[7]));
+      case "xyPoint/distance":
+        return org.apache.lucene.document.XYPointField.newDistanceQuery(
+            "shape", Float.parseFloat(p[4]), Float.parseFloat(p[5]), Float.parseFloat(p[6]));
+      case "xyPoint/polygon":
+        return org.apache.lucene.document.XYPointField.newPolygonQuery(
+            "shape", org.apache.lucene.geo.Shapes.xyFromLonLat(p[4]));
+      case "xyPoint/multipolygon":
+        {
+          String[] wkts = p[4].split("#");
+          XYPolygon[] polygons = new XYPolygon[wkts.length];
+          for (int i = 0; i < wkts.length; i++) {
+            polygons[i] = org.apache.lucene.geo.Shapes.xyFromLonLat(wkts[i]);
+          }
+          return org.apache.lucene.document.XYPointField.newPolygonQuery("shape", polygons);
+        }
       case "latLonShape/box":
         return LatLonShape.newBoxQuery(
             "shape",
