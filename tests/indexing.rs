@@ -1154,3 +1154,96 @@ fn writes_and_reads_back_vector_values() {
     assert_eq!(reader.vector(field_number, 1), Some(vec![-1.5, 0.0, 4.25]));
     assert_eq!(reader.vector(field_number, 2), None);
 }
+
+#[test]
+fn vector_values_round_trip_through_the_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::vector(
+        "embedding",
+        &[1.0, 2.0, 3.0],
+        VectorSimilarityFunction::DotProduct,
+    ));
+    writer.add_document(first).unwrap();
+
+    // A document with no vector for the field leaves a gap.
+    let mut second = Document::new();
+    second.add(Field::text("body", "no vector here"));
+    writer.add_document(second).unwrap();
+
+    let mut third = Document::new();
+    third.add(Field::vector(
+        "embedding",
+        &[-4.0, 0.5, 8.0],
+        VectorSimilarityFunction::DotProduct,
+    ));
+    writer.add_document(third).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 3);
+
+    // The field is registered in the field infos as a vector field.
+    let info = reader
+        .field_info("embedding")
+        .expect("vector field is registered");
+    assert_eq!(info.vector_dimensions(), Some(3));
+    assert_eq!(
+        info.vector_similarity(),
+        Some(VectorSimilarityFunction::DotProduct)
+    );
+
+    let values = reader
+        .vector_values("embedding")
+        .expect("embedding is a vector field");
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0], Some(vec![1.0, 2.0, 3.0]));
+    assert_eq!(values[1], None);
+    assert_eq!(values[2], Some(vec![-4.0, 0.5, 8.0]));
+
+    // Non-vector and unknown fields yield no vector values.
+    assert_eq!(reader.vector_values("body"), None);
+    assert_eq!(reader.vector_values("missing"), None);
+}
+
+#[test]
+fn vector_values_survive_a_merge() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [1.0f32, 2.0] {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value, value + 1.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    for value in [3.0f32, 4.0] {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value, value + 1.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    assert_eq!(reader.num_docs(), 4);
+    let values = reader.vector_values("v").unwrap();
+    assert_eq!(values[0], Some(vec![1.0, 2.0]));
+    assert_eq!(values[1], Some(vec![2.0, 3.0]));
+    assert_eq!(values[2], Some(vec![3.0, 4.0]));
+    assert_eq!(values[3], Some(vec![4.0, 5.0]));
+}

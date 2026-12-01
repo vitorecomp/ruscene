@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::codecs::{
-    DocValuesColumn, FieldPoints, FieldPostings, Posting, TermVector, sorted_column,
+    DocValuesColumn, FieldPoints, FieldPostings, FieldVectors, Posting, TermVector, sorted_column,
     sorted_set_column,
 };
 use crate::error::Result;
@@ -48,6 +48,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
     let mut term_vectors = BTreeMap::new();
     let mut doc_values = BTreeMap::new();
     let mut points = Vec::new();
+    let mut vectors = Vec::new();
     for name in &names {
         let info = reader
             .field_info(name)
@@ -190,6 +191,30 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
                 points: field_points,
             });
         }
+
+        if let Some(dims) = info.vector_dimensions() {
+            let similarity = info
+                .vector_similarity()
+                .expect("a vector field records its similarity");
+            let mut field_vectors = Vec::new();
+            if let Some(source) = reader.vector_values(name) {
+                for (doc, vector) in source.into_iter().enumerate() {
+                    let Some(vector) = vector else {
+                        continue;
+                    };
+                    let merged = doc_map[doc];
+                    if merged >= 0 {
+                        field_vectors.push((vector, merged));
+                    }
+                }
+            }
+            vectors.push(FieldVectors {
+                field_number: number,
+                dims,
+                similarity,
+                vectors: field_vectors,
+            });
+        }
     }
 
     let stored = (0..max_doc)
@@ -210,7 +235,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         term_vectors,
         doc_values,
         points,
-        vectors: Vec::new(),
+        vectors,
         max_doc: merged_max_doc,
     })
 }

@@ -50,10 +50,10 @@ pub struct VectorValuesFiles {
 
 /// Encodes `fields` into a vector metadata and data payload.
 ///
-/// The `.vec` payload holds, per field, `doc_count * dims` little-endian `f32`
+/// The `.vec` payload holds, per field, `count * dims` little-endian `f32`
 /// values in ascending document order. The `.vem` payload records each field's
-/// number, dimensions, similarity, document count, and the offset and length of
-/// its slice of `.vec`.
+/// number, dimensions, similarity, vector count, the offset and length of its
+/// slice of `.vec`, and the ascending document ids that own those vectors.
 pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
     let mut vec_data = Vec::new();
     let mut vem = ByteArrayDataOutput::new();
@@ -65,8 +65,25 @@ pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
                 field.field_number
             )));
         }
+        // Write vectors in ascending document order so the reader can map a
+        // document id back to its slot in the `.vec` payload.
+        let mut ordered: Vec<(i32, &[f32])> = field
+            .vectors
+            .iter()
+            .map(|(vector, doc)| (*doc, vector.as_slice()))
+            .collect();
+        ordered.sort_by_key(|(doc, _)| *doc);
+        for (doc, _) in &ordered {
+            if *doc < 0 {
+                return Err(Error::corrupt(format!(
+                    "negative document id {doc} in vector field {}",
+                    field.field_number
+                )));
+            }
+        }
+
         let offset = vec_data.len();
-        for (vector, _doc) in &field.vectors {
+        for (_, vector) in &ordered {
             if vector.len() != field.dims {
                 return Err(Error::corrupt(format!(
                     "vector in field {} has {} dimensions, expected {}",
@@ -75,7 +92,7 @@ pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
                     field.dims
                 )));
             }
-            for value in vector {
+            for value in *vector {
                 vec_data.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -83,10 +100,13 @@ pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
 
         vem.write_vint(field.field_number)?;
         vem.write_vint(field.dims as i32)?;
-        vem.write_vint(similarity_to_code(field.similarity))?;
-        vem.write_vlong(field.vectors.len() as i64)?;
+        vem.write_vint(field.similarity.code())?;
+        vem.write_vlong(ordered.len() as i64)?;
         vem.write_vlong(offset as i64)?;
         vem.write_vlong(byte_len as i64)?;
+        for (doc, _) in &ordered {
+            vem.write_vlong(*doc as i64)?;
+        }
     }
     Ok(VectorValuesFiles {
         vec: vec_data,
@@ -101,11 +121,12 @@ pub struct VectorValuesReader {
 }
 
 /// One field's validated location within the `.vec` payload.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FieldMeta {
     dims: usize,
     similarity: VectorSimilarityFunction,
-    doc_count: usize,
+    /// The document ids that have a vector, in ascending order.
+    docs: Vec<i32>,
     offset: usize,
 }
 
@@ -128,7 +149,7 @@ impl VectorValuesReader {
             let field_number = input.read_vint()?;
             let dims = input.read_vint()?;
             let similarity_code = input.read_vint()?;
-            let doc_count = input.read_vlong()?;
+            let vector_count = input.read_vlong()?;
             let offset = input.read_vlong()?;
             let byte_len = input.read_vlong()?;
 
@@ -137,25 +158,25 @@ impl VectorValuesReader {
                     "invalid vector dims for field {field_number}: {dims}"
                 )));
             }
-            let similarity = code_to_similarity(similarity_code)?;
-            if doc_count < 0 || offset < 0 || byte_len < 0 {
+            let similarity = VectorSimilarityFunction::from_code(similarity_code)?;
+            if vector_count < 0 || offset < 0 || byte_len < 0 {
                 return Err(Error::corrupt(format!(
                     "negative vector metadata for field {field_number}"
                 )));
             }
             let dims = dims as usize;
-            let doc_count = doc_count as usize;
+            let vector_count = vector_count as usize;
             let offset = offset as usize;
             let byte_len = byte_len as usize;
 
-            let expected = doc_count
+            let expected = vector_count
                 .checked_mul(dims)
                 .and_then(|count| count.checked_mul(4))
                 .ok_or_else(|| Error::corrupt("vector data length overflows"))?;
             if byte_len != expected {
                 return Err(Error::corrupt(format!(
                     "vector data length mismatch for field {field_number}: \
-                     {byte_len} bytes for {doc_count} docs x {dims} dims"
+                     {byte_len} bytes for {vector_count} docs x {dims} dims"
                 )));
             }
             let end = offset
@@ -167,12 +188,23 @@ impl VectorValuesReader {
                 )));
             }
 
+            let mut docs = Vec::with_capacity(vector_count);
+            for _ in 0..vector_count {
+                let doc = input.read_vlong()?;
+                if doc < 0 {
+                    return Err(Error::corrupt(format!(
+                        "negative document id {doc} in vector field {field_number}"
+                    )));
+                }
+                docs.push(doc as i32);
+            }
+
             fields.insert(
                 field_number,
                 FieldMeta {
                     dims,
                     similarity,
-                    doc_count,
+                    docs,
                     offset,
                 },
             );
@@ -198,15 +230,13 @@ impl VectorValuesReader {
         self.fields.get(&field_number).map(|meta| meta.similarity)
     }
 
-    /// The vector of `doc` (its 0-based ordinal) in `field_number`.
+    /// The vector of document `doc` in `field_number`.
     ///
-    /// Returns `None` when the field is absent or the doc is out of range.
+    /// Returns `None` when the field is absent or `doc` has no vector.
     pub fn vector(&self, field_number: i32, doc: i32) -> Option<Vec<f32>> {
         let meta = self.fields.get(&field_number)?;
-        if doc < 0 || doc as usize >= meta.doc_count {
-            return None;
-        }
-        let start = meta.offset + doc as usize * meta.dims * 4;
+        let ordinal = meta.docs.binary_search(&doc).ok()?;
+        let start = meta.offset + ordinal * meta.dims * 4;
         let end = start + meta.dims * 4;
         let bytes = self.vec.get(start..end)?;
         // `end - start == dims * 4`, so `as_chunks` leaves no remainder.
@@ -219,28 +249,12 @@ impl VectorValuesReader {
                 .collect(),
         )
     }
-}
 
-/// Maps a similarity function to the code stored on disk.
-fn similarity_to_code(similarity: VectorSimilarityFunction) -> i32 {
-    match similarity {
-        VectorSimilarityFunction::Euclidean => 0,
-        VectorSimilarityFunction::Cosine => 1,
-        VectorSimilarityFunction::DotProduct => 2,
-        VectorSimilarityFunction::MaximumInnerProduct => 3,
-    }
-}
-
-/// Maps an on-disk similarity code back to a similarity function.
-fn code_to_similarity(code: i32) -> Result<VectorSimilarityFunction> {
-    match code {
-        0 => Ok(VectorSimilarityFunction::Euclidean),
-        1 => Ok(VectorSimilarityFunction::Cosine),
-        2 => Ok(VectorSimilarityFunction::DotProduct),
-        3 => Ok(VectorSimilarityFunction::MaximumInnerProduct),
-        _ => Err(Error::corrupt(format!(
-            "unknown vector similarity code: {code}"
-        ))),
+    /// The document ids that have a vector in `field_number`, ascending.
+    pub fn doc_ids(&self, field_number: i32) -> Option<&[i32]> {
+        self.fields
+            .get(&field_number)
+            .map(|meta| meta.docs.as_slice())
     }
 }
 
@@ -333,15 +347,34 @@ mod tests {
     #[test]
     fn unknown_similarity_code_is_rejected() {
         let mut vem = ByteArrayDataOutput::new();
-        vem.write_vint(1).unwrap();
-        vem.write_vint(0).unwrap();
-        vem.write_vint(2).unwrap();
+        vem.write_vint(1).unwrap(); // field count
+        vem.write_vint(0).unwrap(); // field number
+        vem.write_vint(2).unwrap(); // dims
         vem.write_vint(9).unwrap(); // not a known similarity code
-        vem.write_vlong(1).unwrap();
-        vem.write_vlong(0).unwrap();
-        vem.write_vlong(8).unwrap();
+        vem.write_vlong(1).unwrap(); // vector count
+        vem.write_vlong(0).unwrap(); // offset
+        vem.write_vlong(8).unwrap(); // byte length
+        vem.write_vlong(0).unwrap(); // doc id
         let vec = vec![0u8; 8];
         assert!(VectorValuesReader::open(&vem.into_bytes(), &vec).is_err());
+    }
+
+    #[test]
+    fn sparse_documents_round_trip_by_document_id() {
+        let files = write_all(&[FieldVectors {
+            field_number: 0,
+            dims: 2,
+            similarity: VectorSimilarityFunction::Euclidean,
+            // Doc 1 has no vector; the reader must still map docs 0 and 2.
+            vectors: vec![(vec![1.0, 2.0], 0), (vec![3.0, 4.0], 2)],
+        }])
+        .unwrap();
+        let reader = VectorValuesReader::open(&files.vem, &files.vec).unwrap();
+        assert_eq!(reader.doc_ids(0), Some([0, 2].as_slice()));
+        assert_eq!(reader.vector(0, 0), Some(vec![1.0, 2.0]));
+        assert_eq!(reader.vector(0, 1), None);
+        assert_eq!(reader.vector(0, 2), Some(vec![3.0, 4.0]));
+        assert_eq!(reader.vector(0, 3), None);
     }
 
     #[test]

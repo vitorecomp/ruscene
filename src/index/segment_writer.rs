@@ -173,6 +173,13 @@ impl SegmentWriter {
             info.put_attribute("points_dims", field_type.point_num_dims().to_string());
             info.put_attribute("points_bytes", field_type.point_bytes_per_dim().to_string());
         }
+        if field_type.has_vector() {
+            info.put_attribute("vector_dims", field_type.vector_dimensions().to_string());
+            info.put_attribute(
+                "vector_similarity",
+                field_type.vector_similarity().code().to_string(),
+            );
+        }
         self.infos.push(info);
         Ok(number)
     }

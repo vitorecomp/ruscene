@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::store::{DataInput, DataOutput};
 
+use super::VectorSimilarityFunction;
+
 /// Bit flags packed into the `bits` byte of a serialized [`FieldInfo`].
 const BIT_STORE_TERM_VECTOR: u8 = 0x01;
 const BIT_OMIT_NORMS: u8 = 0x02;
@@ -203,6 +205,23 @@ impl FieldInfo {
     /// Whether payloads are stored for this field.
     pub fn has_payloads(&self) -> bool {
         self.store_payloads
+    }
+
+    /// The number of vector dimensions recorded for this field, if any.
+    pub fn vector_dimensions(&self) -> Option<usize> {
+        self.attribute("vector_dims")
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// The recorded vector similarity function, if any.
+    pub fn vector_similarity(&self) -> Option<VectorSimilarityFunction> {
+        let code = self.attribute("vector_similarity")?.parse().ok()?;
+        VectorSimilarityFunction::from_code(code).ok()
+    }
+
+    /// Whether this field carries dense vector values.
+    pub fn has_vector(&self) -> bool {
+        self.vector_dimensions().is_some_and(|dims| dims > 0)
     }
 
     /// The codec attributes attached to this field.

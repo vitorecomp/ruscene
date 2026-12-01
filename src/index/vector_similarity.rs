@@ -8,6 +8,8 @@
 //! vectors are **more** similar (Lucene semantics), so callers can rank
 //! candidates by descending score regardless of the function chosen.
 
+use crate::error::{Error, Result};
+
 /// How the similarity between two dense vectors is measured.
 ///
 /// The variants mirror Lucene's `VectorSimilarityFunction` constants; see the
@@ -72,6 +74,31 @@ impl VectorSimilarityFunction {
                 let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
                 dot.max(0.0)
             }
+        }
+    }
+
+    /// The stable on-disk code for this similarity function.
+    ///
+    /// `0` Euclidean, `1` Cosine, `2` DotProduct, `3` MaximumInnerProduct.
+    pub const fn code(self) -> i32 {
+        match self {
+            VectorSimilarityFunction::Euclidean => 0,
+            VectorSimilarityFunction::Cosine => 1,
+            VectorSimilarityFunction::DotProduct => 2,
+            VectorSimilarityFunction::MaximumInnerProduct => 3,
+        }
+    }
+
+    /// Decodes an on-disk code produced by [`VectorSimilarityFunction::code`].
+    pub fn from_code(code: i32) -> Result<Self> {
+        match code {
+            0 => Ok(VectorSimilarityFunction::Euclidean),
+            1 => Ok(VectorSimilarityFunction::Cosine),
+            2 => Ok(VectorSimilarityFunction::DotProduct),
+            3 => Ok(VectorSimilarityFunction::MaximumInnerProduct),
+            other => Err(Error::corrupt(format!(
+                "unknown vector similarity code: {other}"
+            ))),
         }
     }
 }

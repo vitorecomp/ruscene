@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::codecs::{
     CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
     POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, PostingsEnum,
-    PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, check_footer,
-    check_index_header, compound_entries_file_name, doc_values, live_docs, norms, stored_fields,
-    term_vectors,
+    PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_VALUES_CODEC,
+    VECTOR_VALUES_VERSION, VectorValuesReader, check_footer, check_index_header,
+    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -59,6 +59,7 @@ struct SegmentReader {
     term_vectors: BTreeMap<i32, Vec<TermVector>>,
     doc_values: BTreeMap<i32, DocValuesColumn>,
     points: Option<PointsReader>,
+    vectors: Option<VectorValuesReader>,
     live: Vec<bool>,
     doc_base: i32,
 }
@@ -207,6 +208,26 @@ impl SegmentReader {
             None
         };
 
+        let vectors = if directory.file_exists(&format!("{name}.vem")) {
+            let vem = read_framed_payload(
+                directory,
+                &format!("{name}.vem"),
+                id,
+                VECTOR_VALUES_CODEC,
+                VECTOR_VALUES_VERSION,
+            )?;
+            let vec = read_framed_payload(
+                directory,
+                &format!("{name}.vec"),
+                id,
+                VECTOR_VALUES_CODEC,
+                VECTOR_VALUES_VERSION,
+            )?;
+            Some(VectorValuesReader::open(&vem, &vec)?)
+        } else {
+            None
+        };
+
         let live = match info.live_docs_file() {
             Some(file) => {
                 let mut input =
@@ -243,6 +264,7 @@ impl SegmentReader {
             term_vectors,
             doc_values,
             points,
+            vectors,
             live,
             doc_base,
         })
@@ -449,6 +471,39 @@ impl IndexReader {
         });
         points.sort_by_key(|(doc, _)| *doc);
         points
+    }
+
+    /// Every document's dense vector for `field`, indexed by global document
+    /// id, or `None` when `field` is not a vector field.
+    ///
+    /// A document that has no vector for the field (or is deleted) holds
+    /// `None`.
+    pub fn vector_values(&self, field: &str) -> Option<Vec<Option<Vec<f32>>>> {
+        let mut found = false;
+        let mut values: Vec<Option<Vec<f32>>> = vec![None; self.max_doc() as usize];
+        for segment in &self.segments {
+            let Some(reader) = &segment.vectors else {
+                continue;
+            };
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            if reader.dims(number).is_none() {
+                continue;
+            }
+            found = true;
+            let base = segment.doc_base;
+            for local in 0..segment.max_doc() {
+                if !segment.is_live(local as usize) {
+                    continue;
+                }
+                if let Some(vector) = reader.vector(number, local) {
+                    values[(base + local) as usize] = Some(vector);
+                }
+            }
+        }
+        found.then_some(values)
     }
 
     /// Every distinct term indexed for `field`, sorted.
