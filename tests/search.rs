@@ -3,12 +3,12 @@
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
-    AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery,
-    FieldExistsQuery, FuzzyQuery, IndexSearcher, IntervalQuery, Intervals, KnnFloatVectorQuery,
-    LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur,
-    PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery,
-    SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery, TermRangeQuery, TopScoreCollector,
-    TotalHitCountCollector, WildcardQuery,
+    AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
+    DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, IndexSearcher, IntervalQuery, Intervals,
+    KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
+    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort,
+    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery,
+    TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -1790,4 +1790,151 @@ fn knn_float_vector_query_rejects_wrong_dimensions() {
 
     let query = KnnFloatVectorQuery::new("v", vec![1.0, 2.0, 3.0], 1);
     assert!(searcher.search(&query, 10).is_err());
+}
+
+/// Deterministic pseudo-random vectors for the KNN tests.
+fn pseudo_random_vectors(count: usize, dims: usize, seed: u64) -> Vec<Vec<f32>> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut vector = Vec::with_capacity(dims);
+        for _ in 0..dims {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            vector.push(((bits >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0);
+        }
+        out.push(vector);
+    }
+    out
+}
+
+/// The Euclidean similarity, matching `VectorSimilarityFunction::Euclidean`.
+fn euclidean_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let sum_sq: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+    1.0 / (1.0 + sum_sq)
+}
+
+#[test]
+fn graph_backed_knn_matches_brute_force() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let vectors = pseudo_random_vectors(40, 4, 0x1234_5678);
+    for vector in &vectors {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            vector,
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    // A commit writes a `.vex` graph, so the query takes the graph path.
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let query = vec![0.3f32, -0.2, 0.1, 0.05];
+    let k = 5;
+    // Rank the brute-force scores the same way the searcher does.
+    let mut ranked: Vec<(i32, f32)> = vectors
+        .iter()
+        .enumerate()
+        .map(|(doc, vector)| (doc as i32, euclidean_similarity(vector, &query)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let expected_docs: Vec<i32> = ranked.iter().take(k).map(|&(doc, _)| doc).collect();
+
+    let top = searcher
+        .search(&KnnFloatVectorQuery::new("v", query, k), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), expected_docs);
+}
+
+#[test]
+fn graph_backed_knn_spans_segments() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [0.0f32, 1.0, 2.0] {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value, 0.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    for value in [3.0f32, 4.0, 5.0] {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value, 0.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 2);
+    let searcher = IndexSearcher::new(reader);
+
+    // The global top four come from both segments, in nearest-first order.
+    let top = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 4), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![0, 1, 2, 3]);
+    assert_eq!(top.total_hits, 4);
+
+    let all = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 6), 10)
+        .unwrap();
+    assert_eq!(all.doc_ids(), vec![0, 1, 2, 3, 4, 5]);
+
+    let best = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 1), 10)
+        .unwrap();
+    assert_eq!(best.doc_ids(), vec![0]);
+}
+
+#[test]
+fn knn_excludes_deleted_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in 0..6 {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value as f32, 0.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        let tag = if value % 2 == 0 { "keep" } else { "drop" };
+        document.add(Field::string("tag", tag));
+        writer.add_document(document).unwrap();
+    }
+    writer.delete_documents("tag", "drop");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Only the even-numbered documents survive; doc 1 and 3 are dropped.
+    let top = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 6), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![0, 2, 4]);
+}
+
+#[test]
+fn knn_ef_search_is_configurable() {
+    let query = KnnFloatVectorQuery::new("v", vec![1.0, 0.0], 3);
+    assert_eq!(query.field(), "v");
+    assert_eq!(query.k(), 3);
+    assert_eq!(query.query_vector(), &[1.0, 0.0]);
+    assert_eq!(query.ef_search(), DEFAULT_EF_SEARCH);
+
+    let tuned = query.with_ef_search(20);
+    assert_eq!(tuned.ef_search(), 20);
 }

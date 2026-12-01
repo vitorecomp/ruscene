@@ -34,7 +34,7 @@ pub use index_searcher::IndexSearcher;
 pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use more_like_this::MoreLikeThis;
 pub use query::{
-    AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery,
+    AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
     DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, KnnFloatVectorQuery, MatchAllDocsQuery,
     MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
     RegexpQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,

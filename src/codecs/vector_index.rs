@@ -391,6 +391,76 @@ impl VectorIndexReader {
             .get(level)
             .map(Vec::as_slice)
     }
+
+    /// The `k` nodes nearest the query, as `(doc, distance)` pairs sorted by
+    /// ascending distance.
+    ///
+    /// `distance(doc)` returns the query distance of node `doc`, where a lower
+    /// value means closer. `ef` is the search beam width (raised to at least
+    /// `k`); a larger `ef` trades time for recall. An unknown field, an empty
+    /// graph, or `k == 0` yields no results.
+    pub fn search(
+        &self,
+        field_number: i32,
+        k: usize,
+        ef: usize,
+        distance: &impl Fn(i32) -> f32,
+    ) -> Vec<(i32, f32)> {
+        let Some(graph) = self.fields.get(&field_number) else {
+            return Vec::new();
+        };
+        if graph.nodes.is_empty() || k == 0 {
+            return Vec::new();
+        }
+        let ef = ef.max(k).max(1);
+
+        // Greedy descent from the top level down to level 1.
+        let mut current = graph.entry_point;
+        let mut current_distance = distance(current);
+        for level in (1..=graph.max_level).rev() {
+            loop {
+                let mut changed = false;
+                let neighbors = graph
+                    .nodes
+                    .get(&current)
+                    .and_then(|node| node.neighbors.get(level))
+                    .cloned()
+                    .unwrap_or_default();
+                for neighbor in neighbors {
+                    let d = distance(neighbor);
+                    if d < current_distance {
+                        current = neighbor;
+                        current_distance = d;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        // Beam search at level 0, reusing the shared graph walk.
+        let found = crate::util::hnsw::search_level(
+            &[current as u32],
+            ef,
+            0,
+            &|node: u32| distance(node as i32),
+            &|node: u32, level: usize| {
+                graph
+                    .nodes
+                    .get(&(node as i32))
+                    .and_then(|node| node.neighbors.get(level))
+                    .map(|list| list.iter().map(|&n| n as u32).collect())
+                    .unwrap_or_default()
+            },
+        );
+        found
+            .into_iter()
+            .take(k)
+            .map(|(doc, d)| (doc as i32, d))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -570,5 +640,40 @@ mod tests {
         let graph = build_graph(&field, 16, 100);
         assert_eq!(graph.entry_point, -1);
         assert!(graph.nodes.is_empty());
+    }
+
+    #[test]
+    fn search_returns_the_nearest_nodes_by_distance() {
+        // A line of points; distances are the raw coordinate difference so the
+        // ordering is easy to reason about.
+        let field = FieldVectors {
+            field_number: 1,
+            dims: 1,
+            similarity: VectorSimilarityFunction::Euclidean,
+            vectors: vec![
+                (vec![0.0], 0),
+                (vec![1.0], 1),
+                (vec![2.0], 2),
+                (vec![3.0], 3),
+                (vec![4.0], 4),
+            ],
+        };
+        let graph = build_graph(&field, 8, 32);
+        let payload = write_all(std::slice::from_ref(&graph)).unwrap();
+        let reader = VectorIndexReader::open(&payload).unwrap();
+
+        // Distance from the query point 2.4: |value - 2.4|.
+        let found = reader.search(1, 3, 32, &|doc| {
+            let value = doc as f32;
+            (value - 2.4).abs()
+        });
+        assert_eq!(
+            found.iter().map(|&(doc, _)| doc).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+
+        // k = 0 and an unknown field yield nothing.
+        assert!(reader.search(1, 0, 32, &|doc| doc as f32).is_empty());
+        assert!(reader.search(42, 3, 32, &|doc| doc as f32).is_empty());
     }
 }

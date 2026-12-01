@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
 use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
@@ -1268,10 +1268,10 @@ impl Query for NumericRangeQuery {
 
 /// Finds the `k` nearest-neighbour documents to a query vector.
 ///
-/// Lucene's `KnnFloatVectorQuery`, evaluated exhaustively: every live document
-/// with a vector for the field is scored by the field's similarity function and
-/// the best `k` documents are returned. This is the flat scan Lucene falls back
-/// to; a graph-backed path can replace it without changing the query type.
+/// Lucene's `KnnFloatVectorQuery`. Each segment is searched through its HNSW
+/// graph when one was written, using an `ef_search` beam, and by a flat scan
+/// otherwise; either way the field's similarity function scores the candidates
+/// and the best `k` documents are returned.
 ///
 /// The field must be a dense vector field (see
 /// [`Field::vector`](crate::document::Field::vector)). A query vector whose
@@ -1281,7 +1281,11 @@ pub struct KnnFloatVectorQuery {
     field: String,
     query_vector: Vec<f32>,
     k: usize,
+    ef_search: usize,
 }
+
+/// The default search beam width (`efSearch`) for a graph-backed KNN query.
+pub const DEFAULT_EF_SEARCH: usize = 100;
 
 impl KnnFloatVectorQuery {
     /// Creates a query for the `k` documents nearest `query_vector` in `field`.
@@ -1290,7 +1294,17 @@ impl KnnFloatVectorQuery {
             field: field.into(),
             query_vector,
             k,
+            ef_search: DEFAULT_EF_SEARCH,
         }
+    }
+
+    /// Sets the search beam width (`efSearch`) used when a graph is available.
+    ///
+    /// A larger beam explores more of the graph and improves recall at the cost
+    /// of speed; it is raised to at least `k`.
+    pub fn with_ef_search(mut self, ef_search: usize) -> Self {
+        self.ef_search = ef_search;
+        self
     }
 
     /// The field being searched.
@@ -1307,49 +1321,18 @@ impl KnnFloatVectorQuery {
     pub fn k(&self) -> usize {
         self.k
     }
+
+    /// The search beam width.
+    pub fn ef_search(&self) -> usize {
+        self.ef_search
+    }
 }
 
 impl Query for KnnFloatVectorQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        if self.k == 0 {
-            return Ok(Vec::new());
-        }
-        let reader = searcher.reader();
-        let Some(info) = reader.field_info(&self.field) else {
-            return Ok(Vec::new());
-        };
-        let Some(similarity) = info.vector_similarity() else {
-            return Ok(Vec::new());
-        };
-        let Some(dims) = info.vector_dimensions() else {
-            return Ok(Vec::new());
-        };
-        if self.query_vector.len() != dims {
-            return Err(Error::illegal_argument(format!(
-                "query vector has {} dimensions but field \"{}\" has {dims}",
-                self.query_vector.len(),
-                self.field
-            )));
-        }
-        let Some(values) = reader.vector_values(&self.field) else {
-            return Ok(Vec::new());
-        };
-
-        let mut scored: Vec<(i32, f32)> = values
-            .into_iter()
-            .enumerate()
-            .filter_map(|(doc, vector)| {
-                let vector = vector?;
-                Some((doc as i32, similarity.compare(&vector, &self.query_vector)))
-            })
-            .collect();
-
-        // Best score first, ties broken by ascending document id, then keep the
-        // top `k` — the set the searcher ranks in score order.
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        scored.truncate(self.k);
-        scored.sort_unstable_by_key(|&(doc, _)| doc);
-        Ok(scored)
+        searcher
+            .reader()
+            .knn_search(&self.field, &self.query_vector, self.k, self.ef_search)
     }
 
     fn describe(&self) -> String {

@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::codecs::{
     CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
     POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, PostingsEnum,
-    PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_VALUES_CODEC,
-    VECTOR_VALUES_VERSION, VectorValuesReader, check_footer, check_index_header,
-    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
+    PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
+    VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
+    VectorValuesReader, check_footer, check_index_header, compound_entries_file_name, doc_values,
+    live_docs, norms, stored_fields, term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -60,6 +61,7 @@ struct SegmentReader {
     doc_values: BTreeMap<i32, DocValuesColumn>,
     points: Option<PointsReader>,
     vectors: Option<VectorValuesReader>,
+    graph: Option<VectorIndexReader>,
     live: Vec<bool>,
     doc_base: i32,
 }
@@ -228,6 +230,19 @@ impl SegmentReader {
             None
         };
 
+        let graph = if directory.file_exists(&format!("{name}.vex")) {
+            let vex = read_framed_payload(
+                directory,
+                &format!("{name}.vex"),
+                id,
+                VECTOR_INDEX_CODEC,
+                VECTOR_INDEX_VERSION,
+            )?;
+            Some(VectorIndexReader::open(&vex)?)
+        } else {
+            None
+        };
+
         let live = match info.live_docs_file() {
             Some(file) => {
                 let mut input =
@@ -265,6 +280,7 @@ impl SegmentReader {
             doc_values,
             points,
             vectors,
+            graph,
             live,
             doc_base,
         })
@@ -504,6 +520,84 @@ impl IndexReader {
             }
         }
         found.then_some(values)
+    }
+
+    /// The `k` documents nearest `query` in `field`, in ascending document order.
+    ///
+    /// Each segment is searched through its HNSW graph when the segment has one,
+    /// and by a flat scan of its vectors otherwise, so an index written without a
+    /// graph still answers. `ef` is the search beam width (graph path only).
+    ///
+    /// The result holds global document ids scored by the field's similarity
+    /// function, truncated to the `k` best; a deleted document, or one with no
+    /// vector for the field, is never returned. A non-vector field yields an
+    /// empty result, and a query whose length differs from the field's dimensions
+    /// is an illegal argument.
+    pub fn knn_search(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> Result<Vec<(i32, f32)>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut scored: Vec<(i32, f32)> = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let Some(similarity) = info.vector_similarity() else {
+                continue;
+            };
+            let Some(dims) = info.vector_dimensions() else {
+                continue;
+            };
+            if query.len() != dims {
+                return Err(Error::illegal_argument(format!(
+                    "query vector has {} dimensions but field \"{field}\" has {dims}",
+                    query.len()
+                )));
+            }
+            let number = info.number();
+            let vectors = segment.vectors.as_ref();
+            let base = segment.doc_base;
+
+            // The graph keys its nodes by segment-local document id; the
+            // similarity score is negated to form a distance (lower is closer).
+            if let Some(graph) = &segment.graph
+                && graph.node_count(number).is_some_and(|count| count > 0)
+            {
+                let distance = |local: i32| -> f32 {
+                    match vectors.and_then(|reader| reader.vector(number, local)) {
+                        Some(vector) => -similarity.compare(&vector, query),
+                        None => f32::INFINITY,
+                    }
+                };
+                for (local, distance) in graph.search(number, k, ef, &distance) {
+                    if segment.is_live(local as usize) {
+                        scored.push((base + local, -distance));
+                    }
+                }
+                continue;
+            }
+
+            // Flat fallback: score every live document's vector for the field.
+            for local in 0..segment.max_doc() {
+                if !segment.is_live(local as usize) {
+                    continue;
+                }
+                if let Some(vector) = vectors.and_then(|reader| reader.vector(number, local)) {
+                    scored.push((base + local, similarity.compare(&vector, query)));
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(k);
+        scored.sort_unstable_by_key(|&(doc, _)| doc);
+        Ok(scored)
     }
 
     /// Every distinct term indexed for `field`, sorted.
