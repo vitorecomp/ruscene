@@ -6,6 +6,7 @@ pub mod analyzer;
 pub mod char_filter;
 pub mod classic;
 pub mod compound;
+pub mod czech;
 pub mod hyphenation;
 pub mod indic;
 pub mod languages;
@@ -36,15 +37,17 @@ pub use compound::{
     DEFAULT_MAX_SUBWORD_SIZE, DEFAULT_MIN_SUBWORD_SIZE, DEFAULT_MIN_WORD_SIZE,
     DictionaryCompoundWordTokenFilter, TOKEN_TYPE_SUBWORD, WordSet,
 };
+pub use czech::{CzechStemFilter, CzechStemmer};
 pub use hyphenation::{
     ExceptionItem, Hyphen, Hyphenation, HyphenationCompoundWordTokenFilter, HyphenationTree,
     PatternParser, TernaryTree,
 };
 pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use languages::{
-    ArabicAnalyzer, BengaliAnalyzer, GalicianAnalyzer, HindiAnalyzer, PersianAnalyzer,
-    PortugueseAnalyzer, SoraniAnalyzer, arabic_stopwords, bengali_stopwords, galician_stopwords,
-    hindi_stopwords, persian_stopwords, portuguese_stopwords, sorani_stopwords,
+    ArabicAnalyzer, BengaliAnalyzer, CzechAnalyzer, GalicianAnalyzer, HindiAnalyzer,
+    PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer, arabic_stopwords, bengali_stopwords,
+    czech_stopwords, galician_stopwords, hindi_stopwords, persian_stopwords, portuguese_stopwords,
+    sorani_stopwords,
 };
 pub use light_stemmers::{
     EnglishMinimalStemFilter, EnglishMinimalStemmer, GermanLightStemFilter, GermanLightStemmer,
