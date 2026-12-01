@@ -112,6 +112,79 @@ fn boolean_query_combines_clauses() {
 }
 
 #[test]
+fn boolean_filter_clauses_restrict_without_scoring() {
+    let searcher = build_searcher();
+
+    // A FILTER clause intersects and makes SHOULD clauses optional: Doc 3 has
+    // brown but no quick, so it matches on the filter alone with score 0.
+    let filtered = BooleanQuery::new()
+        .with(Occur::Filter, Box::new(TermQuery::new("body", "brown")))
+        .with(Occur::Should, Box::new(TermQuery::new("body", "quick")));
+    let top = searcher.search(&filtered, 10).unwrap();
+    let mut docs = top.doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+    assert_eq!(top.score_docs[0].doc, 0);
+    assert_eq!(top.score_docs[1].doc, 3);
+    assert_eq!(top.score_docs[1].score, 0.0);
+
+    // The filter adds no score: Doc 0's score is the plain fox score, and Doc 2
+    // (fox but not brown) is filtered out.
+    let fox = searcher.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    let fox_doc0 = fox
+        .score_docs
+        .iter()
+        .find(|score| score.doc == 0)
+        .unwrap()
+        .score;
+    assert_eq!(top.score_docs[0].score, fox_doc0);
+
+    // A MUST clause on the same term would also add to the score.
+    let must_brown_fox = BooleanQuery::new()
+        .with(Occur::Must, Box::new(TermQuery::new("body", "brown")))
+        .with(Occur::Must, Box::new(TermQuery::new("body", "fox")));
+    let scored = searcher.search(&must_brown_fox, 10).unwrap();
+    assert_eq!(scored.doc_ids(), vec![0]);
+    assert!(scored.score_docs[0].score > fox_doc0);
+
+    // A filter that matches nothing yields no hits.
+    let none = BooleanQuery::new()
+        .with(Occur::Filter, Box::new(TermQuery::new("body", "absent")))
+        .with(Occur::Should, Box::new(TermQuery::new("body", "quick")));
+    assert_eq!(searcher.search(&none, 10).unwrap().total_hits, 0);
+}
+
+#[test]
+fn boolean_minimum_number_should_match() {
+    let searcher = build_searcher();
+
+    let quick_or_bear = || {
+        BooleanQuery::new()
+            .with(Occur::Should, Box::new(TermQuery::new("body", "quick")))
+            .with(Occur::Should, Box::new(TermQuery::new("body", "bear")))
+    };
+
+    // By default one should clause is enough: docs 0 and 2 (quick) and 3 (bear).
+    let mut docs = searcher.search(&quick_or_bear(), 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2, 3]);
+
+    // Requiring both matches nothing: no document has quick and bear.
+    let both = quick_or_bear().with_minimum_number_should_match(2);
+    assert_eq!(both.minimum_number_should_match(), 2);
+    assert_eq!(searcher.search(&both, 10).unwrap().total_hits, 0);
+
+    // The threshold is ignored once a must clause sets the document set.
+    let with_must = BooleanQuery::new()
+        .with(Occur::Must, Box::new(TermQuery::new("body", "brown")))
+        .with(Occur::Should, Box::new(TermQuery::new("body", "absent")))
+        .with_minimum_number_should_match(2);
+    let mut docs = searcher.search(&with_must, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 3]);
+}
+
+#[test]
 fn stored_fields_and_description() {
     let searcher = build_searcher();
     let query = TermQuery::new("body", "fox");

@@ -570,18 +570,36 @@ impl Query for TermInSetQuery {
 /// How a boolean clause must, may, or must not match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occur {
-    /// The clause must match; matching documents are intersected.
+    /// The clause must match; matching documents are intersected and the clause
+    /// contributes to the score.
     Must,
+    /// The clause must match, but contributes no score.
+    ///
+    /// Filter clauses restrict the result set exactly like must clauses while
+    /// leaving the score to the other clauses, so a cheap filter can be applied
+    /// without diluting the rank.
+    Filter,
     /// The clause may match; it contributes to the score.
+    ///
+    /// When the query also has a must or filter clause, should clauses are
+    /// optional; otherwise at least
+    /// [`minimum_number_should_match`](BooleanQuery::minimum_number_should_match)
+    /// must match.
     Should,
     /// The clause must not match; matching documents are excluded.
     MustNot,
 }
 
 /// A combination of sub-queries.
-#[derive(Default)]
 pub struct BooleanQuery {
     clauses: Vec<(Occur, Box<dyn Query>)>,
+    minimum_number_should_match: usize,
+}
+
+impl Default for BooleanQuery {
+    fn default() -> Self {
+        BooleanQuery::new()
+    }
 }
 
 impl fmt::Debug for BooleanQuery {
@@ -589,6 +607,10 @@ impl fmt::Debug for BooleanQuery {
         formatter
             .debug_struct("BooleanQuery")
             .field("clauses", &self.clauses.len())
+            .field(
+                "minimum_number_should_match",
+                &self.minimum_number_should_match,
+            )
             .finish()
     }
 }
@@ -596,7 +618,10 @@ impl fmt::Debug for BooleanQuery {
 impl BooleanQuery {
     /// Creates an empty boolean query.
     pub fn new() -> Self {
-        BooleanQuery::default()
+        BooleanQuery {
+            clauses: Vec::new(),
+            minimum_number_should_match: 1,
+        }
     }
 
     /// Adds a clause.
@@ -609,12 +634,37 @@ impl BooleanQuery {
         self.add(occur, query);
         self
     }
+
+    /// The number of should clauses that must match when the query has no must
+    /// or filter clause.
+    pub fn minimum_number_should_match(&self) -> usize {
+        self.minimum_number_should_match
+    }
+
+    /// Sets the number of should clauses that must match when the query has no
+    /// must or filter clause.
+    ///
+    /// The value is ignored when the query has a must or filter clause, matching
+    /// Lucene: a should clause is then optional.
+    pub fn set_minimum_number_should_match(&mut self, minimum: usize) {
+        self.minimum_number_should_match = minimum;
+    }
+
+    /// Sets the minimum number of should clauses and returns the query.
+    pub fn with_minimum_number_should_match(mut self, minimum: usize) -> Self {
+        self.set_minimum_number_should_match(minimum);
+        self
+    }
 }
 
 impl Query for BooleanQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        // Must clauses intersect and add to the score; filter clauses intersect
+        // without scoring; should clauses add to the score and count for the
+        // minimum-should-match rule; must-not clause documents are removed.
         let mut must: Option<BTreeMap<i32, f32>> = None;
-        let mut should: BTreeMap<i32, f32> = BTreeMap::new();
+        let mut filter: Option<BTreeSet<i32>> = None;
+        let mut should: BTreeMap<i32, (usize, f32)> = BTreeMap::new();
         let mut must_not: BTreeSet<i32> = BTreeSet::new();
 
         for (occur, query) in &self.clauses {
@@ -632,9 +682,18 @@ impl Query for BooleanQuery {
                             .collect(),
                     });
                 }
+                Occur::Filter => {
+                    let docs: BTreeSet<i32> = matches.into_iter().map(|(doc, _)| doc).collect();
+                    filter = Some(match filter {
+                        None => docs,
+                        Some(previous) => previous.intersection(&docs).copied().collect(),
+                    });
+                }
                 Occur::Should => {
                     for (doc, score) in matches {
-                        *should.entry(doc).or_insert(0.0) += score;
+                        let entry = should.entry(doc).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += score;
                     }
                 }
                 Occur::MustNot => {
@@ -643,13 +702,37 @@ impl Query for BooleanQuery {
             }
         }
 
-        let mut results = match must {
-            Some(must) => must
+        // A must or filter clause makes the query's document set explicit; the
+        // should clauses then only contribute score. Without either, at least
+        // `minimum_number_should_match` should clauses must match.
+        let mut results: Vec<(i32, f32)> = if must.is_some() || filter.is_some() {
+            let required: BTreeSet<i32> = match (must.as_ref(), filter.as_ref()) {
+                (Some(must), Some(filter)) => must
+                    .keys()
+                    .copied()
+                    .filter(|doc| filter.contains(doc))
+                    .collect(),
+                (Some(must), None) => must.keys().copied().collect(),
+                (None, Some(filter)) => filter.iter().copied().collect(),
+                (None, None) => unreachable!("one of must/filter is present"),
+            };
+            let must_scores = must.unwrap_or_default();
+            required
                 .into_iter()
-                .map(|(doc, score)| (doc, score + should.get(&doc).copied().unwrap_or(0.0)))
-                .collect::<Vec<_>>(),
-            None => should.into_iter().collect(),
+                .map(|doc| {
+                    let score = must_scores.get(&doc).copied().unwrap_or(0.0)
+                        + should.get(&doc).map(|&(_, score)| score).unwrap_or(0.0);
+                    (doc, score)
+                })
+                .collect()
+        } else {
+            should
+                .iter()
+                .filter(|&(_, &(count, _))| count >= self.minimum_number_should_match)
+                .map(|(&doc, &(_, score))| (doc, score))
+                .collect()
         };
+
         results.retain(|(doc, _)| !must_not.contains(doc));
         results.sort_unstable_by_key(|&(doc, _)| doc);
         Ok(results)
@@ -675,14 +758,26 @@ impl Query for BooleanQuery {
         let mut details = Vec::with_capacity(self.clauses.len());
         let mut must_failed = false;
         let mut must_not_matched = false;
+        let mut should_matched = 0usize;
         for (occur, query) in &self.clauses {
             let explanation = query.explain(searcher, doc)?;
             match occur {
-                Occur::Must if !explanation.is_match() => must_failed = true,
+                Occur::Must | Occur::Filter if !explanation.is_match() => must_failed = true,
                 Occur::MustNot if explanation.is_match() => must_not_matched = true,
+                Occur::Should if explanation.is_match() => should_matched += 1,
                 _ => {}
             }
             details.push(explanation);
+        }
+
+        // Should clauses gate the query only when no must or filter clause sets
+        // the document set.
+        let has_required = self
+            .clauses
+            .iter()
+            .any(|(occur, _)| matches!(occur, Occur::Must | Occur::Filter));
+        if !has_required && should_matched < self.minimum_number_should_match {
+            must_failed = true;
         }
 
         if must_failed || must_not_matched {
@@ -693,10 +788,15 @@ impl Query for BooleanQuery {
             ));
         }
 
-        let value = details
+        // Filter clauses must match but never contribute to the score.
+        let value = self
+            .clauses
             .iter()
-            .filter(|explanation| explanation.is_match())
-            .map(Explanation::value)
+            .zip(&details)
+            .filter(|((occur, _), explanation)| {
+                !matches!(occur, Occur::Filter) && explanation.is_match()
+            })
+            .map(|(_, explanation)| explanation.value())
             .sum();
         Ok(Explanation::with_details(value, "sum of:", details))
     }
