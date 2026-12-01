@@ -42,8 +42,9 @@ pub use hyphenation::{
 };
 pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use languages::{
-    ArabicAnalyzer, BengaliAnalyzer, HindiAnalyzer, PersianAnalyzer, SoraniAnalyzer,
-    arabic_stopwords, bengali_stopwords, hindi_stopwords, persian_stopwords, sorani_stopwords,
+    ArabicAnalyzer, BengaliAnalyzer, GalicianAnalyzer, HindiAnalyzer, PersianAnalyzer,
+    PortugueseAnalyzer, SoraniAnalyzer, arabic_stopwords, bengali_stopwords, galician_stopwords,
+    hindi_stopwords, persian_stopwords, portuguese_stopwords, sorani_stopwords,
 };
 pub use light_stemmers::{
     EnglishMinimalStemFilter, EnglishMinimalStemmer, GermanLightStemFilter, GermanLightStemmer,
@@ -58,6 +59,7 @@ pub use normalization::{
 };
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;
+pub use rslp::{GalicianStemFilter, GalicianStemmer, PortugueseStemFilter, PortugueseStemmer};
 pub use standard_analyzer::StandardAnalyzer;
 pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,
