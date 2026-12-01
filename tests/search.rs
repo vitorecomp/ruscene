@@ -5,10 +5,11 @@ use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilari
 use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
     DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
-    IntervalQuery, Intervals, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
-    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser,
-    RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery, TermInSetQuery,
-    TermQuery, TermRangeQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
+    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
+    QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery,
+    TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery,
+    TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -2221,4 +2222,110 @@ fn grouping_search_keeps_documents_without_a_group_value() {
         .map(|group| group.group_value.as_deref())
         .collect();
     assert_eq!(values, vec![None, Some("fruit")]);
+}
+
+/// A nested corpus: block 1 is children 0-1 then parent 2, block 2 is child 3
+/// then parent 4, with `is_parent` marking the parents.
+fn nested_searcher() -> IndexSearcher {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first_child = Document::new();
+    first_child.add(Field::text("body", "apple apple"));
+    writer.add_document(first_child).unwrap();
+    let mut second_child = Document::new();
+    second_child.add(Field::text("body", "apple"));
+    writer.add_document(second_child).unwrap();
+    let mut first_parent = Document::new();
+    first_parent.add(Field::string("is_parent", "yes"));
+    first_parent.add(Field::text("name", "first"));
+    writer.add_document(first_parent).unwrap();
+
+    let mut third_child = Document::new();
+    third_child.add(Field::text("body", "carrot"));
+    writer.add_document(third_child).unwrap();
+    let mut second_parent = Document::new();
+    second_parent.add(Field::string("is_parent", "yes"));
+    second_parent.add(Field::text("name", "second"));
+    writer.add_document(second_parent).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap())
+}
+
+#[test]
+fn to_parent_block_join_scores_by_mode() {
+    let searcher = nested_searcher();
+
+    // The two "apple" children's raw scores, best first.
+    let raw = searcher
+        .search(&TermQuery::new("body", "apple"), 10)
+        .unwrap();
+    assert_eq!(raw.doc_ids(), vec![0, 1]);
+    let (first, second) = (raw.score_docs[0].score, raw.score_docs[1].score);
+
+    let joined = |mode| {
+        ToParentBlockJoinQuery::new(
+            TermQuery::new("body", "apple"),
+            TermQuery::new("is_parent", "yes"),
+            mode,
+        )
+    };
+    let top = searcher.search(&joined(JoinScoreMode::Max), 10).unwrap();
+    assert_eq!(top.doc_ids(), vec![2]);
+    assert_eq!(top.score_docs[0].score, first.max(second));
+
+    let total = searcher.search(&joined(JoinScoreMode::Total), 10).unwrap();
+    assert_eq!(total.score_docs[0].score, first + second);
+
+    let average = searcher.search(&joined(JoinScoreMode::Avg), 10).unwrap();
+    assert_eq!(average.score_docs[0].score, (first + second) / 2.0);
+
+    let minimum = searcher.search(&joined(JoinScoreMode::Min), 10).unwrap();
+    assert_eq!(minimum.score_docs[0].score, first.min(second));
+
+    // None still gates the parent but scores it 0.
+    let none = searcher.search(&joined(JoinScoreMode::None), 10).unwrap();
+    assert_eq!(none.doc_ids(), vec![2]);
+    assert_eq!(none.score_docs[0].score, 0.0);
+
+    // The second block's child maps to its own parent.
+    let carrot = ToParentBlockJoinQuery::new(
+        TermQuery::new("body", "carrot"),
+        TermQuery::new("is_parent", "yes"),
+        JoinScoreMode::Max,
+    );
+    assert_eq!(searcher.search(&carrot, 10).unwrap().doc_ids(), vec![4]);
+}
+
+#[test]
+fn to_child_block_join_returns_children() {
+    let searcher = nested_searcher();
+
+    let first = ToChildBlockJoinQuery::new(
+        TermQuery::new("name", "first"),
+        TermQuery::new("is_parent", "yes"),
+    );
+    assert_eq!(searcher.search(&first, 10).unwrap().doc_ids(), vec![0, 1]);
+
+    let second = ToChildBlockJoinQuery::new(
+        TermQuery::new("name", "second"),
+        TermQuery::new("is_parent", "yes"),
+    );
+    assert_eq!(searcher.search(&second, 10).unwrap().doc_ids(), vec![3]);
+}
+
+#[test]
+fn block_join_rejects_mismatched_roles() {
+    let searcher = nested_searcher();
+    let parents = || TermQuery::new("is_parent", "yes");
+
+    // A child query that matches a parent document is rejected.
+    let bad_child = ToParentBlockJoinQuery::new(parents(), parents(), JoinScoreMode::Max);
+    assert!(searcher.search(&bad_child, 10).is_err());
+
+    // A parent query that matches a non-parent document is rejected.
+    let bad_parent = ToChildBlockJoinQuery::new(TermQuery::new("body", "carrot"), parents());
+    assert!(searcher.search(&bad_parent, 10).is_err());
 }

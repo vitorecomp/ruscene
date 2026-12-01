@@ -12,6 +12,7 @@ pub mod grouping;
 pub mod highlighter;
 pub mod index_searcher;
 pub mod intervals;
+pub mod join;
 pub mod more_like_this;
 pub mod query;
 pub mod query_parser;
@@ -34,6 +35,7 @@ pub use grouping::{GroupedTopDocs, GroupingSearch, TopGroups};
 pub use highlighter::Highlighter;
 pub use index_searcher::IndexSearcher;
 pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
+pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJoinQuery};
 pub use more_like_this::MoreLikeThis;
 pub use query::{
     AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
