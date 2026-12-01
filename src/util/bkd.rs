@@ -412,15 +412,97 @@ impl BKDReader {
     /// query — the shape queries need a cell that their region contains, or that
     /// contains their region, handled differently from one it cuts through.
     ///
-    /// The root cell is taken to span the whole byte space rather than the
-    /// tree's tightest bounding box, which only makes the visitor descend where
-    /// Lucene would accept a whole cell; a point that would be accepted is
-    /// accepted either way.
+    /// The first cell is the tree's own bounding box, Lucene's
+    /// `PointValues.getMinPackedValue`/`getMaxPackedValue`, so a visitor that
+    /// accepts a whole cell can accept the entire tree in one step. It has to be
+    /// the bounding box of the values rather than the whole byte space: a
+    /// cartesian encoding's extreme sortable bytes decode to `NaN`, which no
+    /// relation can be computed against.
     pub fn intersect_visitor(&self, visitor: &mut impl IntersectVisitor) {
-        let bpp = self.config.bytes_per_point();
-        let mut min = vec![0u8; bpp];
-        let mut max = vec![0xFFu8; bpp];
+        if self.point_count == 0 {
+            return;
+        }
+        let (mut min, mut max) = self.packed_bounds();
         self.visit_with_cells(self.root, 0, &mut min, &mut max, visitor);
+    }
+
+    /// The tightest box containing every point, as its two opposite corners.
+    ///
+    /// Narrowed by descending the tree, the same way
+    /// [`visit_with_cells`](BKDReader::visit_with_cells) narrows a cell. The
+    /// running corners start at the byte strings no value can be smaller (or
+    /// larger) than, and each leaf folds in the extremes of its points, so the
+    /// result is the componentwise minimum and maximum of every value — a corner
+    /// the point comparisons can be run against.
+    pub fn packed_bounds(&self) -> (Vec<u8>, Vec<u8>) {
+        let bpp = self.config.bytes_per_point();
+        if self.point_count == 0 {
+            return (vec![0u8; bpp], vec![0u8; bpp]);
+        }
+        let mut min = vec![0xFFu8; bpp];
+        let mut max = vec![0x00u8; bpp];
+        self.narrow_bounds(self.root, 0, &mut min, &mut max);
+        (min, max)
+    }
+
+    /// Narrows `min`/`max` to the bounding box of the subtree at `offset`.
+    fn narrow_bounds(&self, offset: usize, depth: usize, min: &mut [u8], max: &mut [u8]) {
+        if depth > MAX_DEPTH || offset >= self.data.len() {
+            return;
+        }
+        let bpd = self.config.bytes_per_dim;
+        if self.data[offset] == 0 {
+            if offset + 18 + bpd > self.data.len() {
+                return;
+            }
+            let dim = self.data[offset + 1] as usize;
+            if dim >= self.config.num_dims {
+                return;
+            }
+            let left = u64::from_le_bytes(self.data[offset + 2..offset + 10].try_into().unwrap());
+            let right = u64::from_le_bytes(self.data[offset + 10..offset + 18].try_into().unwrap());
+            if left as usize <= offset || right <= left {
+                return;
+            }
+            let split = self.data[offset + 18..offset + 18 + bpd].to_vec();
+            let range = dim * bpd..(dim + 1) * bpd;
+
+            let saved = max[range.clone()].to_vec();
+            max[range.clone()].copy_from_slice(&split);
+            self.narrow_bounds(left as usize, depth + 1, min, max);
+            max[range.clone()].copy_from_slice(&saved);
+
+            let saved = min[range.clone()].to_vec();
+            min[range.clone()].copy_from_slice(&split);
+            increment(&mut min[range.clone()]);
+            self.narrow_bounds(right as usize, depth + 1, min, max);
+            min[range].copy_from_slice(&saved);
+        } else {
+            if offset + 5 > self.data.len() {
+                return;
+            }
+            let count =
+                u32::from_le_bytes(self.data[offset + 1..offset + 5].try_into().unwrap()) as usize;
+            let bpp = self.config.bytes_per_point();
+            let mut pos = offset + 5;
+            let tree_end = self.data.len();
+            for _ in 0..count {
+                if pos + bpp + 4 > tree_end {
+                    return;
+                }
+                let value = &self.data[pos..pos + bpp];
+                pos += bpp + 4;
+                for dim in 0..self.config.num_dims {
+                    let range = dim * bpd..(dim + 1) * bpd;
+                    if value[range.clone()] < min[range.clone()] {
+                        min[range.clone()].copy_from_slice(&value[range.clone()]);
+                    }
+                    if value[range.clone()] > max[range.clone()] {
+                        max[range.clone()].copy_from_slice(&value[range.clone()]);
+                    }
+                }
+            }
+        }
     }
 
     /// Recursive descent; returns `false` to stop.

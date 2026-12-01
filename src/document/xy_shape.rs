@@ -8,12 +8,53 @@
 //!
 //! The doc-value variants of Lucene's factories — `createDocValueField` and the
 //! `XYShapeDocValues` it builds — are not ported yet.
+//!
+//! # Queries
+//!
+//! The query factories mirror Lucene's `XYShape.newBoxQuery` and friends, with
+//! Lucene's variadic `XYGeometry...` argument becoming a slice of
+//! [`XyGeometryRef`]. Unlike [`LatLonShape`](super::lat_lon_shape) there is no
+//! bounding-box special case: a cartesian box cannot wrap, so it needs no
+//! dateline split.
 
 use super::field::Field;
-use super::shape_field;
-use crate::error::Result;
+use super::shape_field::{self, QueryRelation};
+use super::spatial_query::XYShapeQuery;
+use crate::error::{Error, Result};
 use crate::geo::xy_encoding_utils::encode;
-use crate::geo::{XYLine, XYPolygon, tessellate_xy};
+use crate::geo::{
+    XYCircle, XYGeometry, XYLine, XYPoint, XYPolygon, XYRectangle, tessellate_xy, xy_geometry,
+};
+use crate::search::{BooleanQuery, ConstantScoreQuery, Occur, Query};
+
+/// One cartesian geometry to query with, Lucene's `XYGeometry...` argument
+/// array.
+#[derive(Clone, Copy, Debug)]
+pub enum XyGeometryRef<'a> {
+    /// A cartesian bounding box.
+    Rectangle(&'a XYRectangle),
+    /// A cartesian point.
+    Point(&'a XYPoint),
+    /// A cartesian linestring.
+    Line(&'a XYLine),
+    /// A cartesian polygon.
+    Polygon(&'a XYPolygon),
+    /// A cartesian distance circle.
+    Circle(&'a XYCircle),
+}
+
+impl<'a> XyGeometryRef<'a> {
+    /// The geometry as the trait object the component builder takes.
+    fn as_geometry(self) -> &'a dyn XYGeometry {
+        match self {
+            XyGeometryRef::Rectangle(geometry) => geometry,
+            XyGeometryRef::Point(geometry) => geometry,
+            XyGeometryRef::Line(geometry) => geometry,
+            XyGeometryRef::Polygon(geometry) => geometry,
+            XyGeometryRef::Circle(geometry) => geometry,
+        }
+    }
+}
 
 /// Indexable fields for a cartesian polygon, Lucene's
 /// `XYShape.createIndexableFields(String, XYPolygon, boolean)`.
@@ -59,6 +100,104 @@ pub fn point_indexable_fields(name: impl Into<String>, x: f32, y: f32) -> Result
     Ok(vec![shape_field::flat_triangle_field(
         name, x, y, x, y, x, y,
     )?])
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// cartesian bounding box, Lucene's `XYShape.newBoxQuery`.
+pub fn new_box_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Result<Box<dyn Query>> {
+    let rectangle = XYRectangle::new(min_x, max_x, min_y, max_y)?;
+    new_geometry_query(field, relation, &[XyGeometryRef::Rectangle(&rectangle)])
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// cartesian linestrings, Lucene's `XYShape.newLineQuery`.
+pub fn new_line_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    lines: &[&XYLine],
+) -> Result<Box<dyn Query>> {
+    let geometries: Vec<XyGeometryRef<'_>> =
+        lines.iter().map(|line| XyGeometryRef::Line(line)).collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// cartesian polygons, Lucene's `XYShape.newPolygonQuery`.
+pub fn new_polygon_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    polygons: &[&XYPolygon],
+) -> Result<Box<dyn Query>> {
+    let geometries: Vec<XyGeometryRef<'_>> = polygons
+        .iter()
+        .map(|polygon| XyGeometryRef::Polygon(polygon))
+        .collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// cartesian points, Lucene's `XYShape.newPointQuery`.
+///
+/// Each point is an `(x, y)` pair.
+pub fn new_point_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    points: &[(f32, f32)],
+) -> Result<Box<dyn Query>> {
+    let owned: Vec<XYPoint> = points
+        .iter()
+        .map(|&(x, y)| XYPoint::new(x, y))
+        .collect::<Result<_>>()?;
+    let geometries: Vec<XyGeometryRef<'_>> = owned.iter().map(XyGeometryRef::Point).collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// cartesian circles, Lucene's `XYShape.newDistanceQuery`.
+pub fn new_distance_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    circles: &[&XYCircle],
+) -> Result<Box<dyn Query>> {
+    let geometries: Vec<XyGeometryRef<'_>> = circles
+        .iter()
+        .map(|circle| XyGeometryRef::Circle(circle))
+        .collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// geometries, Lucene's `XYShape.newGeometryQuery`.
+pub fn new_geometry_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    geometries: &[XyGeometryRef<'_>],
+) -> Result<Box<dyn Query>> {
+    let field = field.into();
+    if geometries.is_empty() {
+        return Err(Error::illegal_argument("geometries must not be empty"));
+    }
+    if geometries.len() > 1 && relation == QueryRelation::Contains {
+        let mut builder = BooleanQuery::new();
+        for geometry in geometries {
+            let single = new_geometry_query(field.clone(), relation, &[*geometry])?;
+            builder.add(Occur::Must, single);
+        }
+        return Ok(Box::new(ConstantScoreQuery::new(Box::new(builder))));
+    }
+    let refs: Vec<&dyn XYGeometry> = geometries.iter().map(|g| g.as_geometry()).collect();
+    Ok(Box::new(XYShapeQuery::from_component(
+        field,
+        relation,
+        xy_geometry(&refs)?,
+    )?))
 }
 
 #[cfg(test)]
