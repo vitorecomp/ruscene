@@ -1,9 +1,9 @@
 //! Term spelling suggestions, Lucene's `search.spell`.
 //!
 //! [`DirectSpellChecker`] walks a field's term dictionary, keeps the terms
-//! within a small edit distance of the query term, and returns them ordered by
-//! document frequency. It needs no separate dictionary: the index's own terms
-//! are the candidate set.
+//! within a small edit distance of the query term, scores them with a
+//! [`StringDistance`], and returns the best few. It needs no separate
+//! dictionary: the index's own terms are the candidate set.
 //!
 //! The [`StringDistance`] trait and its implementations mirror Lucene's
 //! `search.spell` string metrics — plain [`LevenshteinDistance`], the
@@ -17,11 +17,37 @@ use crate::error::Result;
 use super::IndexSearcher;
 use super::query::within_edits;
 
+/// A spelling correction, Lucene's `search.spell.SuggestWord`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestWord {
+    /// The suggested term.
+    pub string: String,
+    /// How many documents the suggestion appears in.
+    pub freq: i32,
+    /// Its similarity to the query term, as scored by the checker's
+    /// [`StringDistance`]; `1.0` is an exact match.
+    pub score: f32,
+}
+
+impl SuggestWord {
+    /// Creates a suggestion.
+    pub fn new(string: impl Into<String>, freq: i32, score: f32) -> Self {
+        SuggestWord {
+            string: string.into(),
+            freq,
+            score,
+        }
+    }
+}
+
 /// Suggests alternative terms by edit distance over the index's dictionary.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct DirectSpellChecker {
     max_edits: usize,
     min_doc_freq: i32,
+    accuracy: f32,
+    lower_case_terms: bool,
+    distance: Box<dyn StringDistance>,
 }
 
 impl Default for DirectSpellChecker {
@@ -31,11 +57,16 @@ impl Default for DirectSpellChecker {
 }
 
 impl DirectSpellChecker {
-    /// Creates a checker using Lucene's default edit distance of `2`.
-    pub const fn new() -> Self {
+    /// Creates a checker using Lucene's defaults: edit distance `2`, accuracy
+    /// `0.5`, lowercase query terms, and [`LuceneLevenshteinDistance`] — the
+    /// metric Lucene uses internally, since it also draws the candidates.
+    pub fn new() -> Self {
         DirectSpellChecker {
             max_edits: 2,
             min_doc_freq: 0,
+            accuracy: 0.5,
+            lower_case_terms: true,
+            distance: Box::new(LuceneLevenshteinDistance::new()),
         }
     }
 
@@ -51,23 +82,58 @@ impl DirectSpellChecker {
         self
     }
 
-    /// Returns up to `num_suggestions` terms close to `term`.
+    /// Sets the minimum similarity a suggestion must reach to be returned.
+    pub fn with_accuracy(mut self, accuracy: f32) -> Self {
+        self.accuracy = accuracy;
+        self
+    }
+
+    /// Sets whether query terms are lowercased before matching. Lucene
+    /// lowercases by default; with it off, case differences count as edits.
+    pub fn with_lower_case_terms(mut self, lower_case_terms: bool) -> Self {
+        self.lower_case_terms = lower_case_terms;
+        self
+    }
+
+    /// Sets the metric used to score and filter candidates.
+    pub fn with_distance(mut self, distance: impl StringDistance + 'static) -> Self {
+        self.distance = Box::new(distance);
+        self
+    }
+
+    /// The minimum similarity a suggestion must reach.
+    pub fn accuracy(&self) -> f32 {
+        self.accuracy
+    }
+
+    /// The metric used to score and filter candidates.
+    pub fn distance(&self) -> &dyn StringDistance {
+        &*self.distance
+    }
+
+    /// Returns up to `num_suggestions` terms close to `term`, with their
+    /// document frequencies and similarity scores.
     ///
-    /// Suggestions are ordered by decreasing document frequency, then
-    /// lexicographically, and never include `term` itself.
-    pub fn suggest_similar(
+    /// Suggestions are ordered by decreasing score, then decreasing document
+    /// frequency, then lexicographically, and never include `term` itself.
+    pub fn suggest_words(
         &self,
         searcher: &IndexSearcher,
         field: &str,
         term: &str,
         num_suggestions: usize,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<SuggestWord>> {
         let reader = searcher.reader();
-        let needle: Vec<char> = term.chars().collect();
+        let query = if self.lower_case_terms {
+            term.to_lowercase()
+        } else {
+            term.to_string()
+        };
+        let needle: Vec<char> = query.chars().collect();
 
-        let mut candidates: Vec<(String, i32)> = Vec::new();
+        let mut candidates: Vec<SuggestWord> = Vec::new();
         for candidate in reader.terms(field) {
-            if candidate == term {
+            if candidate == query {
                 continue;
             }
             let chars: Vec<char> = candidate.chars().collect();
@@ -78,12 +144,40 @@ impl DirectSpellChecker {
             if doc_freq < self.min_doc_freq {
                 continue;
             }
-            candidates.push((candidate, doc_freq));
+            let score = self.distance.distance(&query, &candidate);
+            if score < self.accuracy {
+                continue;
+            }
+            candidates.push(SuggestWord::new(candidate, doc_freq, score));
         }
 
-        candidates.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+        candidates.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then(right.freq.cmp(&left.freq))
+                .then(left.string.cmp(&right.string))
+        });
         candidates.truncate(num_suggestions);
-        Ok(candidates.into_iter().map(|(term, _)| term).collect())
+        Ok(candidates)
+    }
+
+    /// Returns up to `num_suggestions` terms close to `term`, best first.
+    ///
+    /// A convenience wrapper over [`suggest_words`](DirectSpellChecker::suggest_words)
+    /// that keeps only the terms.
+    pub fn suggest_similar(
+        &self,
+        searcher: &IndexSearcher,
+        field: &str,
+        term: &str,
+        num_suggestions: usize,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .suggest_words(searcher, field, term, num_suggestions)?
+            .into_iter()
+            .map(|word| word.string)
+            .collect())
     }
 }
 
@@ -460,6 +554,74 @@ mod tests {
             .suggest_similar(&searcher, "body", "quic", 5)
             .unwrap();
         assert_eq!(popular, vec!["quick".to_string()]);
+    }
+
+    #[test]
+    fn suggest_words_reports_score_and_frequency() {
+        let searcher = searcher();
+        let checker = DirectSpellChecker::new().with_max_edits(1);
+        // The default metric is Lucene's internal Damerau-Levenshtein, scaled by
+        // the shorter length, so a one-edit suggestion scores 1 - 1/4 = 0.75.
+        assert_eq!(checker.distance().distance("quic", "quick"), 0.75);
+        assert_eq!(checker.accuracy(), 0.5);
+
+        let words = checker.suggest_words(&searcher, "body", "quic", 5).unwrap();
+        assert_eq!(
+            words,
+            vec![
+                SuggestWord::new("quick", 3, 0.75),
+                SuggestWord::new("quik", 1, 0.75),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggest_words_ranks_by_the_configured_distance() {
+        let searcher = searcher();
+        // The default metric puts "quick" first; the trigram metric favours the
+        // equal-length "quik", which shares the "qui" run plus its own trigram.
+        let default_first = DirectSpellChecker::new()
+            .suggest_words(&searcher, "body", "quic", 5)
+            .unwrap()
+            .remove(0);
+        assert_eq!(default_first.string, "quick");
+
+        let checker = DirectSpellChecker::new()
+            .with_distance(NGramDistance::new(3))
+            .with_accuracy(0.0);
+        let words = checker.suggest_words(&searcher, "body", "quic", 5).unwrap();
+        assert_eq!(words.first().map(|word| word.string.as_str()), Some("quik"));
+        // Whatever the metric, the result is ordered by descending score.
+        assert!(
+            words.windows(2).all(|pair| pair[0].score >= pair[1].score),
+            "expected descending scores, got {words:?}"
+        );
+        // A high accuracy threshold drops everything but an exact match, and the
+        // query term itself is never a candidate.
+        let strict = checker.with_accuracy(0.95);
+        assert!(
+            strict
+                .suggest_words(&searcher, "body", "quic", 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lower_case_terms_folds_the_query() {
+        let searcher = searcher();
+        let folded = DirectSpellChecker::new()
+            .suggest_similar(&searcher, "body", "QUIC", 5)
+            .unwrap();
+        assert_eq!(folded.first().map(String::as_str), Some("quick"));
+
+        // With folding off, the uppercase query no longer matches the lowercase
+        // dictionary terms.
+        let exact = DirectSpellChecker::new()
+            .with_lower_case_terms(false)
+            .suggest_similar(&searcher, "body", "QUIC", 5)
+            .unwrap();
+        assert!(exact.is_empty());
     }
 
     /// Compares with Lucene's own tolerance of `0.001`.

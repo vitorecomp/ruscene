@@ -54,6 +54,6 @@ pub use spans::{
 };
 pub use spell::{
     DirectSpellChecker, JaroWinklerDistance, LevenshteinDistance, LuceneLevenshteinDistance,
-    NGramDistance, StringDistance,
+    NGramDistance, StringDistance, SuggestWord,
 };
 pub use top_docs::{ScoreDoc, TopDocs};
