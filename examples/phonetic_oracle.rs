@@ -7,8 +7,8 @@
 use std::io::{self, Read, Write};
 
 use ruscene::analysis::phonetic::{
-    Caverphone2, ColognePhonetic, DoubleMetaphone, Encoder, Metaphone, Nysiis, RefinedSoundex,
-    Soundex,
+    Caverphone2, ColognePhonetic, DaitchMokotoffSoundex, DoubleMetaphone, Encoder, Metaphone,
+    Nysiis, RefinedSoundex, Soundex,
 };
 use ruscene::error::{Error, Result};
 
@@ -99,6 +99,28 @@ const WORDS: &[&str] = &[
     "Psychology",
     "Chair",
     "Character",
+    "AUERBACH",
+    "OHRBACH",
+    "LIPSHITZ",
+    "LIPPSZYC",
+    "LEWINSKY",
+    "LEVINSKI",
+    "SZCZEBRZESZYN",
+    "MOSKOWITZ",
+    "MOSCOWITZ",
+    "Wojciechowski",
+    "Zlotnik",
+    "Nowak",
+    "Kowalski",
+    "Pszczyna",
+    "Führer",
+    "Straße",
+    "Müller",
+    "Ivanov",
+    "Petrov",
+    "魏",
+    "rybak",
+    "rybakov",
 ];
 
 /// The encoder names, matching the Java oracle.
@@ -115,6 +137,9 @@ const ENCODERS: &[&str] = &[
     "Metaphone8",
     "DoubleMetaphone",
     "DoubleMetaphoneAlt",
+    "DaitchMokotoff",
+    "DaitchMokotoffSoundex",
+    "DaitchMokotoffNoFolding",
 ];
 
 /// Encodes `word` with the named encoder, or `<error>` when the encoder
@@ -137,6 +162,9 @@ fn encode(name: &str, word: &str) -> String {
         "DoubleMetaphoneAlt" => Ok(DoubleMetaphone::new()
             .double_metaphone_with(word, true)
             .unwrap_or_else(|| "null".to_string())),
+        "DaitchMokotoff" => Ok(DaitchMokotoffSoundex::new().encode(word)),
+        "DaitchMokotoffSoundex" => Ok(DaitchMokotoffSoundex::new().soundex(word)),
+        "DaitchMokotoffNoFolding" => Ok(DaitchMokotoffSoundex::with_folding(false).soundex(word)),
         other => Err(Error::Other(format!("unknown encoder {other}"))),
     };
     result.unwrap_or_else(|_| "<error>".to_string())

@@ -12,6 +12,7 @@
 
 pub mod caverphone2;
 pub mod cologne_phonetic;
+pub mod daitch_mokotoff;
 pub mod double_metaphone;
 pub mod metaphone;
 pub mod nysiis;
@@ -21,6 +22,7 @@ pub mod soundex_utils;
 
 pub use caverphone2::Caverphone2;
 pub use cologne_phonetic::ColognePhonetic;
+pub use daitch_mokotoff::{DaitchMokotoffSoundex, DaitchMokotoffSoundexFilter};
 pub use double_metaphone::DoubleMetaphone;
 pub use metaphone::Metaphone;
 pub use nysiis::Nysiis;

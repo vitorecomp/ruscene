@@ -3,6 +3,7 @@ import java.io.InputStreamReader;
 
 import org.apache.commons.codec.language.Caverphone2;
 import org.apache.commons.codec.language.ColognePhonetic;
+import org.apache.commons.codec.language.DaitchMokotoffSoundex;
 import org.apache.commons.codec.language.DoubleMetaphone;
 import org.apache.commons.codec.language.Metaphone;
 import org.apache.commons.codec.language.Nysiis;
@@ -69,6 +70,12 @@ public class Oracle {
         return new DoubleMetaphone().encode(word);
       case "DoubleMetaphoneAlt":
         return new DoubleMetaphone().doubleMetaphone(word, true);
+      case "DaitchMokotoff":
+        return new DaitchMokotoffSoundex().encode(word);
+      case "DaitchMokotoffSoundex":
+        return new DaitchMokotoffSoundex().soundex(word);
+      case "DaitchMokotoffNoFolding":
+        return new DaitchMokotoffSoundex(false).soundex(word);
       default:
         return "?";
     }
