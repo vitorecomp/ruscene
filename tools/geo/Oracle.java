@@ -267,6 +267,13 @@ public class Oracle {
           return "<error>";
         }
       }
+      case "geojsonParse": {
+        try {
+          return wktDump(org.apache.lucene.geo.Shapes.parseGeoJson(p[1]));
+        } catch (Exception e) {
+          return "<error>";
+        }
+      }
       case "c2dPredTest": {
         org.apache.lucene.geo.GeoEncodingUtils.Component2DPredicate predicate =
             org.apache.lucene.geo.GeoEncodingUtils.createComponentPredicate(

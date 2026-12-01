@@ -581,6 +581,28 @@ fn script() -> Vec<Vec<String>> {
         push!(["wktParse", wkt]);
     }
 
+    // GeoJSON parsing.
+    let geojsons = [
+        r#"{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]]}"#,
+        r#"{ "type" : "Polygon" , "coordinates" : [ [ [100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0] ] , [ [100.2,0.2],[100.8,0.2],[100.8,0.8],[100.2,0.8],[100.2,0.2] ] ] }"#,
+        r#"{"coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]],"type":"Polygon"}"#,
+        r#"{"type":"MultiPolygon","coordinates":[[[[102.0,2.0],[103.0,2.0],[103.0,3.0],[102.0,3.0],[102.0,2.0]]],[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]],[[100.2,0.2],[100.8,0.2],[100.8,0.8],[100.2,0.8],[100.2,0.2]]]]}"#,
+        r#"{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]]},"properties":{"prop0":"value0","prop1":{"this":"that"}}}"#,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]]},"properties":{}}]}"#,
+        r#"{"type":"Polygon","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:OGC:1.3:CRS84"}},"coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]]}"#,
+        r#"{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]],"properties":{"a":"\u0041","b":"x\\y"}}"#,
+        r#"{"type":"Point","coordinates":[100.0,0.0]}"#,
+        r#"{"type":"Polygon"}"#,
+        r#"{"coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]]}"#,
+        r#"{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]],"extra":{"type":"Polygon"}}"#,
+        r#"{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0]]]}"#,
+        r#"{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]]} trailing"#,
+        r#"{"type":"Polygon","coordinates":[[[100.0,0.0],[101.0,0.0],[101.0,1.0],[100.0,1.0],[100.0,0.0]]],"properties":{"p":true,"q":false,"r":null}}"#,
+    ];
+    for geojson in geojsons {
+        push!(["geojsonParse", geojson]);
+    }
+
     cases
 }
 
@@ -949,6 +971,10 @@ fn run(parts: &[&str]) -> Result<String> {
         }
         "wktParse" => match parse_wkt(parts[1]) {
             Ok(shape) => wkt_dump(&shape),
+            Err(_) => "<error>".to_string(),
+        },
+        "geojsonParse" => match ruscene::geo::simple_geo_json_polygon_parser::parse(parts[1]) {
+            Ok(polygons) => wkt_dump(&Some(WktShape::MultiPolygon(polygons))),
             Err(_) => "<error>".to_string(),
         },
         "c2dPredTest" => match build_shape(parts[1]) {

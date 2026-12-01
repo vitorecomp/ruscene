@@ -1,5 +1,7 @@
 package org.apache.lucene.geo;
 
+import java.text.ParseException;
+
 /**
  * Builds {@link Component2D} shapes from the compact spec the oracle script uses.
  *
@@ -152,5 +154,10 @@ public final class Shapes {
       result[i] = values[2 * i + 1];
     }
     return result;
+  }
+
+  /** Parses a GeoJSON object into polygons, for the oracle. */
+  public static Polygon[] parseGeoJson(String input) throws ParseException {
+    return new SimpleGeoJSONPolygonParser(input).parse();
   }
 }
