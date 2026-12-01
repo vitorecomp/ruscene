@@ -8,7 +8,8 @@
 //! is a plain cartesian one.
 //!
 //! The doc-value variant of Lucene's field — `XYDocValuesField` and the
-//! distance sort it drives — is not ported yet.
+//! distance sort it drives — lives in
+//! [`xy_doc_values`](super::xy_doc_values).
 
 use super::field::Field;
 use super::spatial_query::XYPointInGeometryQuery;

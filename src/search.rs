@@ -74,7 +74,7 @@ pub use similarity::{
     NormalizationH2, NormalizationH3, NormalizationZ, PerFieldSimilarity, RawTFSimilarity,
     Similarity, StableTflSimilarity, TermStats, log2,
 };
-pub use sort::{Sort, SortField};
+pub use sort::{DistanceOrigin, Sort, SortField};
 pub use spans::{
     FieldMaskingSpanQuery, Span, SpanContainingQuery, SpanFirstQuery, SpanMultiTermQueryWrapper,
     SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanPositionRangeQuery, SpanQuery, SpanTermQuery,

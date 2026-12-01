@@ -67,23 +67,70 @@ pub enum SortField {
         /// Whether the order is descending.
         reverse: bool,
     },
-    /// Sort by distance from a fixed point, Lucene's `LatLonPointSortField`.
+    /// Sort by distance from a fixed point, Lucene's `LatLonPointSortField`
+    /// and `XYPointSortField`.
     ///
-    /// The field must hold latitude/longitude doc values (see
-    /// [`lat_lon_doc_values_field`](crate::document::lat_lon_doc_values::lat_lon_doc_values_field)).
+    /// The field must hold location doc values (see
+    /// [`lat_lon_doc_values_field`](crate::document::lat_lon_doc_values::lat_lon_doc_values_field)
+    /// or [`xy_doc_values_field`](crate::document::xy_doc_values::xy_doc_values_field)).
     /// A document with several locations sorts by its closest one, and one
     /// without any sorts last.
     Distance {
         /// The field name.
         field: String,
-        /// The latitude of the centre to measure from.
-        latitude: f64,
-        /// The longitude of the centre to measure from.
-        longitude: f64,
+        /// The point distances are measured from.
+        origin: DistanceOrigin,
         /// Whether the far documents come first.
         reverse: bool,
     },
 }
+
+/// The origin a [`SortField::Distance`] measures from.
+///
+/// Lucene splits this over two classes, `LatLonPointSortField` and
+/// `XYPointSortField`, because their distance calculations differ: spherical on
+/// the Earth's surface for one, euclidean in the field's own units for the
+/// other.
+#[derive(Clone, Copy, Debug)]
+pub enum DistanceOrigin {
+    /// A latitude/longitude point, measured by spherical distance in meters.
+    LatLon {
+        /// The latitude of the centre.
+        latitude: f64,
+        /// The longitude of the centre.
+        longitude: f64,
+    },
+    /// A cartesian point, measured by euclidean distance in the field's units.
+    Xy {
+        /// The x of the centre.
+        x: f32,
+        /// The y of the centre.
+        y: f32,
+    },
+}
+
+impl PartialEq for DistanceOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                DistanceOrigin::LatLon {
+                    latitude: a,
+                    longitude: b,
+                },
+                DistanceOrigin::LatLon {
+                    latitude: c,
+                    longitude: d,
+                },
+            ) => a.to_bits() == c.to_bits() && b.to_bits() == d.to_bits(),
+            (DistanceOrigin::Xy { x: a, y: b }, DistanceOrigin::Xy { x: c, y: d }) => {
+                a.to_bits() == c.to_bits() && b.to_bits() == d.to_bits()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DistanceOrigin {}
 
 impl PartialEq for SortField {
     fn eq(&self, other: &Self) -> bool {
@@ -136,22 +183,15 @@ impl PartialEq for SortField {
             (
                 SortField::Distance {
                     field: a,
-                    latitude: ala,
-                    longitude: alo,
+                    origin: ao,
                     reverse: ar,
                 },
                 SortField::Distance {
                     field: b,
-                    latitude: bla,
-                    longitude: blo,
+                    origin: bo,
                     reverse: br,
                 },
-            ) => {
-                a == b
-                    && ala.to_bits() == bla.to_bits()
-                    && alo.to_bits() == blo.to_bits()
-                    && ar == br
-            }
+            ) => a == b && ao == bo && ar == br,
             _ => false,
         }
     }
@@ -204,13 +244,25 @@ impl SortField {
         }
     }
 
-    /// Sorts ascending by distance from a point, Lucene's
+    /// Sorts ascending by distance from a latitude/longitude point, Lucene's
     /// `LatLonDocValuesField.newDistanceSort`.
     pub fn distance(field: impl Into<String>, latitude: f64, longitude: f64) -> Self {
         SortField::Distance {
             field: field.into(),
-            latitude,
-            longitude,
+            origin: DistanceOrigin::LatLon {
+                latitude,
+                longitude,
+            },
+            reverse: false,
+        }
+    }
+
+    /// Sorts ascending by distance from a cartesian point, Lucene's
+    /// `XYDocValuesField.newDistanceSort`.
+    pub fn xy_distance(field: impl Into<String>, x: f32, y: f32) -> Self {
+        SortField::Distance {
+            field: field.into(),
+            origin: DistanceOrigin::Xy { x, y },
             reverse: false,
         }
     }
@@ -321,18 +373,27 @@ impl SortField {
             }
             SortField::Distance {
                 field,
-                latitude,
-                longitude,
+                origin,
                 reverse,
             } => {
                 let reader = searcher.reader();
                 // A document without a location is treated as infinitely far,
                 // Lucene's missing value, so it sorts last.
                 let value_of = |doc: i32| -> f64 {
-                    crate::document::lat_lon_doc_values::closest_distance(
-                        reader, doc, field, *latitude, *longitude,
-                    )
-                    .unwrap_or(f64::INFINITY)
+                    let distance = match origin {
+                        DistanceOrigin::LatLon {
+                            latitude,
+                            longitude,
+                        } => crate::document::lat_lon_doc_values::closest_distance(
+                            reader, doc, field, *latitude, *longitude,
+                        ),
+                        DistanceOrigin::Xy { x, y } => {
+                            crate::document::xy_doc_values::closest_distance(
+                                reader, doc, field, *x, *y,
+                            )
+                        }
+                    };
+                    distance.unwrap_or(f64::INFINITY)
                 };
                 let ordering = value_of(a.doc).total_cmp(&value_of(b.doc));
                 if *reverse {
@@ -393,11 +454,19 @@ impl Sort {
         }
     }
 
-    /// Sorts by distance from a point, Lucene's
+    /// Sorts by distance from a latitude/longitude point, Lucene's
     /// `LatLonDocValuesField.newDistanceSort`.
     pub fn by_distance(field: impl Into<String>, latitude: f64, longitude: f64) -> Self {
         Sort {
             fields: vec![SortField::distance(field, latitude, longitude)],
+        }
+    }
+
+    /// Sorts by distance from a cartesian point, Lucene's
+    /// `XYDocValuesField.newDistanceSort`.
+    pub fn by_xy_distance(field: impl Into<String>, x: f32, y: f32) -> Self {
+        Sort {
+            fields: vec![SortField::xy_distance(field, x, y)],
         }
     }
 
