@@ -7,11 +7,13 @@
 use std::io::{self, Read, Write};
 
 use ruscene::error::Result;
+use ruscene::geo::component_tree;
 use ruscene::geo::{
-    MAX_LON_ENCODED, MIN_LON_ENCODED, Rectangle, create_distance_predicate, decode_latitude,
-    decode_longitude, distance_query_sort_key, encode_latitude, encode_latitude_ceil,
-    encode_longitude, encode_longitude_ceil, line_crosses_line, line_crosses_line_with_boundary,
-    line_overlap_line, relate,
+    Component2D, Geometry, Line, MAX_LON_ENCODED, MIN_LON_ENCODED, Point, Polygon, Rectangle,
+    WithinRelation, XYLine, XYPoint, XYPolygon, XYRectangle, create_distance_predicate,
+    decode_latitude, decode_longitude, distance_query_sort_key, encode_latitude,
+    encode_latitude_ceil, encode_longitude, encode_longitude_ceil, line_crosses_line,
+    line_crosses_line_with_boundary, line_overlap_line, relate,
 };
 use ruscene::index::Relation;
 use ruscene::util::sloppy_math::{
@@ -312,6 +314,202 @@ fn script() -> Vec<Vec<String>> {
         ]);
     }
 
+    // Geometry components: leaf shapes and combined trees.
+    let shapes: Vec<String> = vec![
+        "point:0.5,0.5".to_string(),
+        "point:89.999999,179.999999".to_string(),
+        "point:-90,-180".to_string(),
+        "xyPoint:0.5,0.5".to_string(),
+        "rect:0,1,0,1".to_string(),
+        "rect:-10,10,-20,20".to_string(),
+        "rect:0,1,179,-179".to_string(),
+        "rect:80,90,-180,180".to_string(),
+        "xyRect:0,1,0,1".to_string(),
+        "xyRect:-5,5,-5,5".to_string(),
+        "line:0,0,0,1".to_string(),
+        "line:0,0,1,1,2,0".to_string(),
+        "xyLine:0,0,1,1".to_string(),
+        "poly:0,0,0,4,4,4,4,0,0,0".to_string(),
+        "poly:0,0,0,4,4,4,4,0,0,0|1,1,1,3,3,3,3,1,1,1".to_string(),
+        "xyPoly:0,0,0,4,4,4,4,0,0,0".to_string(),
+        "tree:rect:0,1,0,1;rect:2,3,2,3".to_string(),
+        "tree:point:-89,0;rect:0,1,0,1;poly:0,0,0,4,4,4,4,0,0,0".to_string(),
+    ];
+    // `within_*` needs a single component, so dateline and tree shapes are left
+    // out: both sides reject them.
+    let within_shapes: Vec<String> = vec![
+        "point:0.5,0.5".to_string(),
+        "xyPoint:0.5,0.5".to_string(),
+        "rect:0,1,0,1".to_string(),
+        "xyRect:0,1,0,1".to_string(),
+        "line:0,0,1,1,2,0".to_string(),
+        "xyLine:0,0,1,1".to_string(),
+        "poly:0,0,0,4,4,4,4,0,0,0".to_string(),
+        "poly:0,0,0,4,4,4,4,0,0,0|1,1,1,3,3,3,3,1,1,1".to_string(),
+        "xyPoly:0,0,0,4,4,4,4,0,0,0".to_string(),
+    ];
+
+    // Query boxes: some that sit inside, outside and across the shapes, then
+    // random ones.
+    let mut boxes: Vec<[f64; 4]> = vec![
+        [-0.5, 0.5, -0.5, 0.5],
+        [0.4, 0.6, 0.4, 0.6],
+        [2.0, 3.0, 2.0, 2.9],
+        [-1.0, 0.5, -1.0, 0.5],
+        [179.4, 179.9, 0.2, 0.8],
+        [-179.9, -179.4, 0.2, 0.8],
+        [1.0, 3.0, 1.0, 3.0],
+        [0.0, 4.0, 0.0, 4.0],
+    ];
+    for _ in 0..8 {
+        let x = rng.range(-5.0, 5.0);
+        let y = rng.range(-5.0, 5.0);
+        boxes.push([x, x + rng.range(0.0, 2.0), y, y + rng.range(0.0, 2.0)]);
+    }
+
+    for shape in &shapes {
+        push!(["c2dBounds", shape]);
+        for box_ in &boxes {
+            let (min_x, max_x, min_y, max_y) = (box_[0], box_[1], box_[2], box_[3]);
+            push!([
+                "c2dRelate",
+                shape,
+                &d(min_x),
+                &d(max_x),
+                &d(min_y),
+                &d(max_y)
+            ]);
+            push!([
+                "c2dContains",
+                shape,
+                &d((min_x + max_x) / 2.0),
+                &d((min_y + max_y) / 2.0)
+            ]);
+            // A segment and a triangle inside the box.
+            let a_x = rng.range(min_x, max_x);
+            let a_y = rng.range(min_y, max_y);
+            let b_x = rng.range(min_x, max_x);
+            let b_y = rng.range(min_y, max_y);
+            let c_x = rng.range(min_x, max_x);
+            let c_y = rng.range(min_y, max_y);
+            push!([
+                "c2dIntersectsLine",
+                shape,
+                &d(min_x),
+                &d(max_x),
+                &d(min_y),
+                &d(max_y),
+                &d(a_x),
+                &d(a_y),
+                &d(b_x),
+                &d(b_y)
+            ]);
+            push!([
+                "c2dContainsLine",
+                shape,
+                &d(min_x),
+                &d(max_x),
+                &d(min_y),
+                &d(max_y),
+                &d(a_x),
+                &d(a_y),
+                &d(b_x),
+                &d(b_y)
+            ]);
+            push!([
+                "c2dIntersectsTriangle",
+                shape,
+                &d(min_x),
+                &d(max_x),
+                &d(min_y),
+                &d(max_y),
+                &d(a_x),
+                &d(a_y),
+                &d(b_x),
+                &d(b_y),
+                &d(c_x),
+                &d(c_y)
+            ]);
+            push!([
+                "c2dContainsTriangle",
+                shape,
+                &d(min_x),
+                &d(max_x),
+                &d(min_y),
+                &d(max_y),
+                &d(a_x),
+                &d(a_y),
+                &d(b_x),
+                &d(b_y),
+                &d(c_x),
+                &d(c_y)
+            ]);
+        }
+    }
+
+    // The within relations, on shapes that are a single component.
+    let mut within_boxes: Vec<[f64; 4]> = vec![
+        [-0.5, 0.5, -0.5, 0.5],
+        [0.2, 0.8, 0.2, 0.8],
+        [1.0, 3.0, 1.0, 3.0],
+        [10.0, 11.0, 10.0, 11.0],
+        [-0.5, 2.5, -0.5, 2.5],
+    ];
+    for _ in 0..5 {
+        let x = rng.range(-3.0, 3.0);
+        let y = rng.range(-3.0, 3.0);
+        within_boxes.push([x, x + rng.range(0.0, 2.0), y, y + rng.range(0.0, 2.0)]);
+    }
+    for shape in &within_shapes {
+        for box_ in &within_boxes {
+            let (min_x, max_x, min_y, max_y) = (box_[0], box_[1], box_[2], box_[3]);
+            let a_x = rng.range(min_x, max_x);
+            let a_y = rng.range(min_y, max_y);
+            let b_x = rng.range(min_x, max_x);
+            let b_y = rng.range(min_y, max_y);
+            let c_x = rng.range(min_x, max_x);
+            let c_y = rng.range(min_y, max_y);
+            push!([
+                "c2dWithinPoint",
+                shape,
+                &d((min_x + max_x) / 2.0),
+                &d((min_y + max_y) / 2.0)
+            ]);
+            for owned in ["true", "false"] {
+                push!([
+                    "c2dWithinLine",
+                    shape,
+                    &d(min_x),
+                    &d(max_x),
+                    &d(min_y),
+                    &d(max_y),
+                    &d(a_x),
+                    &d(a_y),
+                    owned,
+                    &d(b_x),
+                    &d(b_y)
+                ]);
+                push!([
+                    "c2dWithinTriangle",
+                    shape,
+                    &d(min_x),
+                    &d(max_x),
+                    &d(min_y),
+                    &d(max_y),
+                    &d(a_x),
+                    &d(a_y),
+                    owned,
+                    &d(b_x),
+                    &d(b_y),
+                    owned,
+                    &d(c_x),
+                    &d(c_y),
+                    owned
+                ]);
+            }
+        }
+    }
+
     cases
 }
 
@@ -353,6 +551,116 @@ fn arg_i(parts: &[&str], index: usize) -> i32 {
 /// Parses an argument as a float.
 fn arg_f(parts: &[&str], index: usize) -> f32 {
     parts[index].parse().unwrap_or(f32::NAN)
+}
+
+/// Parses an argument as a boolean.
+fn arg_bool(parts: &[&str], index: usize) -> bool {
+    parts[index] == "true"
+}
+
+/// Formats a within relation by its name.
+fn w(relation: WithinRelation) -> String {
+    format!("w:{}", relation.name())
+}
+
+/// Parses a comma-separated list of doubles.
+fn parse_doubles(list: &str) -> Vec<f64> {
+    list.split(',')
+        .map(|part| part.parse().unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Parses a comma-separated list of floats.
+fn parse_f32s(list: &str) -> Vec<f32> {
+    list.split(',')
+        .map(|part| part.parse().unwrap_or(f32::NAN))
+        .collect()
+}
+
+/// The even-indexed elements.
+fn evens<T: Copy>(values: &[T]) -> Vec<T> {
+    values.iter().step_by(2).copied().collect()
+}
+
+/// The odd-indexed elements.
+fn odds<T: Copy>(values: &[T]) -> Vec<T> {
+    values.iter().skip(1).step_by(2).copied().collect()
+}
+
+/// Builds the component a shape spec describes, mirroring the Java `Shapes`.
+///
+/// The grammar is `<kind>:<args>`, where the args are comma-separated numbers;
+/// polygon segments are separated by `|` (shell first, then holes) and combined
+/// shapes by `;` under a `tree:` prefix.
+fn build_shape(spec: &str) -> Result<Box<dyn Component2D>> {
+    if let Some(rest) = spec.strip_prefix("tree:") {
+        let mut components = Vec::new();
+        for part in rest.split(';') {
+            components.push(build_shape(part)?);
+        }
+        return Ok(component_tree::create(components));
+    }
+    let (kind, rest) = spec.split_once(':').ok_or_else(|| {
+        ruscene::error::Error::illegal_argument(format!("missing ':' in shape spec: {spec}"))
+    })?;
+    match kind {
+        "point" => {
+            let v = parse_doubles(rest);
+            Point::new(v[0], v[1])?.to_component_2d()
+        }
+        "xyPoint" => {
+            let v = parse_f32s(rest);
+            XYPoint::new(v[0], v[1])?.to_component_2d()
+        }
+        "rect" => {
+            let v = parse_doubles(rest);
+            Rectangle::new(v[0], v[1], v[2], v[3])?.to_component_2d()
+        }
+        "xyRect" => {
+            let v = parse_f32s(rest);
+            XYRectangle::new(v[0], v[1], v[2], v[3])?.to_component_2d()
+        }
+        "line" => {
+            let v = parse_doubles(rest);
+            Line::new(evens(&v), odds(&v))?.to_component_2d()
+        }
+        "xyLine" => {
+            let v = parse_f32s(rest);
+            XYLine::new(evens(&v), odds(&v))?.to_component_2d()
+        }
+        "poly" => {
+            let segments: Vec<&str> = rest.split('|').collect();
+            let mut holes = Vec::new();
+            for segment in &segments[1..] {
+                let v = parse_doubles(segment);
+                holes.push(Polygon::new(evens(&v), odds(&v), Vec::new())?);
+            }
+            let shell = parse_doubles(segments[0]);
+            Polygon::new(evens(&shell), odds(&shell), holes)?.to_component_2d()
+        }
+        "xyPoly" => {
+            let segments: Vec<&str> = rest.split('|').collect();
+            let mut holes = Vec::new();
+            for segment in &segments[1..] {
+                let v = parse_f32s(segment);
+                holes.push(XYPolygon::new(evens(&v), odds(&v), Vec::new())?);
+            }
+            let shell = parse_f32s(segments[0]);
+            XYPolygon::new(evens(&shell), odds(&shell), holes)?.to_component_2d()
+        }
+        _ => Err(ruscene::error::Error::illegal_argument(format!(
+            "unknown shape kind: {kind}"
+        ))),
+    }
+}
+
+/// Runs `f` against the shape a spec describes, or reports `<error>` when the
+/// shape cannot be built.
+fn with_shape(spec: &str, f: impl FnOnce(&dyn Component2D) -> String) -> String {
+    match build_shape(spec) {
+        Ok(component) => f(component.as_ref()),
+        Err(_) => "<error>".to_string(),
+    }
 }
 
 /// Computes one case, mirroring the Java oracle.
@@ -475,6 +783,112 @@ fn run(parts: &[&str]) -> Result<String> {
                 Err(_) => "<error>".to_string(),
             }
         }
+        "c2dBounds" => with_shape(parts[1], |c| {
+            format!(
+                "{},{},{},{}",
+                f(c.min_x()),
+                f(c.max_x()),
+                f(c.min_y()),
+                f(c.max_y())
+            )
+        }),
+        "c2dContains" => with_shape(
+            parts[1],
+            |c| b(c.contains(arg_d(parts, 2), arg_d(parts, 3))),
+        ),
+        "c2dRelate" => with_shape(parts[1], |c| {
+            r(c.relate(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+            ))
+        }),
+        "c2dIntersectsLine" => with_shape(parts[1], |c| {
+            b(c.intersects_line(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+                arg_d(parts, 6),
+                arg_d(parts, 7),
+                arg_d(parts, 8),
+                arg_d(parts, 9),
+            ))
+        }),
+        "c2dContainsLine" => with_shape(parts[1], |c| {
+            b(c.contains_line(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+                arg_d(parts, 6),
+                arg_d(parts, 7),
+                arg_d(parts, 8),
+                arg_d(parts, 9),
+            ))
+        }),
+        "c2dIntersectsTriangle" => with_shape(parts[1], |c| {
+            b(c.intersects_triangle(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+                arg_d(parts, 6),
+                arg_d(parts, 7),
+                arg_d(parts, 8),
+                arg_d(parts, 9),
+                arg_d(parts, 10),
+                arg_d(parts, 11),
+            ))
+        }),
+        "c2dContainsTriangle" => with_shape(parts[1], |c| {
+            b(c.contains_triangle(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+                arg_d(parts, 6),
+                arg_d(parts, 7),
+                arg_d(parts, 8),
+                arg_d(parts, 9),
+                arg_d(parts, 10),
+                arg_d(parts, 11),
+            ))
+        }),
+        "c2dWithinPoint" => with_shape(parts[1], |c| {
+            w(c.within_point(arg_d(parts, 2), arg_d(parts, 3)))
+        }),
+        "c2dWithinLine" => with_shape(parts[1], |c| {
+            w(c.within_line(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+                arg_d(parts, 6),
+                arg_d(parts, 7),
+                arg_bool(parts, 8),
+                arg_d(parts, 9),
+                arg_d(parts, 10),
+            ))
+        }),
+        "c2dWithinTriangle" => with_shape(parts[1], |c| {
+            w(c.within_triangle(
+                arg_d(parts, 2),
+                arg_d(parts, 3),
+                arg_d(parts, 4),
+                arg_d(parts, 5),
+                arg_d(parts, 6),
+                arg_d(parts, 7),
+                arg_bool(parts, 8),
+                arg_d(parts, 9),
+                arg_d(parts, 10),
+                arg_bool(parts, 11),
+                arg_d(parts, 12),
+                arg_d(parts, 13),
+                arg_bool(parts, 14),
+            ))
+        }),
         _ => "?".to_string(),
     })
 }

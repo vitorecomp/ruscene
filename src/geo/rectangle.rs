@@ -8,15 +8,15 @@ use std::f64::consts::PI;
 use crate::error::Result;
 use crate::util::sloppy_math::{asin, cos, sin, to_degrees, to_radians};
 
+use super::component_2d::Component2D;
 use super::geo_utils::{
     EARTH_MEAN_RADIUS_METERS, MAX_LAT_INCL, MAX_LAT_RADIANS, MAX_LON_RADIANS, MIN_LAT_INCL,
     MIN_LAT_RADIANS, MIN_LON_RADIANS, check_latitude, check_longitude,
 };
+use super::geometry::{Geometry, LatLonGeometry};
+use super::rectangle_2d::Rectangle2D;
 
 /// A rectangular bounding box on Earth's surface, Lucene's `Rectangle`.
-///
-/// Lucene's `Rectangle` also knows how to describe itself to the points query
-/// layer as a `Component2D`; that arrives with the geometry tree.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rectangle {
     /// Minimum latitude in degrees, `-90..=90`.
@@ -165,6 +165,14 @@ impl Rectangle {
         to_degrees(l2)
     }
 }
+
+impl Geometry for Rectangle {
+    fn to_component_2d(&self) -> Result<Box<dyn Component2D>> {
+        Rectangle2D::from_rectangle(*self)
+    }
+}
+
+impl LatLonGeometry for Rectangle {}
 
 impl std::fmt::Display for Rectangle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

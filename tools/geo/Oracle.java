@@ -1,6 +1,7 @@
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 
+import org.apache.lucene.geo.Component2D;
 import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.geo.GeoUtils;
 import org.apache.lucene.geo.Rectangle;
@@ -59,6 +60,11 @@ public class Oracle {
     return "r:" + relation.name();
   }
 
+  /** Formats a within relation result by its name. */
+  static String w(Component2D.WithinRelation relation) {
+    return "w:" + relation.name();
+  }
+
   static double d(String[] p, int index) {
     return Double.parseDouble(p[index]);
   }
@@ -69,6 +75,15 @@ public class Oracle {
 
   static float fl(String[] p, int index) {
     return Float.parseFloat(p[index]);
+  }
+
+  static boolean bool(String[] p, int index) {
+    return Boolean.parseBoolean(p[index]);
+  }
+
+  /** Formats a bounding box as four raw-bit floats. */
+  static String bounds(Component2D c) {
+    return f(c.getMinX()) + "," + f(c.getMaxX()) + "," + f(c.getMinY()) + "," + f(c.getMaxY());
   }
 
   static String run(String[] p) {
@@ -138,6 +153,46 @@ public class Oracle {
             GeoEncodingUtils.createDistancePredicate(d(p, 1), d(p, 2), d(p, 3));
         return b(predicate.test(n(p, 4), n(p, 5)));
       }
+      case "c2dBounds":
+        return bounds(org.apache.lucene.geo.Shapes.build(p[1]));
+      case "c2dContains":
+        return b(org.apache.lucene.geo.Shapes.build(p[1]).contains(d(p, 2), d(p, 3)));
+      case "c2dRelate":
+        return r(
+            org.apache.lucene.geo.Shapes.build(p[1]).relate(d(p, 2), d(p, 3), d(p, 4), d(p, 5)));
+      case "c2dIntersectsLine":
+        return b(
+            org.apache.lucene.geo.Shapes.build(p[1])
+                .intersectsLine(d(p, 2), d(p, 3), d(p, 4), d(p, 5), d(p, 6), d(p, 7), d(p, 8), d(p, 9)));
+      case "c2dContainsLine":
+        return b(
+            org.apache.lucene.geo.Shapes.build(p[1])
+                .containsLine(d(p, 2), d(p, 3), d(p, 4), d(p, 5), d(p, 6), d(p, 7), d(p, 8), d(p, 9)));
+      case "c2dIntersectsTriangle":
+        return b(
+            org.apache.lucene.geo.Shapes.build(p[1])
+                .intersectsTriangle(
+                    d(p, 2), d(p, 3), d(p, 4), d(p, 5), d(p, 6), d(p, 7), d(p, 8), d(p, 9), d(p, 10),
+                    d(p, 11)));
+      case "c2dContainsTriangle":
+        return b(
+            org.apache.lucene.geo.Shapes.build(p[1])
+                .containsTriangle(
+                    d(p, 2), d(p, 3), d(p, 4), d(p, 5), d(p, 6), d(p, 7), d(p, 8), d(p, 9), d(p, 10),
+                    d(p, 11)));
+      case "c2dWithinPoint":
+        return w(org.apache.lucene.geo.Shapes.build(p[1]).withinPoint(d(p, 2), d(p, 3)));
+      case "c2dWithinLine":
+        return w(
+            org.apache.lucene.geo.Shapes.build(p[1])
+                .withinLine(
+                    d(p, 2), d(p, 3), d(p, 4), d(p, 5), d(p, 6), d(p, 7), bool(p, 8), d(p, 9), d(p, 10)));
+      case "c2dWithinTriangle":
+        return w(
+            org.apache.lucene.geo.Shapes.build(p[1])
+                .withinTriangle(
+                    d(p, 2), d(p, 3), d(p, 4), d(p, 5), d(p, 6), d(p, 7), bool(p, 8), d(p, 9),
+                    d(p, 10), bool(p, 11), d(p, 12), d(p, 13), bool(p, 14)));
       default:
         return "?";
     }

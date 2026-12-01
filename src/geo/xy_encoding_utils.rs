@@ -17,7 +17,7 @@ pub const MAX_VAL_INCL: f64 = f32::MAX as f64;
 /// # Errors
 ///
 /// Returns [`crate::error::Error::IllegalArgument`] for `NaN` and infinities.
-fn check_val(x: f32) -> Result<f32> {
+pub fn check_val(x: f32) -> Result<f32> {
     if !x.is_finite() {
         return Err(Error::illegal_argument(format!(
             "invalid value {x}; must be between {MIN_VAL_INCL} and {MAX_VAL_INCL}"

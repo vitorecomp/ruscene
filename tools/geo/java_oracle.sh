@@ -19,7 +19,9 @@ if [ ! -f "$CP" ]; then
 fi
 
 mkdir -p target/geo-classes
-"$JDK/bin/javac" -cp "$CP" -d target/geo-classes tools/geo/Oracle.java || exit 1
+"$JDK/bin/javac" -cp "$CP" -d target/geo-classes \
+  tools/geo/Oracle.java \
+  tools/geo/org/apache/lucene/geo/Shapes.java || exit 1
 
 cargo run --quiet --offline --example geo_oracle -- --generate > target/geo-cases.txt || exit 1
 
