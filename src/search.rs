@@ -64,8 +64,10 @@ pub use range_facet::{LongRange, RangeFacetCounts};
 pub use rescorer::{QueryRescorer, Rescorer};
 pub use similarity::{
     AfterEffect, AfterEffectB, AfterEffectL, BM25Similarity, BasicModel, BasicModelG, BasicModelIF,
-    BasicModelIn, BasicModelIne, BooleanSimilarity, ClassicSimilarity, DEFAULT_MU, DFRSimilarity,
-    LMDirichletSimilarity, LMJelinekMercerSimilarity, NoNormalization, Normalization,
+    BasicModelIn, BasicModelIne, BooleanSimilarity, ClassicSimilarity, DEFAULT_MU, DFISimilarity,
+    DFRSimilarity, Distribution, DistributionLL, DistributionSPL, IBSimilarity, Independence,
+    IndependenceChiSquared, IndependenceSaturated, IndependenceStandardized, LMDirichletSimilarity,
+    LMJelinekMercerSimilarity, Lambda, LambdaDF, LambdaTTF, NoNormalization, Normalization,
     NormalizationH1, NormalizationH2, NormalizationH3, NormalizationZ, Similarity, TermStats, log2,
 };
 pub use sort::{Sort, SortField};

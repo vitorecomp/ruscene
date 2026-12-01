@@ -8,12 +8,21 @@
 //! Lucene's `SimilarityBase.score(stats, freq, docLen)` receives a `BasicStats`
 //! object; here the same numbers travel in a [`TermStats`] value.
 
+pub mod dfi;
 pub mod dfr;
+pub mod ib;
 
+pub use dfi::{
+    DFISimilarity, Independence, IndependenceChiSquared, IndependenceSaturated,
+    IndependenceStandardized,
+};
 pub use dfr::{
     AfterEffect, AfterEffectB, AfterEffectL, BasicModel, BasicModelG, BasicModelIF, BasicModelIn,
     BasicModelIne, DFRSimilarity, NoNormalization, Normalization, NormalizationH1, NormalizationH2,
     NormalizationH3, NormalizationZ,
+};
+pub use ib::{
+    Distribution, DistributionLL, DistributionSPL, IBSimilarity, Lambda, LambdaDF, LambdaTTF,
 };
 
 use std::fmt;
