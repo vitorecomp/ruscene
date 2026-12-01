@@ -1064,7 +1064,7 @@ fn phrase_slop_allows_gaps() {
 
 #[test]
 fn pluggable_similarity_overrides_scoring() {
-    use ruscene::search::{BM25Similarity, Similarity};
+    use ruscene::search::{BM25Similarity, Similarity, TermStats};
 
     #[derive(Debug)]
     struct ConstantSimilarity;
@@ -1072,7 +1072,7 @@ fn pluggable_similarity_overrides_scoring() {
         fn idf(&self, _doc_freq: i64, _doc_count: i64) -> f32 {
             1.0
         }
-        fn score(&self, _freq: f32, _length: f32, _average: f32, _df: i64, _n: i64) -> f32 {
+        fn score(&self, _stats: &TermStats) -> f32 {
             1.0
         }
         fn clone_box(&self) -> Box<dyn Similarity> {
@@ -3136,4 +3136,62 @@ fn blended_term_query_merges_by_rewrite() {
     assert!(boolean_c > dismax_c);
     assert_eq!(boolean.total_hits, dismax.total_hits);
     assert_eq!(boolean.doc_ids(), dismax.doc_ids());
+}
+
+#[test]
+fn language_model_similarities_score_documents() {
+    use ruscene::search::{
+        LMDirichletSimilarity, LMJelinekMercerSimilarity, Similarity, TermStats,
+    };
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Lengths grow while the term density falls, so the language models order
+    // the documents by the smoothed term probability.
+    for body in [
+        "fox",
+        "fox fox fox omega",
+        "alpha beta gamma delta fox epsilon zeta eta theta",
+    ] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let open = || IndexReader::open(Box::new(directory.clone())).unwrap();
+
+    let dirichlet = LMDirichletSimilarity::with_mu(1.0);
+    let searcher = IndexSearcher::with_similarity(open(), dirichlet);
+    let top = searcher.search(&TermQuery::new("body", "fox"), 10).unwrap();
+
+    // The densest short document wins and every score is clamped at zero.
+    assert_eq!(top.doc_ids(), vec![0, 1, 2]);
+    assert!(top.score_docs.iter().all(|hit| hit.score >= 0.0));
+
+    // The score is exactly what the model computes from the reader's own
+    // statistics, so the whole pipeline passes the language-model inputs.
+    let reader = searcher.reader();
+    let stats = TermStats::new(
+        1.0,
+        searcher.field_length(0, "body"),
+        searcher.average_field_length("body"),
+        i64::from(reader.doc_freq("body", "fox")),
+        i64::from(reader.max_doc()),
+    )
+    .with_totals(
+        reader.total_term_freq("body", "fox"),
+        reader.field_length_sum("body"),
+    );
+    assert!((top.score_docs[0].score - dirichlet.score(&stats)).abs() < 1e-6);
+
+    // Jelinek-Mercer interpolates the same statistics differently.
+    let jelinek = LMJelinekMercerSimilarity::with_lambda(0.1);
+    let other = IndexSearcher::with_similarity(open(), jelinek);
+    let other_top = other.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert_eq!(other_top.doc_ids(), top.doc_ids());
+    assert!(
+        (other_top.score_docs[0].score - top.score_docs[0].score).abs() > 1e-6,
+        "the two language models must not agree numerically"
+    );
 }

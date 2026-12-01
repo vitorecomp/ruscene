@@ -11,7 +11,7 @@
 
 use crate::error::Result;
 
-use super::{IndexSearcher, Query};
+use super::{IndexSearcher, Query, TermStats};
 
 /// A half-open `[start, end)` range of term positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -563,15 +563,13 @@ impl Query for IntervalQuery {
         }
 
         let doc_freq = frequencies.len() as i64;
+        let sum_total_term_freq = reader.field_length_sum(field);
         let mut results = Vec::with_capacity(frequencies.len());
         for (doc, freq) in frequencies {
             let length = searcher.field_length(doc, field);
             let score = searcher.similarity().score(
-                freq as f32,
-                length,
-                average_length,
-                doc_freq,
-                doc_count,
+                &TermStats::new(freq as f32, length, average_length, doc_freq, doc_count)
+                    .with_totals(0, sum_total_term_freq),
             );
             results.push((doc, score));
         }

@@ -15,7 +15,7 @@ use crate::util::numeric::{
     double_to_sortable_long, float_to_sortable_int, int_to_sortable_bytes, long_to_sortable_bytes,
 };
 
-use super::{Explanation, IndexSearcher};
+use super::{Explanation, IndexSearcher, TermStats};
 
 /// A query that can be evaluated against an [`IndexSearcher`].
 pub trait Query: fmt::Debug + Send + Sync {
@@ -84,6 +84,8 @@ impl Query for TermQuery {
         }
         let doc_count = i64::from(reader.max_doc());
         let average_length = searcher.average_field_length(&self.field);
+        let sum_total_term_freq = reader.field_length_sum(&self.field);
+        let total_term_freq = reader.total_term_freq(&self.field, &self.term);
 
         Ok(reader
             .postings_detailed(&self.field, &self.term)?
@@ -91,11 +93,14 @@ impl Query for TermQuery {
             .map(|(doc, freq, _)| {
                 let length = searcher.field_length(doc, &self.field);
                 let score = searcher.similarity().score(
-                    freq as f32,
-                    length,
-                    average_length,
-                    i64::from(doc_freq),
-                    doc_count,
+                    &TermStats::new(
+                        freq as f32,
+                        length,
+                        average_length,
+                        i64::from(doc_freq),
+                        doc_count,
+                    )
+                    .with_totals(total_term_freq, sum_total_term_freq),
                 );
                 (doc, score)
             })
@@ -131,10 +136,12 @@ impl Query for TermQuery {
         let average_length = searcher.average_field_length(&self.field);
         let length = searcher.field_length(doc, &self.field);
         let idf = searcher.similarity().idf(doc_freq, doc_count);
-        let score =
-            searcher
-                .similarity()
-                .score(freq as f32, length, average_length, doc_freq, doc_count);
+        let stats = TermStats::new(freq as f32, length, average_length, doc_freq, doc_count)
+            .with_totals(
+                reader.total_term_freq(&self.field, &self.term),
+                reader.field_length_sum(&self.field),
+            );
+        let score = searcher.similarity().score(&stats);
 
         Ok(Explanation::with_details(
             score,
@@ -288,6 +295,12 @@ impl Query for PhraseQuery {
 
         let doc_count = i64::from(reader.max_doc());
         let average_length = searcher.average_field_length(&self.field);
+        let sum_total_term_freq = reader.field_length_sum(&self.field);
+        let total_term_freq: i64 = self
+            .terms
+            .iter()
+            .map(|term| reader.total_term_freq(&self.field, term))
+            .sum();
 
         let mut results = Vec::new();
         let Some(first) = positions_by_term.first() else {
@@ -311,11 +324,14 @@ impl Query for PhraseQuery {
             if phrase_freq > 0 {
                 let length = searcher.field_length(doc, &self.field);
                 let score = searcher.similarity().score(
-                    phrase_freq as f32,
-                    length,
-                    average_length,
-                    doc_freq,
-                    doc_count,
+                    &TermStats::new(
+                        phrase_freq as f32,
+                        length,
+                        average_length,
+                        doc_freq,
+                        doc_count,
+                    )
+                    .with_totals(total_term_freq, sum_total_term_freq),
                 );
                 results.push((doc, score));
             }
@@ -451,6 +467,13 @@ impl Query for MultiPhraseQuery {
 
         let doc_count = i64::from(reader.max_doc());
         let average_length = searcher.average_field_length(&self.field);
+        let sum_total_term_freq = reader.field_length_sum(&self.field);
+        let total_term_freq: i64 = self
+            .positions
+            .iter()
+            .flatten()
+            .map(|term| reader.total_term_freq(&self.field, term))
+            .sum();
 
         let mut results = Vec::new();
         for (&doc, first_positions) in &maps[0] {
@@ -466,11 +489,14 @@ impl Query for MultiPhraseQuery {
             if phrase_freq > 0 {
                 let length = searcher.field_length(doc, &self.field);
                 let score = searcher.similarity().score(
-                    phrase_freq as f32,
-                    length,
-                    average_length,
-                    doc_freq,
-                    doc_count,
+                    &TermStats::new(
+                        phrase_freq as f32,
+                        length,
+                        average_length,
+                        doc_freq,
+                        doc_count,
+                    )
+                    .with_totals(total_term_freq, sum_total_term_freq),
                 );
                 results.push((doc, score));
             }
@@ -615,6 +641,7 @@ impl Query for SynonymQuery {
         let reader = searcher.reader();
         let doc_count = i64::from(reader.max_doc());
         let average_length = searcher.average_field_length(&self.field);
+        let sum_total_term_freq = reader.field_length_sum(&self.field);
 
         // Sum the document frequencies and accumulate each document's combined
         // term frequency, as if every synonym were the same token.
@@ -630,6 +657,11 @@ impl Query for SynonymQuery {
                 *frequencies.entry(doc).or_insert(0.0) += freq as f32;
             }
         }
+        let total_term_freq: i64 = self
+            .terms
+            .iter()
+            .map(|term| reader.total_term_freq(&self.field, term))
+            .sum();
         if combined_doc_freq == 0 {
             return Ok(Vec::new());
         }
@@ -639,11 +671,8 @@ impl Query for SynonymQuery {
             .map(|(doc, freq)| {
                 let length = searcher.field_length(doc, &self.field);
                 let score = searcher.similarity().score(
-                    freq,
-                    length,
-                    average_length,
-                    combined_doc_freq,
-                    doc_count,
+                    &TermStats::new(freq, length, average_length, combined_doc_freq, doc_count)
+                        .with_totals(total_term_freq, sum_total_term_freq),
                 );
                 (doc, score)
             })
@@ -763,6 +792,11 @@ impl Query for CombinedFieldQuery {
             return Ok(Vec::new());
         }
         let average_length = (weighted_length_sum as f32 / doc_count as f32).max(1.0);
+        let sum_total_term_freq = weighted_length_sum as i64;
+        let mut total_term_freq = 0i64;
+        for field in self.fields.keys() {
+            total_term_freq += reader.total_term_freq(field, &self.term);
+        }
 
         // Each field contributes its term frequency and its norms to every
         // document where it holds the term.
@@ -783,10 +817,10 @@ impl Query for CombinedFieldQuery {
                 for (field, weight) in &self.fields {
                     length += weight * f32::from(reader.norms(doc, field).unwrap_or(0));
                 }
-                let score =
-                    searcher
-                        .similarity()
-                        .score(freq, length, average_length, doc_freq, doc_count);
+                let score = searcher.similarity().score(
+                    &TermStats::new(freq, length, average_length, doc_freq, doc_count)
+                        .with_totals(total_term_freq, sum_total_term_freq),
+                );
                 (doc, score)
             })
             .collect())
@@ -2546,14 +2580,19 @@ impl Query for BlendedTermQuery {
         let mut total: BTreeMap<i32, f32> = BTreeMap::new();
         for term in &self.terms {
             let average_length = searcher.average_field_length(&term.field);
+            let sum_total_term_freq = reader.field_length_sum(&term.field);
+            let total_term_freq = reader.total_term_freq(&term.field, &term.term);
             for (doc, freq, _) in reader.postings_detailed(&term.field, &term.term)? {
                 let length = searcher.field_length(doc, &term.field);
                 let score = searcher.similarity().score(
-                    freq as f32,
-                    length,
-                    average_length,
-                    artificial_df,
-                    doc_count,
+                    &TermStats::new(
+                        freq as f32,
+                        length,
+                        average_length,
+                        artificial_df,
+                        doc_count,
+                    )
+                    .with_totals(total_term_freq, sum_total_term_freq),
                 ) * term.boost;
                 best.entry(doc)
                     .and_modify(|current| *current = current.max(score))

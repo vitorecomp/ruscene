@@ -864,6 +864,33 @@ impl IndexReader {
         total
     }
 
+    /// The number of times `term` occurs in `field` across the collection,
+    /// Lucene's `totalTermFreq`.
+    ///
+    /// Only live documents contribute, so a deleted document's occurrences are
+    /// not counted (Lucene's value includes them).
+    pub fn total_term_freq(&self, field: &str, term: &str) -> i64 {
+        let mut total = 0;
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            let Some(term_info) = segment.terms.term_info(number, term) else {
+                continue;
+            };
+            let Ok(postings) = segment.postings.postings(number, term_info) else {
+                continue;
+            };
+            for posting in postings {
+                if segment.is_live(posting.doc as usize) {
+                    total += i64::from(posting.freq);
+                }
+            }
+        }
+        total
+    }
+
     /// The summed field length across all documents, used for average length.
     ///
     /// When a field has norms, their byte values are summed; otherwise each

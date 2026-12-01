@@ -50,7 +50,10 @@ pub use query::{
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
 pub use rescorer::{QueryRescorer, Rescorer};
-pub use similarity::{BM25Similarity, BooleanSimilarity, ClassicSimilarity, Similarity};
+pub use similarity::{
+    BM25Similarity, BooleanSimilarity, ClassicSimilarity, DEFAULT_MU, LMDirichletSimilarity,
+    LMJelinekMercerSimilarity, Similarity, TermStats,
+};
 pub use sort::{Sort, SortField};
 pub use spans::{
     FieldMaskingSpanQuery, Span, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
