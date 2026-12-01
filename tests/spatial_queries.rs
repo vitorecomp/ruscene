@@ -1,12 +1,13 @@
-//! Shape queries answered against a real index, end to end.
+//! Shape and point queries answered against a real index, end to end.
 //!
 //! These complement the Java oracle (`tools/document/spatial_query_oracle.sh`):
-//! that one checks the hit sets of many shapes and relations against Lucene's
-//! own answers, while these check the plumbing the oracle cannot reach — a
-//! deleted document, more than one segment, and the `CONTAINS` intersection that
-//! only a multi-geometry query takes.
+//! that one checks the hit sets of many shapes, points and relations against
+//! Lucene's own answers, while these check the plumbing the oracle cannot reach
+//! — a deleted document, more than one segment, and the `CONTAINS` intersection
+//! that only a multi-geometry query takes.
 
-use ruscene::document::{Document, Field, QueryRelation, lat_lon_shape, xy_shape};
+use ruscene::document::lat_lon_shape::GeometryRef;
+use ruscene::document::{Document, Field, QueryRelation, lat_lon_point, lat_lon_shape, xy_shape};
 use ruscene::error::Result;
 use ruscene::geo::{Polygon, XYPolygon};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
@@ -318,4 +319,135 @@ fn only_the_lat_lon_query_rejects_a_within_line_query() {
 
     let xy_line = ruscene::geo::XYLine::new(vec![0.0, 50.0], vec![0.0, 50.0]).unwrap();
     assert!(xy_shape::new_line_query("shape", QueryRelation::Within, &[&xy_line]).is_ok());
+}
+
+/// A latitude/longitude point field.
+fn point(latitude: f64, longitude: f64) -> Vec<Field> {
+    lat_lon_point::point_indexable_fields("shape", latitude, longitude).unwrap()
+}
+
+/// Five point documents: (0,0), (80,80), a two-valued (15,15)+(80,80), (0,179)
+/// and (0,-179). The last two sit on either side of the dateline.
+fn point_shapes() -> Vec<Vec<Field>> {
+    vec![
+        point(0.0, 0.0),
+        point(80.0, 80.0),
+        [point(15.0, 15.0), point(80.0, 80.0)].concat(),
+        point(0.0, 179.0),
+        point(0.0, -179.0),
+    ]
+}
+
+#[test]
+fn a_point_box_query_filters_on_both_coordinates() {
+    let directory = index(&point_shapes());
+    let query = lat_lon_point::new_box_query("shape", 0.0, 30.0, 0.0, 30.0).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), vec![0, 2]);
+}
+
+#[test]
+fn a_point_box_query_can_cross_the_dateline() {
+    let directory = index(&point_shapes());
+    let query = lat_lon_point::new_box_query("shape", -10.0, 10.0, 170.0, -170.0).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), vec![3, 4]);
+}
+
+#[test]
+fn a_point_box_query_at_the_pole_matches_nothing() {
+    // Latitude 90.0 has no encoding, so a box whose lower latitude is the pole
+    // must not drag in the value it would round to.
+    let directory = index(&point_shapes());
+    let query = lat_lon_point::new_box_query("shape", 90.0, 90.0, 0.0, 30.0).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), Vec::<i32>::new());
+    assert_eq!(query.describe(), "<no docs>");
+}
+
+#[test]
+fn a_point_distance_query_uses_the_circle() {
+    let directory = index(&point_shapes());
+    // A 200 km radius around (15,15) reaches the point there and nothing else.
+    let nearby = lat_lon_point::new_distance_query("shape", 15.0, 15.0, 200_000.0).unwrap();
+    assert_eq!(hits(&directory, nearby.as_ref()).unwrap(), vec![2]);
+
+    // A 100 m radius around the origin reaches only the point at the origin.
+    let tiny = lat_lon_point::new_distance_query("shape", 0.0, 0.0, 100.0).unwrap();
+    assert_eq!(hits(&directory, tiny.as_ref()).unwrap(), vec![0]);
+}
+
+#[test]
+fn a_point_polygon_query_intersects_and_disjoints_agree() {
+    let directory = index(&point_shapes());
+    let around = polygon(&[
+        (5.0, 5.0),
+        (5.0, 25.0),
+        (25.0, 25.0),
+        (25.0, 5.0),
+        (5.0, 5.0),
+    ]);
+
+    let intersects = lat_lon_point::new_geometry_query(
+        "shape",
+        QueryRelation::Intersects,
+        &[GeometryRef::Polygon(&around)],
+    )
+    .unwrap();
+    assert_eq!(hits(&directory, intersects.as_ref()).unwrap(), vec![2]);
+
+    let disjoint = lat_lon_point::new_geometry_query(
+        "shape",
+        QueryRelation::Disjoint,
+        &[GeometryRef::Polygon(&around)],
+    )
+    .unwrap();
+    assert_eq!(
+        hits(&directory, disjoint.as_ref()).unwrap(),
+        vec![0, 1, 3, 4]
+    );
+}
+
+#[test]
+fn a_point_contains_query_over_a_polygon_matches_nothing() {
+    // A point can only be "contained by" another point, so Lucene turns a
+    // `CONTAINS` query over any other geometry into a match-nothing query.
+    let directory = index(&point_shapes());
+    let around = polygon(&[
+        (5.0, 5.0),
+        (5.0, 25.0),
+        (25.0, 25.0),
+        (25.0, 5.0),
+        (5.0, 5.0),
+    ]);
+    let query = lat_lon_point::new_geometry_query(
+        "shape",
+        QueryRelation::Contains,
+        &[GeometryRef::Polygon(&around)],
+    )
+    .unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), Vec::<i32>::new());
+}
+
+#[test]
+fn a_multi_valued_point_document_matches_when_any_value_does() {
+    // Document 2 indexes (15,15) and (80,80): the first is inside the query
+    // box, so the document matches even though the second is not.
+    let directory = index(&point_shapes());
+    let query = lat_lon_point::new_box_query("shape", 0.0, 30.0, 0.0, 30.0).unwrap();
+    assert_eq!(hits(&directory, query.as_ref()).unwrap(), vec![0, 2]);
+
+    // The far box has the same shape: only the documents with a value in it.
+    let far = lat_lon_point::new_box_query("shape", 60.0, 90.0, 60.0, 90.0).unwrap();
+    assert_eq!(hits(&directory, far.as_ref()).unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn a_point_query_rejects_a_within_line_query() {
+    let line = ruscene::geo::Line::new(vec![0.0, 50.0], vec![0.0, 50.0]).unwrap();
+    assert!(
+        lat_lon_point::new_geometry_query(
+            "shape",
+            QueryRelation::Within,
+            &[GeometryRef::Line(&line)]
+        )
+        .is_err()
+    );
 }

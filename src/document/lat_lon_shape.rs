@@ -54,7 +54,7 @@ pub enum GeometryRef<'a> {
 
 impl<'a> GeometryRef<'a> {
     /// The geometry as the trait object the component builder takes.
-    fn as_geometry(self) -> &'a dyn LatLonGeometry {
+    pub(crate) fn as_geometry(self) -> &'a dyn LatLonGeometry {
         match self {
             GeometryRef::Rectangle(geometry) => geometry,
             GeometryRef::Point(geometry) => geometry,
