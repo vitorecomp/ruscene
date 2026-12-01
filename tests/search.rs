@@ -1489,3 +1489,210 @@ fn numeric_range_query_falls_back_to_doc_values() {
         vec![3, 4]
     );
 }
+
+#[test]
+fn numeric_sort_uses_points_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Points fields without doc values. Doc ids are positional: the i32 extremes
+    // land on docs 2 and 3, the i64 extremes on docs 1 and 2.
+    let corpus = [
+        (-5i32, 0i64),
+        (7, i64::MIN),
+        (i32::MIN, i64::MAX),
+        (i32::MAX, -1),
+        (0, 42),
+    ];
+    for (age, stamp) in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::int_point("age", age));
+        document.add(Field::long_point("stamp", stamp));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Both fields are points-backed and single-dimensional: sorting reads points.
+    assert_eq!(searcher.reader().points_config("age").unwrap().num_dims, 1);
+    assert_eq!(
+        searcher
+            .reader()
+            .points_config("stamp")
+            .unwrap()
+            .bytes_per_dim,
+        8
+    );
+
+    // The 4-byte sortable decoding preserves signed order: negatives do not
+    // invert, and the i32 extremes round-trip to their true values.
+    assert_eq!(
+        searcher.reader().numeric_sort_value(2, "age"),
+        Some(i64::from(i32::MIN))
+    );
+    assert_eq!(
+        searcher.reader().numeric_sort_value(3, "age"),
+        Some(i64::from(i32::MAX))
+    );
+    let ages = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("age"))
+        .unwrap()
+        .doc_ids();
+    // Ascending: i32::MIN (2), -5 (0), 0 (4), 7 (1), i32::MAX (3).
+    assert_eq!(ages, vec![2, 0, 4, 1, 3]);
+    let reversed = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("age").reversed())
+        .unwrap()
+        .doc_ids();
+    assert_eq!(reversed, vec![3, 1, 4, 0, 2]);
+
+    // The 8-byte sortable decoding preserves signed order too.
+    assert_eq!(
+        searcher.reader().numeric_sort_value(1, "stamp"),
+        Some(i64::MIN)
+    );
+    assert_eq!(
+        searcher.reader().numeric_sort_value(2, "stamp"),
+        Some(i64::MAX)
+    );
+    let stamps = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("stamp"))
+        .unwrap()
+        .doc_ids();
+    // Ascending: i64::MIN (1), -1 (3), 0 (0), 42 (4), i64::MAX (2).
+    assert_eq!(stamps, vec![1, 3, 0, 4, 2]);
+}
+
+#[test]
+fn numeric_sort_prefers_doc_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Every document carries a conflicting point and numeric doc value. The
+    // numeric field is added first so the field declares doc values; the point
+    // then shares the field number. Doc values are expected to win:
+    // doc 0 point 50 vs value 100, doc 1 point 10 vs value 20,
+    // doc 2 point 30 vs value 5.
+    for (point, value) in [(50i32, 100i64), (10, 20), (30, 5)] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::numeric("rank", value));
+        document.add(Field::int_point("rank", point));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // The reader helper reads doc values, not points.
+    assert_eq!(searcher.reader().numeric_sort_value(0, "rank"), Some(100));
+    assert_eq!(searcher.reader().numeric_sort_value(1, "rank"), Some(20));
+
+    // Ascending by doc value: 5 (2), 20 (1), 100 (0). Sorting by the points
+    // (30, 10, 50) would instead give 10 (1), 30 (2), 50 (0).
+    let docs = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("rank"))
+        .unwrap()
+        .doc_ids();
+    assert_eq!(docs, vec![2, 1, 0]);
+}
+
+#[test]
+fn numeric_sort_multi_value_uses_min_both_directions() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc 0 has three points (10, 20, 30); doc 1 has one (15).
+    let mut first = Document::new();
+    first.add(Field::text("body", "item"));
+    first.add(Field::int_point("v", 10));
+    first.add(Field::int_point("v", 20));
+    first.add(Field::int_point("v", 30));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "item"));
+    second.add(Field::int_point("v", 15));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Each document contributes its minimum (10 and 15) in both directions.
+    let ascending = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("v"))
+        .unwrap()
+        .doc_ids();
+    assert_eq!(ascending, vec![0, 1]);
+
+    // Descending only reverses the documents: doc 0 still keys on its minimum
+    // 10, so doc 1 (15) comes first. Keying on the maximum would put doc 0 first.
+    let descending = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("v").reversed())
+        .unwrap()
+        .doc_ids();
+    assert_eq!(descending, vec![1, 0]);
+}
+
+#[test]
+fn numeric_sort_missing_defaults_to_zero() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc 0: 0. Doc 1: missing. Doc 2: 5. Doc 3: -5. Doc 4: missing.
+    for value in [Some(0i32), None, Some(5), Some(-5), None] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        if let Some(value) = value {
+            document.add(Field::int_point("n", value));
+        }
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Missing documents are treated as 0 and interleave with the real zero,
+    // ordered by document id: -5 (3), then 0 (0), missing (1), missing (4),
+    // then 5 (2). They are not segregated before or after the present values.
+    let docs = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("n"))
+        .unwrap()
+        .doc_ids();
+    assert_eq!(docs, vec![3, 0, 1, 4, 2]);
+}
+
+#[test]
+fn search_sorted_after_pages_points_field() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for price in [30i32, 10, 20, 40] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::int_point("price", price));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let sort = Sort::by_numeric("price");
+    let all = searcher
+        .search_sorted(&MatchAllDocsQuery, 10, &sort)
+        .unwrap();
+    // Ascending price: 10 (doc 1), 20 (doc 2), 30 (doc 0), 40 (doc 3).
+    assert_eq!(all.doc_ids(), vec![1, 2, 0, 3]);
+
+    let first = searcher
+        .search_sorted(&MatchAllDocsQuery, 2, &sort)
+        .unwrap();
+    assert_eq!(first.doc_ids(), vec![1, 2]);
+
+    let cursor = *first.score_docs.last().unwrap();
+    let second = searcher
+        .search_sorted_after(&MatchAllDocsQuery, &cursor, 2, &sort)
+        .unwrap();
+    // The next page continues strictly after the cursor, in the same order.
+    assert_eq!(second.doc_ids(), vec![0, 3]);
+
+    // Paging agrees with the full sorted order.
+    assert_eq!([first.doc_ids(), second.doc_ids()].concat(), all.doc_ids());
+}
