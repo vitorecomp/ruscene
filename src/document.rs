@@ -10,6 +10,7 @@ pub mod binary_point;
 pub mod document;
 pub mod double_point;
 pub mod double_range;
+pub mod feature_field;
 pub mod field;
 pub mod field_type;
 pub mod float_point;
@@ -28,6 +29,7 @@ pub mod xy_point;
 pub mod xy_shape;
 
 pub use document::Document;
+pub use feature_field::{FeatureFunction, FeatureQuery};
 pub use field::Field;
 pub use field_type::FieldType;
 pub use range_field_query::{QueryType, RangeFieldQuery, RangeKind};
