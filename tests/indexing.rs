@@ -1944,3 +1944,107 @@ fn norms_files_are_byte_for_byte_lucene90() {
     assert_eq!(reader.norms(1, "body"), Some(2));
     assert_eq!(reader.norms(2, "body"), Some(1));
 }
+
+/// The doc values files written by a real commit are Lucene's
+/// `Lucene90DocValuesFormat` layout byte-for-byte: the `Lucene90DocValues*`
+/// index headers, the per-field entries in Lucene's field-hash order, the packed
+/// ordinals, the LZ4 term dictionary and the sparse presence set in `.dvp`.
+#[test]
+fn doc_values_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    first.add(Field::numeric("price", 42));
+    first.add(Field::sorted("color", "red"));
+    first.add(Field::binary("blob", "xyz"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "beta"));
+    second.add(Field::numeric("price", -7));
+    second.add(Field::sorted("color", "blue"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let dvd = read_file(".dvd");
+    let dvm = read_file(".dvm");
+    let dvp = read_file(".dvp");
+
+    let dvd_header = read_index_header(&mut ByteArrayDataInput::new(dvd.clone())).unwrap();
+    let dvm_header = read_index_header(&mut ByteArrayDataInput::new(dvm.clone())).unwrap();
+    let dvp_header = read_index_header(&mut ByteArrayDataInput::new(dvp.clone())).unwrap();
+    // Codec names, exactly as `Lucene90DocValuesFormat` writes them.
+    assert_eq!(&dvd_header[5..26], b"Lucene90DocValuesData");
+    assert_eq!(&dvm_header[5..30], b"Lucene90DocValuesMetadata");
+    assert_eq!(&dvp_header[5..26], b"Lucene90DocValuesDISI");
+    // Version 3, big-endian, and one shared segment id.
+    assert_eq!(&dvd_header[26..30], &3i32.to_be_bytes());
+    assert_eq!(&dvm_header[30..34], &3i32.to_be_bytes());
+    assert_eq!(&dvp_header[26..30], &3i32.to_be_bytes());
+    assert_eq!(&dvd_header[30..46], &dvm_header[34..50]);
+    assert_eq!(&dvd_header[30..46], &dvp_header[30..46]);
+    // Every file ends with a checksummed footer.
+    for bytes in [&dvd, &dvm, &dvp] {
+        let mut input = ByteArrayDataInput::new(bytes.clone());
+        assert_eq!(read_footer(&mut input).unwrap().len() as u64, FOOTER_LENGTH);
+    }
+
+    // `.dvd` holds the packed ordinals, the prefix/LZ4 term dictionary and the
+    // values, in the order Lucene writes its fields: `color`, `price`, `blob`.
+    let dvd_body = &dvd[dvd_header.len()..dvd.len() - FOOTER_LENGTH as usize];
+    assert_eq!(
+        dvd_body,
+        &[
+            0x01, // color ordinals: doc 0 -> "red" (1), doc 1 -> "blue" (0)
+            0x04, b'b', b'l', b'u', b'e', // first term, verbatim
+            0x04, // uncompressed length of the "red" block
+            0x40, 0x20, b'r', b'e', b'd', // LZ4 literals: prefix 0, suffix "red"
+            0x01, // price values: (42 - -7) / 49 -> 1, (-7 - -7) / 49 -> 0
+            b'x', b'y', b'z', // blob value
+        ]
+    );
+
+    // `.dvp` holds one IndexedDISI for the sparse `blob` and `color` fields.
+    let dvp_body = &dvp[dvp_header.len()..dvp.len() - FOOTER_LENGTH as usize];
+    assert_eq!(dvp_body, &[0, 0, 0, 0, 0, 0, 0xFF, 0x7F, 0, 0, 0xFF, 0xFF]);
+
+    // `.dvm` is the metadata: the entries in Lucene's field-hash order, then the
+    // -1 end marker. The bytes below were captured from Lucene 10.6.0 indexing
+    // the same two documents.
+    let dvm_body = &dvm[dvm_header.len()..dvm.len() - FOOTER_LENGTH as usize];
+    let expected_dvm = "0200000002ffffffffffffffff0000000000000000ffffff\
+0200000000000000ffffffff01000000000000000001000000000000002f00000000000000\
+0100000000000000ffffffffffffffff021000000000000000000000000000000000000000\
+0000000000040000000400000030000000000000000b000000000000003b00000000000000\
+00000000000000000a0000000000000000000000000000000000000000000000003b000000\
+0000000000000000000000003b0000000000000000000000000000000100000000ffffffff\
+ffffffff0000000000000000ffffff0200000000000000ffffffff01f9ffffffffffffff31\
+000000000000003b000000000000000100000000000000ffffffffffffffff03000000013c\
+0000000000000003000000000000002f000000000000000c00000000000000000009010000\
+000300000003000000ffffffff";
+    let actual_dvm: String = dvm_body.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual_dvm, expected_dvm);
+
+    // And the values come back through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.numeric_doc_value(0, "price"), Some(42));
+    assert_eq!(reader.numeric_doc_value(1, "price"), Some(-7));
+    assert_eq!(reader.sorted_doc_value(0, "color"), Some("red"));
+    assert_eq!(reader.sorted_doc_value(1, "color"), Some("blue"));
+    assert_eq!(reader.binary_doc_value(0, "blob"), Some(&b"xyz"[..]));
+}

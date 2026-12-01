@@ -111,7 +111,7 @@ Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
 per-segment formats, and the first concrete codec, `codecs::Lucene90Codec`, is
 registered under Lucene's own name.
 
-Two formats are ported to Lucene's exact byte layout and covered by
+Three formats are ported to Lucene's exact byte layout and covered by
 byte-for-byte tests that compare a real commit's files against the documented
 layout:
 
@@ -119,14 +119,20 @@ layout:
   base-36 generation suffix;
 - norms (`.nvd`/`.nvm`, `Lucene90NormsData`/`Lucene90NormsMetadata`): the
   dense/sparse metadata entries, the `IndexedDISI` doc-set encoding in
-  `codecs::indexed_disi`, and the minimal-width value blocks.
+  `codecs::indexed_disi`, and the minimal-width value blocks;
+- doc values (`.dvd`/`.dvm`/`.dvp`,
+  `Lucene90DocValuesData`/`Lucene90DocValuesMetadata`/`Lucene90DocValuesDISI`):
+  all five value types (numeric, binary, sorted, sorted set, sorted numeric),
+  the GCD/table/block numeric encodings with their jump tables, the LZ4 term
+  dictionary (`codecs::lucene90_doc_values`, built on `util::lz4`), the
+  monotonic address tables and the sparse presence `IndexedDISI` in `.dvp`.
 
 The remaining per-segment formats (postings, terms dictionary, stored fields,
-doc values, term vectors and points) are still ruscene-native layouts — they
-read back what ruscene wrote, and are covered by round-trip tests, but they are
-not yet byte-compatible with Lucene's own files. Each follows the pattern
-established by the two above: port it to Lucene's layout, register its codec
-names on `Lucene90Codec`, and add a byte-for-byte test.
+term vectors and points) are still ruscene-native layouts — they read back what
+ruscene wrote, and are covered by round-trip tests, but they are not yet
+byte-compatible with Lucene's own files. Each follows the pattern established by
+the three above: port it to Lucene's layout, register its codec names on
+`Lucene90Codec`, and add a byte-for-byte test.
 
 ## Testing
 

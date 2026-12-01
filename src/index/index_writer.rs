@@ -2,8 +2,9 @@
 //!
 //! On [`commit`](IndexWriter::commit) the buffered documents are flushed as a
 //! new segment: its field infos (`.fnm`), postings (`.pst`), norms
-//! (`.nvd`/`.nvm`), stored fields (`.stf`) and segment info (`.si`) are
-//! written, and a fresh `segments_N` commit point lists every live segment. Deletions buffered with
+//! (`.nvd`/`.nvm`), doc values (`.dvd`/`.dvm`/`.dvp`), stored fields (`.stf`)
+//! and segment info (`.si`) are written, and a fresh `segments_N` commit point
+//! lists every live segment. Deletions buffered with
 //! [`delete_documents`](IndexWriter::delete_documents) are applied as a live
 //! docs (`.liv`) bitmap, and [`force_merge`](IndexWriter::force_merge) rewrites
 //! the whole index as a single segment.
@@ -11,8 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, doc_values, live_docs, norms,
-    points, postings, stored_fields, term_vectors, vector_index, vector_values,
+    POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, live_docs, lucene90_doc_values,
+    norms, points, postings, stored_fields, term_vectors, vector_index, vector_values,
     write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
@@ -579,16 +580,7 @@ impl IndexWriter {
         }
 
         if !data.doc_values.is_empty() {
-            let doc_values_file = format!("{name}.dvd");
-            write_index_file(
-                &*self.directory,
-                &doc_values_file,
-                doc_values::DOC_VALUES_CODEC,
-                doc_values::DOC_VALUES_VERSION,
-                &id,
-                |out| doc_values::write(out, &data.doc_values),
-            )?;
-            files.insert(doc_values_file);
+            files.extend(write_doc_values(&*self.directory, name, &id, data)?);
         }
 
         if !data.points.is_empty() {
@@ -854,4 +846,48 @@ fn write_norms(
     write_footer(&mut data)?;
     meta.close()?;
     data.close()
+}
+
+/// Writes a segment's doc values as Lucene's `.dvd` / `.dvm` / `.dvp` trio.
+///
+/// The metadata entries hold absolute `.dvd` / `.dvp` file pointers, so all
+/// three files are built together, exactly as `Lucene90DocValuesConsumer` does.
+/// Returns the names of the files that were written.
+fn write_doc_values(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<Vec<String>> {
+    let dvd_file = format!("{name}.dvd");
+    let dvm_file = format!("{name}.dvm");
+    let dvp_file = format!("{name}.dvp");
+
+    // Lucene writes the entries in its per-field hash order, not by field
+    // number, so the `.dvm` bytes match only if the order does too.
+    let fields: Vec<(i32, &str)> = data
+        .field_infos
+        .as_slice()
+        .iter()
+        .map(|info| (info.number(), info.name()))
+        .collect();
+    let order: Vec<i32> = lucene90_doc_values::lucene_field_order(&fields)
+        .into_iter()
+        .filter(|number| data.doc_values.contains_key(number))
+        .collect();
+    let files =
+        lucene90_doc_values::write_all(id, data.max_doc as usize, &data.doc_values, &order)?;
+    // Each header is already part of the buffer, so append the footer and close.
+    for (file_name, bytes) in [
+        (&dvd_file, &files.dvd),
+        (&dvm_file, &files.dvm),
+        (&dvp_file, &files.dvp),
+    ] {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(file_name, IOContext::DEFAULT)?);
+        output.write_bytes(bytes)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    Ok(vec![dvd_file, dvm_file, dvp_file])
 }

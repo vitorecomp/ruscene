@@ -3,13 +3,15 @@
 //! Mirrors Lucene's `org.apache.lucene.codecs` package. [`codec_util`] wraps
 //! every codec file in a versioned header and a CRC32 footer; the format modules
 //! ([`postings`], [`stored_fields`], [`norms`], [`term_vectors`],
-//! [`doc_values`], [`terms_dict`]) encode a segment's inverted index, stored
-//! fields, norms, term vectors, columnar doc values and its FST-backed term
-//! dictionary.
+//! [`lucene90_doc_values`], [`terms_dict`]) encode a segment's inverted index,
+//! stored fields, norms, term vectors, columnar doc values and its FST-backed
+//! term dictionary.
 //!
 //! Formats ported to Lucene's exact byte layout advertise their codec through
-//! [`codec::Lucene90Codec`]: [`live_docs`] (`.liv`) and [`norms`]
-//! (`.nvd`/`.nvm`), the latter built on the [`indexed_disi`] doc-set encoding.
+//! [`codec::Lucene90Codec`]: [`live_docs`] (`.liv`), [`norms`]
+//! (`.nvd`/`.nvm`), both built on the [`indexed_disi`] doc-set encoding, and
+//! [`lucene90_doc_values`] (`.dvd`/`.dvm`/`.dvp`), which shares
+//! [`doc_values::DocValuesColumn`] as its in-memory model.
 
 pub mod codec;
 pub mod codec_util;
@@ -17,6 +19,7 @@ pub mod compound;
 pub mod doc_values;
 pub mod indexed_disi;
 pub mod live_docs;
+pub mod lucene90_doc_values;
 pub mod norms;
 pub mod points;
 pub mod postings;
@@ -36,12 +39,13 @@ pub use compound::{
     COMPOUND_CODEC, COMPOUND_VERSION, CompoundDirectory, compound_data_file_name,
     compound_entries_file_name, read_compound_entries, write_compound_file,
 };
-pub use doc_values::{
-    DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column, sorted_set_column,
-};
+pub use doc_values::{DocValuesColumn, sorted_column, sorted_set_column};
 pub use indexed_disi::{
     BLOCK_SIZE, DEFAULT_DENSE_RANK_POWER, decode_docs as decode_indexed_disi,
     write_bit_set as write_indexed_disi,
+};
+pub use lucene90_doc_values::{
+    DOC_VALUES_DATA_CODEC, DOC_VALUES_DISI_CODEC, DOC_VALUES_METADATA_CODEC,
 };
 pub use norms::{NORMS_DATA_CODEC, NORMS_METADATA_CODEC, NORMS_VERSION};
 pub use points::{FieldPoints, POINTS_CODEC, POINTS_VERSION, PointsFiles, PointsReader};

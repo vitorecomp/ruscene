@@ -19,6 +19,7 @@ pub mod fst;
 pub mod group_vint;
 pub mod hnsw;
 pub mod int_ref;
+pub mod lz4;
 pub mod math_util;
 pub mod monotonic;
 pub mod numeric;

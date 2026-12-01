@@ -1,19 +1,18 @@
 //! Opening and reading an index, Lucene's `IndexReader`.
 //!
 //! The reader opens the latest `segments_N` commit, loads every segment's field
-//! infos, stored fields, norms and postings term dictionary, and exposes
-//! document- and term-level lookups over a global document id space.
+//! infos, stored fields, norms, doc values and postings term dictionary, and
+//! exposes document- and term-level lookups over a global document id space.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
-    POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, Posting,
-    PostingsEnum, PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader,
-    VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION,
-    VectorIndexReader, VectorValuesReader, check_footer, check_index_header,
-    compound_entries_file_name, doc_values, live_docs, norms, retrieve_checksum, stored_fields,
-    term_vectors,
+    CompoundDirectory, DocValuesColumn, FOOTER_LENGTH, POINTS_CODEC, POINTS_VERSION,
+    POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, Posting, PostingsEnum, PostingsReader,
+    TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
+    VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
+    VectorValuesReader, check_footer, check_index_header, compound_entries_file_name, live_docs,
+    lucene90_doc_values, norms, retrieve_checksum, stored_fields, term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -50,6 +49,33 @@ fn read_framed_payload(
     input.read_bytes(&mut payload)?;
     check_footer(&mut input)?;
     Ok(payload)
+}
+
+/// Reads a doc values data file whole, verifying its header and CRC footer.
+///
+/// Unlike [`read_framed_payload`], the returned buffer keeps the index header
+/// because the `.dvm` entries hold absolute file pointers into `.dvd` / `.dvp`.
+fn read_doc_values_payload(
+    directory: &dyn Directory,
+    name: &str,
+    codec: &str,
+    id: &[u8],
+) -> Result<Vec<u8>> {
+    let mut input = directory.open_input(name, IOContext::DEFAULT)?;
+    check_index_header(
+        &mut *input,
+        codec,
+        lucene90_doc_values::DOC_VALUES_VERSION,
+        lucene90_doc_values::DOC_VALUES_VERSION,
+        id,
+        "",
+    )?;
+    retrieve_checksum(&mut *input)?;
+    let length = input.length() as usize;
+    input.seek(0)?;
+    let mut bytes = vec![0u8; length];
+    input.read_bytes(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Adapts one segment's tree walk to the reader's global document space.
@@ -222,19 +248,34 @@ impl SegmentReader {
             .iter()
             .any(|info| info.doc_values_type() != crate::index::DocValuesType::None)
         {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.dvd"), IOContext::DEFAULT)?,
+            // The doc values metadata holds absolute `.dvd` / `.dvp` pointers, so
+            // both data files are read whole and indexed by offset.
+            let mut meta = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.dvm"), IOContext::DEFAULT)?,
             );
             check_index_header(
-                &mut input,
-                DOC_VALUES_CODEC,
-                DOC_VALUES_VERSION,
-                DOC_VALUES_VERSION,
+                &mut meta,
+                lucene90_doc_values::DOC_VALUES_METADATA_CODEC,
+                lucene90_doc_values::DOC_VALUES_VERSION,
+                lucene90_doc_values::DOC_VALUES_VERSION,
                 id,
                 "",
             )?;
-            let columns = doc_values::read(&mut input)?;
-            check_footer(&mut input)?;
+            let data = read_doc_values_payload(
+                directory,
+                &format!("{name}.dvd"),
+                lucene90_doc_values::DOC_VALUES_DATA_CODEC,
+                id,
+            )?;
+            let disi = read_doc_values_payload(
+                directory,
+                &format!("{name}.dvp"),
+                lucene90_doc_values::DOC_VALUES_DISI_CODEC,
+                id,
+            )?;
+            let columns =
+                lucene90_doc_values::read(&data, &disi, &mut meta, info.max_doc() as usize)?;
+            check_footer(&mut meta)?;
             columns
         } else {
             BTreeMap::new()

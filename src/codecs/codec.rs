@@ -30,6 +30,15 @@ pub trait Codec: fmt::Debug + Send + Sync {
 
     /// The codec name written into a norms metadata (`.nvm`) header.
     fn norms_metadata_codec(&self) -> &str;
+
+    /// The codec name written into a doc values data (`.dvd`) header.
+    fn doc_values_data_codec(&self) -> &str;
+
+    /// The codec name written into a doc values metadata (`.dvm`) header.
+    fn doc_values_metadata_codec(&self) -> &str;
+
+    /// The codec name written into a doc values presence (`.dvp`) header.
+    fn doc_values_disi_codec(&self) -> &str;
 }
 
 /// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
@@ -66,6 +75,18 @@ impl Codec for Lucene90Codec {
     fn norms_metadata_codec(&self) -> &str {
         super::norms::NORMS_METADATA_CODEC
     }
+
+    fn doc_values_data_codec(&self) -> &str {
+        super::lucene90_doc_values::DOC_VALUES_DATA_CODEC
+    }
+
+    fn doc_values_metadata_codec(&self) -> &str {
+        super::lucene90_doc_values::DOC_VALUES_METADATA_CODEC
+    }
+
+    fn doc_values_disi_codec(&self) -> &str {
+        super::lucene90_doc_values::DOC_VALUES_DISI_CODEC
+    }
 }
 
 /// Looks up a codec by its [`name`](Codec::name), Lucene's `Codec.forName`.
@@ -91,6 +112,12 @@ mod tests {
         assert_eq!(codec.live_docs_codec(), "Lucene90LiveDocs");
         assert_eq!(codec.norms_data_codec(), "Lucene90NormsData");
         assert_eq!(codec.norms_metadata_codec(), "Lucene90NormsMetadata");
+        assert_eq!(codec.doc_values_data_codec(), "Lucene90DocValuesData");
+        assert_eq!(
+            codec.doc_values_metadata_codec(),
+            "Lucene90DocValuesMetadata"
+        );
+        assert_eq!(codec.doc_values_disi_codec(), "Lucene90DocValuesDISI");
     }
 
     #[test]
