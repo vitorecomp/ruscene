@@ -6,7 +6,12 @@
 //! with the highest-weight completions, mirroring Lucene's
 //! `WFSTCompletionLookup`. Because an FST shares suffixes as well as prefixes,
 //! a large dictionary stays compact, which is why Lucene builds its suggesters
-//! on one.
+//! on one. The bucket-based [`FSTCompletionLookup`] and the ternary-search-tree
+//! [`TSTLookup`] are the other two in-memory suggesters.
+
+pub mod tst;
+
+pub use tst::TSTLookup;
 
 use std::fmt;
 use std::sync::Arc;
