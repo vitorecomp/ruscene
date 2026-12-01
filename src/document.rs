@@ -7,11 +7,15 @@
 // silence clippy's module-inception lint.
 #[allow(clippy::module_inception)]
 pub mod document;
+pub mod double_point;
 pub mod field;
 pub mod field_type;
+pub mod float_point;
 pub mod inet_address_point;
+pub mod int_point;
 pub mod lat_lon_point;
 pub mod lat_lon_shape;
+pub mod long_point;
 pub mod shape_field;
 pub mod spatial_query;
 pub mod xy_point;
