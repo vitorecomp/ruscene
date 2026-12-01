@@ -9,9 +9,9 @@ use ruscene::search::{
     FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
     IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery, KnnFloatVectorQuery, LongRange,
     MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SortField, SpanContainingQuery,
-    SpanFirstQuery, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery,
-    SpanWithinQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
+    PrefixQuery, Query, QueryParser, QueryRescorer, RegexpQuery, Sort, SortField,
+    SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery,
+    SpanTermQuery, SpanWithinQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
     ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector,
     WildcardQuery,
 };
@@ -2951,4 +2951,38 @@ fn combined_field_query_rejects_small_weights() {
     let _ = CombinedFieldQuery::builder("rust")
         .add_weighted_field("body", 0.5)
         .build();
+}
+
+#[test]
+fn two_pass_rescoring_reorders_hits() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // All four documents match `body:x`; the odd ones also match `title:high`.
+    for doc in 0..4 {
+        let mut document = Document::new();
+        document.add(Field::text("body", "x"));
+        if doc % 2 == 1 {
+            document.add(Field::text("title", "high"));
+        }
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // First pass: every doc ties, so the result is in document order.
+    let first_pass = searcher.search(&TermQuery::new("body", "x"), 4).unwrap();
+    assert_eq!(first_pass.doc_ids(), vec![0, 1, 2, 3]);
+
+    // Second pass: a heavily weighted term query promotes the documents it
+    // matches. The searcher drives the rescorer, as `IndexSearcher.rescore`.
+    let rescorer = QueryRescorer::with_weight(Box::new(TermQuery::new("title", "high")), 50.0);
+    let rescored = searcher.rescore(&rescorer, &first_pass, 4).unwrap();
+    assert_eq!(rescored.doc_ids(), vec![1, 3, 0, 2]);
+    assert_eq!(rescored.total_hits, first_pass.total_hits);
+
+    // The rescored hits can then be truncated to a final window.
+    let windowed = searcher.rescore(&rescorer, &first_pass, 2).unwrap();
+    assert_eq!(windowed.doc_ids(), vec![1, 3]);
+    assert_eq!(windowed.total_hits, 4);
 }

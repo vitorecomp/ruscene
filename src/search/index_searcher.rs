@@ -3,7 +3,9 @@
 use crate::error::Result;
 use crate::index::IndexReader;
 
-use super::{BM25Similarity, Collector, Explanation, Query, ScoreDoc, Similarity, Sort, TopDocs};
+use super::{
+    BM25Similarity, Collector, Explanation, Query, Rescorer, ScoreDoc, Similarity, Sort, TopDocs,
+};
 
 /// Searches an [`IndexReader`] and ranks the results.
 pub struct IndexSearcher {
@@ -61,6 +63,19 @@ impl IndexSearcher {
     pub fn search(&self, query: &dyn Query, top_n: usize) -> Result<TopDocs> {
         let hits = self.ranked(query)?;
         Ok(top_docs_from(hits, top_n))
+    }
+
+    /// Re-ranks `top_docs` with `rescorer`, returning the best `top_n` hits.
+    ///
+    /// Lucene's `IndexSearcher.rescore`: the first pass gathers candidates
+    /// cheaply, then the rescorer re-scores them with a more precise model.
+    pub fn rescore(
+        &self,
+        rescorer: &dyn Rescorer,
+        top_docs: &TopDocs,
+        top_n: usize,
+    ) -> Result<TopDocs> {
+        rescorer.rescore(self, top_docs, top_n)
     }
 
     /// Runs `query`, returning the best documents ranked strictly after `after`.

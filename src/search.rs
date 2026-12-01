@@ -17,6 +17,7 @@ pub mod more_like_this;
 pub mod query;
 pub mod query_parser;
 pub mod range_facet;
+pub mod rescorer;
 pub mod similarity;
 pub mod sort;
 pub mod spans;
@@ -47,6 +48,7 @@ pub use query::{
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
+pub use rescorer::{QueryRescorer, Rescorer};
 pub use similarity::{BM25Similarity, BooleanSimilarity, ClassicSimilarity, Similarity};
 pub use sort::{Sort, SortField};
 pub use spans::{
