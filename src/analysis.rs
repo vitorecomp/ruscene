@@ -47,5 +47,5 @@ pub use tokenizer::{
 pub use word_delimiter::{
     CATENATE_ALL, CATENATE_NUMBERS, CATENATE_WORDS, GENERATE_NUMBER_PARTS, GENERATE_WORD_PARTS,
     IGNORE_KEYWORDS, PRESERVE_ORIGINAL, SPLIT_ON_CASE_CHANGE, SPLIT_ON_NUMERICS,
-    STEM_ENGLISH_POSSESSIVE, WordDelimiterFilter, WordDelimiterIterator,
+    STEM_ENGLISH_POSSESSIVE, WordDelimiterFilter, WordDelimiterGraphFilter, WordDelimiterIterator,
 };

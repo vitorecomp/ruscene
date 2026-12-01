@@ -794,6 +794,410 @@ fn emit(emitted: &mut Vec<(i32, Token)>, pos_inc: i32, token: Token, first: &mut
     emitted.push((pos_inc, token));
 }
 
+/// One buffered subword of a graph filter's word, Lucene's packed
+/// `(startPos, endPos, startPart, endPart)` entry plus its optional term.
+#[derive(Clone, Debug)]
+struct BufferedPart {
+    /// Graph position this part starts at.
+    start_pos: i32,
+    /// Graph position this part ends at (exclusive), i.e. `start_pos` plus the
+    /// part's position length.
+    end_pos: i32,
+    /// First code-point index of the part within the original term.
+    start_part: i32,
+    /// One past the last code-point index of the part.
+    end_part: i32,
+    /// A catenated term, or `None` when the part is a slice of the original.
+    term_part: Option<String>,
+}
+
+/// A run of subwords being catenated, Lucene's graph-filter
+/// `WordDelimiterConcatenation`.
+#[derive(Clone, Debug, Default)]
+struct GraphConcat {
+    text: String,
+    start_part: i32,
+    end_part: i32,
+    start_pos: i32,
+    word_type: u8,
+    subword_count: usize,
+}
+
+impl GraphConcat {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn append(&mut self, chars: &[char], from: usize, to: usize) {
+        self.text.extend(&chars[from..to]);
+        self.subword_count += 1;
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.start_part = 0;
+        self.end_part = 0;
+        self.word_type = 0;
+        self.subword_count = 0;
+    }
+}
+
+/// Splits tokens into subwords and catenates selected runs, producing a token
+/// graph via the position length, Lucene's `WordDelimiterGraphFilter`.
+///
+/// Unlike [`WordDelimiterFilter`], a part can span several positions and parts
+/// may share a position, so a phrase query over the filtered stream sees the
+/// alternatives as a graph rather than a flat sequence. Every emitted token
+/// keeps the incoming token's type, keyword attribute and payload, matching
+/// Lucene's `restoreState`.
+#[derive(Clone, Debug)]
+pub struct WordDelimiterGraphFilter {
+    flags: u32,
+    prot_words: BTreeSet<String>,
+    char_type_table: [u8; 256],
+    adjust_internal_offsets: bool,
+}
+
+impl WordDelimiterGraphFilter {
+    /// Creates a graph filter with the given configuration bits, leaving the
+    /// subword offsets at the incoming token's offsets.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `flags` carries an unrecognized bit, matching Lucene's
+    /// `IllegalArgumentException`.
+    pub fn new(flags: u32) -> Self {
+        Self::with_adjusted_offsets(flags, false)
+    }
+
+    /// Creates a graph filter that adjusts each part's offsets to the slice of
+    /// the original term it came from.
+    pub fn with_adjusted_offsets(flags: u32, adjust_internal_offsets: bool) -> Self {
+        let known = GENERATE_WORD_PARTS
+            | GENERATE_NUMBER_PARTS
+            | CATENATE_WORDS
+            | CATENATE_NUMBERS
+            | CATENATE_ALL
+            | PRESERVE_ORIGINAL
+            | SPLIT_ON_CASE_CHANGE
+            | SPLIT_ON_NUMERICS
+            | STEM_ENGLISH_POSSESSIVE
+            | IGNORE_KEYWORDS;
+        assert!(
+            (flags & !known) == 0,
+            "flags contains unrecognized flag: {flags}"
+        );
+        WordDelimiterGraphFilter {
+            flags,
+            prot_words: BTreeSet::new(),
+            char_type_table: default_word_delim_table(),
+            adjust_internal_offsets,
+        }
+    }
+
+    /// Sets the words that are never split.
+    pub fn prot_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.prot_words = words.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replaces the character-type table used for code points below 256.
+    pub fn set_char_type_table(&mut self, table: [u8; 256]) {
+        self.char_type_table = table;
+    }
+
+    /// Whether `flag` is set.
+    fn has(&self, flag: u32) -> bool {
+        (self.flags & flag) != 0
+    }
+
+    /// Lucene's `shouldConcatenate`.
+    fn should_concatenate(&self, word_type: u8) -> bool {
+        (self.has(CATENATE_WORDS) && is_alpha(word_type))
+            || (self.has(CATENATE_NUMBERS) && is_digit(word_type))
+    }
+
+    /// Lucene's `shouldGenerateParts`.
+    fn should_generate_parts(&self, word_type: u8) -> bool {
+        (self.has(GENERATE_WORD_PARTS) && is_alpha(word_type))
+            || (self.has(GENERATE_NUMBER_PARTS) && is_digit(word_type))
+    }
+
+    /// Buffers every part and catenation of the iterator's word, Lucene's
+    /// `bufferWordParts`.
+    ///
+    /// Returns the parts, already sorted from `sort_from` onward (the original
+    /// token, when preserved, stays at index 0).
+    fn buffer_word_parts(
+        &self,
+        iterator: &mut WordDelimiterIterator,
+        chars: &[char],
+    ) -> (Vec<BufferedPart>, usize) {
+        let term_length = chars.len() as i32;
+        let mut parts: Vec<BufferedPart> = Vec::new();
+        let mut word_pos = 0i32;
+        let mut last_concat_count = 0usize;
+        let mut concat = GraphConcat::default();
+        let mut concat_all = GraphConcat::default();
+
+        if self.has(PRESERVE_ORIGINAL) {
+            // The original is always emitted first; its position length is
+            // patched once the part count is known.
+            parts.push(BufferedPart {
+                start_pos: 0,
+                end_pos: 1,
+                start_part: 0,
+                end_part: term_length,
+                term_part: None,
+            });
+        }
+
+        if iterator.is_single_word() {
+            parts.push(self.part_of(iterator, word_pos));
+            word_pos += 1;
+            iterator.next_subword();
+        } else {
+            while !iterator.is_done() {
+                let word_type = iterator.word_type();
+                if !concat.is_empty() && (concat.word_type & word_type) == 0 {
+                    self.flush_graph_concat(
+                        &mut concat,
+                        &mut word_pos,
+                        &mut last_concat_count,
+                        &mut parts,
+                    );
+                }
+                if self.should_concatenate(word_type) {
+                    concatenate(&mut concat, iterator, chars, word_pos, word_type);
+                }
+                if self.has(CATENATE_ALL) {
+                    concatenate(&mut concat_all, iterator, chars, word_pos, word_type);
+                }
+                if self.should_generate_parts(word_type) {
+                    parts.push(self.part_of(iterator, word_pos));
+                    word_pos += 1;
+                }
+                iterator.next_subword();
+            }
+            if !concat.is_empty() {
+                self.flush_graph_concat(
+                    &mut concat,
+                    &mut word_pos,
+                    &mut last_concat_count,
+                    &mut parts,
+                );
+            }
+            if !concat_all.is_empty() {
+                if concat_all.subword_count > last_concat_count {
+                    if word_pos == concat_all.start_pos {
+                        // No parts are being generated, so the run must claim
+                        // the next position itself.
+                        word_pos += 1;
+                    }
+                    parts.push(BufferedPart {
+                        start_pos: concat_all.start_pos,
+                        end_pos: word_pos,
+                        start_part: concat_all.start_part,
+                        end_part: concat_all.end_part,
+                        term_part: Some(concat_all.text.clone()),
+                    });
+                }
+                concat_all.clear();
+            }
+        }
+
+        let sort_from = if self.has(PRESERVE_ORIGINAL) {
+            if word_pos == 0 {
+                word_pos += 1;
+            }
+            if let Some(original) = parts.first_mut() {
+                original.end_pos = word_pos;
+            }
+            1
+        } else {
+            0
+        };
+
+        // Lucene orders a word's parts by ascending start slice, breaking ties
+        // by the longer (later-ending) part.
+        parts[sort_from..].sort_by(|left, right| {
+            left.start_part
+                .cmp(&right.start_part)
+                .then(right.end_part.cmp(&left.end_part))
+        });
+        (parts, sort_from)
+    }
+
+    /// A part covering the iterator's current subword, starting at `start_pos`.
+    fn part_of(&self, iterator: &WordDelimiterIterator, start_pos: i32) -> BufferedPart {
+        BufferedPart {
+            start_pos,
+            end_pos: start_pos + 1,
+            start_part: iterator.current(),
+            end_part: iterator.end(),
+            term_part: None,
+        }
+    }
+
+    /// Writes `concat` into `parts` if it is worth keeping, then clears it,
+    /// Lucene's `flushConcatenation`.
+    fn flush_graph_concat(
+        &self,
+        concat: &mut GraphConcat,
+        word_pos: &mut i32,
+        last_concat_count: &mut usize,
+        parts: &mut Vec<BufferedPart>,
+    ) {
+        if *word_pos == concat.start_pos {
+            // No parts are being generated, so the run must claim the next
+            // position itself.
+            *word_pos += 1;
+        }
+        *last_concat_count = concat.subword_count;
+        if concat.subword_count != 1 || !self.should_generate_parts(concat.word_type) {
+            parts.push(BufferedPart {
+                start_pos: concat.start_pos,
+                end_pos: *word_pos,
+                start_part: concat.start_part,
+                end_part: concat.end_part,
+                term_part: Some(concat.text.clone()),
+            });
+        }
+        concat.clear();
+    }
+}
+
+/// Appends the iterator's current subword to `concat`, Lucene's `concatenate`.
+fn concatenate(
+    concat: &mut GraphConcat,
+    iterator: &WordDelimiterIterator,
+    chars: &[char],
+    word_pos: i32,
+    word_type: u8,
+) {
+    if concat.is_empty() {
+        concat.word_type = word_type;
+        concat.start_part = iterator.current();
+        concat.start_pos = word_pos;
+    }
+    concat.append(chars, iterator.current() as usize, iterator.end() as usize);
+    concat.end_part = iterator.end();
+}
+
+impl TokenFilter for WordDelimiterGraphFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let base = tokens.first().map_or(0, |token| token.position);
+        let mut emitted: Vec<(i32, Token)> = Vec::new();
+        let mut accum_pos_inc = 0i32;
+        // Lucene keeps this across the whole stream (it is reset only by
+        // `reset`), so offsets never move backwards between tokens.
+        let mut last_start_offset = 0usize;
+        let mut previous_position: Option<i32> = None;
+
+        for token in tokens {
+            let increment = match previous_position {
+                None => 1,
+                Some(position) => token.position - position,
+            };
+            previous_position = Some(token.position);
+
+            if self.has(IGNORE_KEYWORDS) && token.keyword {
+                emitted.push((increment, token));
+                continue;
+            }
+
+            accum_pos_inc += increment;
+            let (chars, char_offsets) = char_offsets(&token.term);
+            let mut iterator = WordDelimiterIterator::new(
+                Vec::new(),
+                self.has(SPLIT_ON_CASE_CHANGE),
+                self.has(SPLIT_ON_NUMERICS),
+                self.has(STEM_ENGLISH_POSSESSIVE),
+            );
+            iterator.set_char_type_table(self.char_type_table);
+            iterator.set_text(chars.clone());
+            iterator.next_subword();
+
+            let full_len = chars.len() as i32;
+            if (iterator.current() == 0 && iterator.end() == full_len)
+                || self.prot_words.contains(&token.term)
+            {
+                // A word of no delimiters, or a protected word: emit unchanged.
+                let pos_inc = accum_pos_inc;
+                accum_pos_inc = 0;
+                emitted.push((pos_inc, token));
+                continue;
+            }
+
+            if iterator.is_done() {
+                if !self.has(PRESERVE_ORIGINAL) {
+                    // A word made only of delimiters is swallowed, and its
+                    // position increment becomes a hole.
+                    continue;
+                }
+                emitted.push((increment, token));
+                accum_pos_inc = 0;
+                continue;
+            }
+
+            // Lucene only sub-slices the offsets when the requested adjustment
+            // is on *and* the incoming offsets span exactly the term.
+            let adjusting_offsets = self.adjust_internal_offsets
+                && (token.end_offset - token.start_offset) == token.term.len();
+
+            let (parts, _) = self.buffer_word_parts(&mut iterator, &chars);
+            let mut word_pos = 0i32;
+            for part in &parts {
+                let (start_offset, end_offset) = if adjusting_offsets {
+                    (
+                        token.start_offset + char_offsets[part.start_part as usize],
+                        token.start_offset + char_offsets[part.end_part as usize],
+                    )
+                } else {
+                    (token.start_offset, token.end_offset)
+                };
+                let start_offset = start_offset.max(last_start_offset);
+                let end_offset = end_offset.max(last_start_offset);
+                last_start_offset = start_offset;
+
+                let term = match &part.term_part {
+                    Some(text) => text.clone(),
+                    None => chars[part.start_part as usize..part.end_part as usize]
+                        .iter()
+                        .collect(),
+                };
+                let pos_inc = accum_pos_inc + part.start_pos - word_pos;
+                accum_pos_inc = 0;
+                word_pos = part.start_pos;
+
+                let mut part_token = token.clone();
+                part_token.term = term;
+                part_token.start_offset = start_offset;
+                part_token.end_offset = end_offset;
+                part_token.position_length = part.end_pos - part.start_pos;
+                emitted.push((pos_inc, part_token));
+            }
+        }
+
+        let mut output = Vec::with_capacity(emitted.len());
+        let mut cumulative = 0i32;
+        for (pos_inc, mut token) in emitted {
+            cumulative += pos_inc;
+            token.position = base + cumulative - 1;
+            output.push(token);
+        }
+        output
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,5 +1542,249 @@ mod tests {
         assert_eq!(terms_of(&out), ["foo", "bar"]);
         let positions: Vec<i32> = out.iter().map(|token| token.position).collect();
         assert_eq!(positions, [0, 1]);
+    }
+
+    /// Runs a graph filter over one input token per `(term, start, end)` triple.
+    fn run_graph(filter: &WordDelimiterGraphFilter, inputs: &[(&str, usize, usize)]) -> Vec<Token> {
+        let tokens = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, &(term, start_offset, end_offset))| Token {
+                term: term.to_string(),
+                position: index as i32,
+                start_offset,
+                end_offset,
+                ..Token::default()
+            })
+            .collect();
+        filter.filter(tokens)
+    }
+
+    fn ends_of(tokens: &[Token]) -> Vec<usize> {
+        tokens.iter().map(|token| token.end_offset).collect()
+    }
+
+    fn starts_of(tokens: &[Token]) -> Vec<usize> {
+        tokens.iter().map(|token| token.start_offset).collect()
+    }
+
+    fn positions_of(tokens: &[Token]) -> Vec<i32> {
+        tokens.iter().map(|token| token.position).collect()
+    }
+
+    fn lengths_of(tokens: &[Token]) -> Vec<i32> {
+        tokens.iter().map(|token| token.position_length).collect()
+    }
+
+    #[test]
+    fn graph_emits_catenations_before_the_parts_they_span() {
+        // Lucene's `TestWordDelimiterGraphFilter.testOffsets`.
+        let filter = WordDelimiterGraphFilter::with_adjusted_offsets(OFFSET_FLAGS, true);
+        let out = run_graph(&filter, &[("foo-bar", 5, 12)]);
+        assert_eq!(terms_of(&out), ["foobar", "foo", "bar"]);
+        assert_eq!(starts_of(&out), [5, 5, 9]);
+        assert_eq!(ends_of(&out), [12, 8, 12]);
+        // The catenated part spans the graph; the parts occupy one position each.
+        assert_eq!(lengths_of(&out), [2, 1, 1]);
+        assert_eq!(positions_of(&out), [0, 0, 1]);
+
+        // Offsets that do not span the term disable the per-part adjustment, so
+        // every part reuses the incoming offsets.
+        let out = run_graph(&filter, &[("foo-bar", 5, 6)]);
+        assert_eq!(terms_of(&out), ["foobar", "foo", "bar"]);
+        assert_eq!(starts_of(&out), [5, 5, 5]);
+        assert_eq!(ends_of(&out), [6, 6, 6]);
+    }
+
+    #[test]
+    fn graph_adjusts_offsets_around_delimiters() {
+        let filter = WordDelimiterGraphFilter::with_adjusted_offsets(OFFSET_FLAGS, true);
+
+        // Lucene's four `testOffsetChange` cases, with the UTF-8 byte offsets
+        // this port uses for the terms containing 'ü'.
+        let out = run_graph(&filter, &[("\u{FC}belkeit)", 7, 17)]);
+        assert_eq!(terms_of(&out), ["\u{FC}belkeit"]);
+        assert_eq!(starts_of(&out), [7]);
+        assert_eq!(ends_of(&out), [16]);
+
+        // A span shorter than the term marks illegal offsets: the incoming
+        // offsets are kept as-is.
+        let out = run_graph(&filter, &[("(\u{FC}belkeit", 7, 16)]);
+        assert_eq!(terms_of(&out), ["\u{FC}belkeit"]);
+        assert_eq!(starts_of(&out), [7]);
+        assert_eq!(ends_of(&out), [16]);
+
+        let out = run_graph(&filter, &[("(\u{FC}belkeit", 7, 17)]);
+        assert_eq!(terms_of(&out), ["\u{FC}belkeit"]);
+        assert_eq!(starts_of(&out), [8]);
+        assert_eq!(ends_of(&out), [17]);
+
+        let out = run_graph(&filter, &[("(foo,bar)", 7, 16)]);
+        assert_eq!(terms_of(&out), ["foobar", "foo", "bar"]);
+        assert_eq!(starts_of(&out), [8, 8, 12]);
+        assert_eq!(ends_of(&out), [15, 11, 15]);
+    }
+
+    #[test]
+    fn graph_lots_of_concatenating_matches_lucene() {
+        // Lucene's `testLotsOfConcatenating` for the graph filter.
+        let flags = SPLIT_FLAGS | CATENATE_WORDS | CATENATE_NUMBERS | CATENATE_ALL;
+        let filter = WordDelimiterGraphFilter::with_adjusted_offsets(flags, true);
+        let out = run_graph(&filter, &[("abc-def-123-456", 0, 15)]);
+        assert_eq!(
+            terms_of(&out),
+            [
+                "abcdef123456",
+                "abcdef",
+                "abc",
+                "def",
+                "123456",
+                "123",
+                "456"
+            ]
+        );
+        assert_eq!(starts_of(&out), [0, 0, 0, 4, 8, 8, 12]);
+        assert_eq!(ends_of(&out), [15, 7, 3, 7, 15, 11, 15]);
+        // Lucene's expected position increments are {1,0,0,1,1,0,1}.
+        assert_eq!(positions_of(&out), [0, 0, 0, 1, 2, 2, 3]);
+        // The runs span the parts they catenate.
+        assert_eq!(lengths_of(&out), [4, 2, 1, 1, 2, 1, 1]);
+    }
+
+    #[test]
+    fn graph_preserve_original_keeps_one_set_of_offsets() {
+        // Lucene's `testLotsOfConcatenating2`: the two-argument constructor
+        // leaves the internal offsets alone, so every part shares the incoming
+        // offsets.
+        let flags =
+            SPLIT_FLAGS | CATENATE_WORDS | CATENATE_NUMBERS | CATENATE_ALL | PRESERVE_ORIGINAL;
+        let filter = WordDelimiterGraphFilter::new(flags);
+        let out = run_graph(&filter, &[("abc-def-123-456", 0, 15)]);
+        assert_eq!(
+            terms_of(&out),
+            [
+                "abc-def-123-456",
+                "abcdef123456",
+                "abcdef",
+                "abc",
+                "def",
+                "123456",
+                "123",
+                "456"
+            ]
+        );
+        assert_eq!(starts_of(&out), [0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ends_of(&out), [15, 15, 15, 15, 15, 15, 15, 15]);
+        assert_eq!(positions_of(&out), [0, 0, 0, 0, 1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn graph_emits_the_original_token_first_across_words() {
+        // Lucene's `testOriginalTokenEmittedFirst`.
+        let flags =
+            SPLIT_FLAGS | CATENATE_WORDS | CATENATE_NUMBERS | CATENATE_ALL | PRESERVE_ORIGINAL;
+        let filter = WordDelimiterGraphFilter::with_adjusted_offsets(flags, true);
+        let out = run_graph(
+            &filter,
+            &[("abc-def", 0, 7), ("abcDEF", 8, 14), ("abc123", 15, 21)],
+        );
+        assert_eq!(
+            terms_of(&out),
+            [
+                "abc-def", "abcdef", "abc", "def", "abcDEF", "abcDEF", "abc", "DEF", "abc123",
+                "abc123", "abc", "123"
+            ]
+        );
+    }
+
+    #[test]
+    fn graph_catenate_all_is_emitted_before_the_parts() {
+        // Lucene's `testCatenateAllEmittedBeforeParts` (LUCENE-9006): the input
+        // starts or ends with a number, but number parts are not generated.
+        let flags = PRESERVE_ORIGINAL | GENERATE_WORD_PARTS | CATENATE_ALL;
+        let filter = WordDelimiterGraphFilter::with_adjusted_offsets(flags, true);
+
+        let out = run_graph(&filter, &[("8-other", 0, 7)]);
+        assert_eq!(terms_of(&out), ["8-other", "8other", "other"]);
+        assert_eq!(starts_of(&out), [0, 0, 2]);
+        assert_eq!(ends_of(&out), [7, 7, 7]);
+        assert_eq!(positions_of(&out), [0, 0, 0]);
+
+        let out = run_graph(&filter, &[("other-9", 0, 7)]);
+        assert_eq!(terms_of(&out), ["other-9", "other9", "other"]);
+        assert_eq!(starts_of(&out), [0, 0, 0]);
+        assert_eq!(ends_of(&out), [7, 7, 5]);
+        assert_eq!(positions_of(&out), [0, 0, 0]);
+    }
+
+    #[test]
+    fn graph_splits_agree_with_lucene() {
+        // Lucene's `doSplit`, which leaves the internal offsets alone.
+        let filter = WordDelimiterGraphFilter::new(SPLIT_FLAGS);
+        for (input, expected) in [
+            ("basic-split", vec!["basic", "split"]),
+            ("camelCase", vec!["camel", "Case"]),
+            ("test's'", vec!["test"]),
+            (
+                "\u{0420}\u{043E}\u{0431}\u{0435}\u{0440}\u{0442}",
+                vec!["\u{0420}\u{043E}\u{0431}\u{0435}\u{0440}\u{0442}"],
+            ),
+            (
+                "\u{0420}\u{043E}\u{0431}\u{0415}\u{0440}\u{0442}",
+                vec!["\u{0420}\u{043E}\u{0431}", "\u{0415}\u{0440}\u{0442}"],
+            ),
+            ("a\u{01C5}ungla", vec!["a\u{01C5}ungla"]),
+            ("test\u{20DD}", vec!["test\u{20DD}"]),
+        ] {
+            let out = run_graph(&filter, &[(input, 0, input.len())]);
+            assert_eq!(terms_of(&out), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn graph_possessive_stemming_can_be_disabled() {
+        // Lucene's `doSplitPossessive`.
+        let on = WordDelimiterGraphFilter::new(SPLIT_FLAGS);
+        assert_eq!(terms_of(&run_graph(&on, &[("ra's", 0, 4)])), ["ra"]);
+
+        let off = WordDelimiterGraphFilter::new(SPLIT_FLAGS & !STEM_ENGLISH_POSSESSIVE);
+        assert_eq!(terms_of(&run_graph(&off, &[("ra's", 0, 4)])), ["ra", "s"]);
+    }
+
+    #[test]
+    fn graph_parts_inherit_the_incoming_token_type_and_keyword() {
+        // Lucene's `testTokenType`.
+        let filter = WordDelimiterGraphFilter::new(OFFSET_FLAGS);
+        let tokens = vec![Token {
+            term: "foo-bar".to_string(),
+            position: 0,
+            start_offset: 5,
+            end_offset: 12,
+            token_type: "mytype".to_string(),
+            ..Token::default()
+        }];
+        let out = filter.filter(tokens);
+        assert_eq!(terms_of(&out), ["foobar", "foo", "bar"]);
+        assert!(out.iter().all(|token| token.token_type == "mytype"));
+    }
+
+    #[test]
+    fn graph_rejects_unrecognized_flags() {
+        let result = std::panic::catch_unwind(|| WordDelimiterGraphFilter::new(1 << 20));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn graph_ignore_keywords_leaves_keyword_tokens_alone() {
+        let filter = WordDelimiterGraphFilter::new(SPLIT_FLAGS | IGNORE_KEYWORDS);
+        let tokens = vec![Token {
+            term: "PowerShot".to_string(),
+            position: 0,
+            start_offset: 0,
+            end_offset: 9,
+            keyword: true,
+            ..Token::default()
+        }];
+        assert_eq!(terms_of(&filter.filter(tokens)), ["PowerShot"]);
     }
 }
