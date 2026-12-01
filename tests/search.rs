@@ -8,8 +8,8 @@ use ruscene::search::{
     IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
     MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
     QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery,
-    TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery,
-    TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery,
+    ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -690,6 +690,54 @@ fn term_in_set_query_matches_any_of_the_terms() {
     assert_eq!(query.terms(), vec!["bear", "fox"]);
     assert_eq!(query.extract_terms().len(), 2);
     assert_eq!(searcher.count(&query).unwrap(), 3);
+}
+
+#[test]
+fn synonym_query_scores_as_a_single_term() {
+    let searcher = build_searcher();
+
+    // "fox" is in docs 0 and 2, "bear" in doc 3.
+    let query = SynonymQuery::new("body", ["fox", "bear"]);
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2, 3]);
+    assert_eq!(query.terms(), vec!["bear", "fox"]);
+    assert_eq!(query.extract_terms().len(), 2);
+
+    // With the terms combined, the document frequency is 3 rather than the
+    // single-term df, so each document scores below its bare term query.
+    let synonym_fox = searcher
+        .search(&query, 10)
+        .unwrap()
+        .score_docs
+        .iter()
+        .find(|hit| hit.doc == 0)
+        .unwrap()
+        .score;
+    let bare_fox = searcher
+        .search(&TermQuery::new("body", "fox"), 10)
+        .unwrap()
+        .score_docs
+        .iter()
+        .find(|hit| hit.doc == 0)
+        .unwrap()
+        .score;
+    assert!(synonym_fox < bare_fox);
+
+    // A synonym set of one term is scored exactly like that term.
+    let single = searcher
+        .search(&SynonymQuery::new("body", ["fox"]), 10)
+        .unwrap();
+    let bare = searcher.search(&TermQuery::new("body", "fox"), 10).unwrap();
+    assert_eq!(single, bare);
+
+    // No terms means no matches.
+    assert!(
+        searcher
+            .search(&SynonymQuery::new("body", [] as [&str; 0]), 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

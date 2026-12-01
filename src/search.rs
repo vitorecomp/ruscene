@@ -41,7 +41,7 @@ pub use query::{
     AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
     DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, KnnFloatVectorQuery, MatchAllDocsQuery,
     MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    RegexpQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};

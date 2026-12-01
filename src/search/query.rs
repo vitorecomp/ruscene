@@ -567,6 +567,100 @@ impl Query for TermInSetQuery {
     }
 }
 
+/// Matches documents with any of a set of synonym terms in one field.
+///
+/// Lucene's `SynonymQuery`: the terms are alternatives for a single token, so a
+/// document matches when it contains any of them and is scored **as if they were
+/// one term**. The document frequency is the sum of the terms' frequencies, and
+/// the term frequency is the sum of their frequencies in the document. That
+/// differs from [`TermInSetQuery`], which scores each term separately and adds
+/// the results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynonymQuery {
+    field: String,
+    terms: BTreeSet<String>,
+}
+
+impl SynonymQuery {
+    /// Creates a query treating `terms` as synonyms in `field`.
+    pub fn new<I, S>(field: impl Into<String>, terms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        SynonymQuery {
+            field: field.into(),
+            terms: terms.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The synonym terms, in sorted order.
+    pub fn terms(&self) -> Vec<&str> {
+        self.terms.iter().map(String::as_str).collect()
+    }
+}
+
+impl Query for SynonymQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        if self.terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = searcher.reader();
+        let doc_count = i64::from(reader.max_doc());
+        let average_length = searcher.average_field_length(&self.field);
+
+        // Sum the document frequencies and accumulate each document's combined
+        // term frequency, as if every synonym were the same token.
+        let mut combined_doc_freq = 0i64;
+        let mut frequencies: BTreeMap<i32, f32> = BTreeMap::new();
+        for term in &self.terms {
+            let doc_freq = reader.doc_freq(&self.field, term);
+            if doc_freq == 0 {
+                continue;
+            }
+            combined_doc_freq += i64::from(doc_freq);
+            for (doc, freq, _) in reader.postings_detailed(&self.field, term)? {
+                *frequencies.entry(doc).or_insert(0.0) += freq as f32;
+            }
+        }
+        if combined_doc_freq == 0 {
+            return Ok(Vec::new());
+        }
+
+        Ok(frequencies
+            .into_iter()
+            .map(|(doc, freq)| {
+                let length = searcher.field_length(doc, &self.field);
+                let score = searcher.similarity().score(
+                    freq,
+                    length,
+                    average_length,
+                    combined_doc_freq,
+                    doc_count,
+                );
+                (doc, score)
+            })
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        let terms: Vec<&str> = self.terms.iter().map(String::as_str).collect();
+        format!("Synonym({}:{})", self.field, terms.join(" "))
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.terms
+            .iter()
+            .map(|term| (self.field.clone(), term.clone()))
+            .collect()
+    }
+}
+
 /// How a boolean clause must, may, or must not match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occur {
