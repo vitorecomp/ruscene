@@ -28,6 +28,7 @@ pub mod standard_analyzer;
 pub mod stemmers;
 pub mod telugu;
 pub mod token_filter;
+pub mod token_stream_to_automaton;
 pub mod tokenizer;
 pub mod word_delimiter;
 pub use albanian::{
