@@ -825,6 +825,130 @@ pub fn plus(automaton: &Automaton) -> Result<Automaton> {
     concatenate(automaton, &star)
 }
 
+/// Enumerates every string the automaton accepts, as sequences of labels.
+///
+/// The language must be finite: a reachable cycle that can still accept would
+/// generate infinitely many strings, which is reported as an error rather than
+/// enumerated. Range transitions are expanded label by label, and the result is
+/// deduplicated by determinizing first, so a string reachable through several
+/// NFA paths appears once.
+///
+/// # Errors
+///
+/// Returns [`Error::IllegalArgument`] when the language is infinite, when more
+/// than `limit` strings are accepted (Lucene's own cap), or when determinizing
+/// exceeds the state cap.
+pub fn get_finite_strings(automaton: &Automaton, limit: usize) -> Result<Vec<Vec<i32>>> {
+    if !is_finite(automaton) {
+        return Err(Error::illegal_argument(
+            "automaton accepts infinitely many strings",
+        ));
+    }
+    let automaton = remove_dead_states(&determinize(automaton, MAX_DETERMINIZED_STATES)?);
+
+    let mut strings: Vec<Vec<i32>> = Vec::new();
+    if automaton.is_accept(0) {
+        if strings.len() >= limit {
+            return Err(too_many_strings(limit));
+        }
+        strings.push(Vec::new());
+    }
+
+    // Depth-first walk with parallel path/frame stacks. The frame cursor walks
+    // each transition's label range one label at a time.
+    struct Frame {
+        state: i32,
+        transition: usize,
+        label: i32,
+    }
+    let mut path: Vec<i32> = Vec::new();
+    let mut stack: Vec<Frame> = vec![Frame {
+        state: 0,
+        transition: 0,
+        label: 0,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        let transitions = automaton.transitions(frame.state);
+        if frame.transition >= transitions.len() {
+            stack.pop();
+            path.pop();
+            continue;
+        }
+        let current = transitions[frame.transition];
+        if frame.label < current.min {
+            frame.label = current.min;
+        }
+        if frame.label > current.max {
+            frame.transition += 1;
+            frame.label = 0;
+            continue;
+        }
+        let label = frame.label;
+        frame.label += 1;
+
+        path.push(label);
+        if automaton.is_accept(current.dest) {
+            if strings.len() >= limit {
+                return Err(too_many_strings(limit));
+            }
+            strings.push(path.clone());
+        }
+        stack.push(Frame {
+            state: current.dest,
+            transition: 0,
+            label: 0,
+        });
+    }
+    Ok(strings)
+}
+
+/// The error raised when [`get_finite_strings`] meets its `limit`.
+fn too_many_strings(limit: usize) -> Error {
+    Error::illegal_argument(format!("automaton accepts more than {limit} strings"))
+}
+
+/// The single string the automaton accepts, if there is exactly one.
+///
+/// Returns `None` for an empty language, a language holding more than one
+/// string, or an infinite language. Lucene's `Operations.getSingleton`.
+pub fn get_singleton(automaton: &Automaton) -> Option<Vec<i32>> {
+    let strings = get_finite_strings(automaton, 2).ok()?;
+    if strings.len() == 1 {
+        strings.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// The longest label sequence shared by every accepted string.
+///
+/// Returns `None` when the language is empty, and otherwise the common prefix —
+/// possibly the empty sequence, e.g. when the accepted strings diverge at the
+/// first label. Range transitions that span more than one label stop the walk,
+/// since two strings could then disagree on the first differing character.
+pub fn get_common_prefix(automaton: &Automaton) -> Option<Vec<i32>> {
+    if is_empty(automaton) {
+        return None;
+    }
+    let automaton = remove_dead_states(&determinize(automaton, MAX_DETERMINIZED_STATES).ok()?);
+    let mut prefix = Vec::new();
+    let mut state = 0i32;
+    while !automaton.is_accept(state) {
+        let transitions = automaton.transitions(state);
+        if transitions.len() != 1 {
+            break;
+        }
+        let transition = transitions[0];
+        if transition.min != transition.max {
+            break;
+        }
+        prefix.push(transition.min);
+        state = transition.dest;
+    }
+    Some(prefix)
+}
+
 /// Runs an [`Automaton`] over a sequence of code point labels.
 #[derive(Clone, Debug)]
 pub struct RunAutomaton {
@@ -1180,5 +1304,98 @@ mod tests {
         assert!(accepts(&one_or_more, &[97]));
         assert!(accepts(&one_or_more, &[97, 97, 97]));
         assert!(!accepts(&one_or_more, &[98]));
+    }
+
+    /// An automaton accepting exactly the label sequence `word`.
+    fn word(word: &[i32]) -> Automaton {
+        let mut automaton = Automaton::new();
+        let mut state = 0i32;
+        for &label in word {
+            let next = automaton.create_state();
+            automaton.add_transition(state, next, label, label);
+            state = next;
+        }
+        automaton.set_accept(state, true);
+        for index in 0..automaton.num_states() as i32 {
+            automaton.finish_state(index);
+        }
+        automaton
+    }
+
+    #[test]
+    fn get_finite_strings_enumerates_finite_languages() {
+        let only = get_finite_strings(&word(&[97, 99]), 10).unwrap();
+        assert_eq!(only, vec![vec![97, 99]]);
+
+        // A union of two words, in either enumeration order.
+        let mut unioned =
+            get_finite_strings(&union(&word(&[97, 97]), &word(&[98, 98])).unwrap(), 10).unwrap();
+        unioned.sort();
+        assert_eq!(unioned, vec![vec![97, 97], vec![98, 98]]);
+    }
+
+    #[test]
+    fn get_finite_strings_expands_ranges() {
+        // One transition covering [a, c] accepts three single-label strings.
+        let mut automaton = Automaton::new();
+        let end = automaton.create_state();
+        automaton.add_transition(0, end, 97, 99);
+        automaton.set_accept(end, true);
+        automaton.finish_state(0);
+        let mut strings = get_finite_strings(&automaton, 10).unwrap();
+        strings.sort();
+        assert_eq!(strings, vec![vec![97], vec![98], vec![99]]);
+    }
+
+    #[test]
+    fn get_finite_strings_rejects_infinite_and_overflow() {
+        let starred = repeat(&word(&[97])).unwrap();
+        assert!(get_finite_strings(&starred, 10).is_err());
+
+        // A wide range over the alphabet exceeds a small cap.
+        let mut wide = Automaton::new();
+        let end = wide.create_state();
+        wide.add_transition(0, end, 0, 1000);
+        wide.set_accept(end, true);
+        wide.finish_state(0);
+        assert!(get_finite_strings(&wide, 10).is_err());
+        assert_eq!(get_finite_strings(&wide, 2000).unwrap().len(), 1001);
+    }
+
+    #[test]
+    fn get_singleton_finds_the_only_string() {
+        assert_eq!(get_singleton(&word(&[97, 99])), Some(vec![97, 99]));
+        assert_eq!(get_singleton(&Automaton::new()), None);
+        assert_eq!(
+            get_singleton(&union(&word(&[97]), &word(&[98])).unwrap()),
+            None
+        );
+        assert_eq!(get_singleton(&repeat(&word(&[97])).unwrap()), None);
+    }
+
+    #[test]
+    fn get_common_prefix_walks_forced_labels() {
+        // {ab, ac} shares only the leading "a".
+        let mut divergent = Automaton::new();
+        let middle = divergent.create_state();
+        let first = divergent.create_state();
+        let second = divergent.create_state();
+        divergent.add_transition(0, middle, 97, 97);
+        divergent.add_transition(middle, first, 98, 98);
+        divergent.add_transition(middle, second, 99, 99);
+        divergent.set_accept(first, true);
+        divergent.set_accept(second, true);
+        for index in 0..divergent.num_states() as i32 {
+            divergent.finish_state(index);
+        }
+        assert_eq!(get_common_prefix(&divergent), Some(vec![97]));
+
+        assert_eq!(get_common_prefix(&word(&[97, 98])), Some(vec![97, 98]));
+        // The empty string is accepted, so the prefix is empty.
+        let mut epsilon = Automaton::new();
+        epsilon.set_accept(0, true);
+        assert_eq!(get_common_prefix(&epsilon), Some(Vec::new()));
+        // An empty language has no prefix at all.
+        assert_eq!(get_common_prefix(&Automaton::new()), None);
     }
 }
