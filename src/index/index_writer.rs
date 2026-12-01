@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, doc_values, live_docs, norms,
-    points, postings, stored_fields, term_vectors, write_compound_file, write_footer,
-    write_index_header,
+    points, postings, stored_fields, term_vectors, vector_values, write_compound_file,
+    write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -524,6 +524,31 @@ impl IndexWriter {
                 |out| out.write_bytes(&written.dii),
             )?;
             files.insert(dii_file);
+        }
+
+        if !data.vectors.is_empty() {
+            let written = vector_values::write_all(&data.vectors)?;
+            let vec_file = format!("{name}.vec");
+            write_index_file(
+                &*self.directory,
+                &vec_file,
+                vector_values::VECTOR_VALUES_CODEC,
+                vector_values::VECTOR_VALUES_VERSION,
+                &id,
+                |out| out.write_bytes(&written.vec),
+            )?;
+            files.insert(vec_file);
+
+            let vem_file = format!("{name}.vem");
+            write_index_file(
+                &*self.directory,
+                &vem_file,
+                vector_values::VECTOR_VALUES_CODEC,
+                vector_values::VECTOR_VALUES_VERSION,
+                &id,
+                |out| out.write_bytes(&written.vem),
+            )?;
+            files.insert(vem_file);
         }
 
         let stored_file = format!("{name}.stf");

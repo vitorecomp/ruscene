@@ -210,6 +210,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         term_vectors,
         doc_values,
         points,
+        vectors: Vec::new(),
         max_doc: merged_max_doc,
     })
 }

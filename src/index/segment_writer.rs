@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::analysis::{Analyzer, StandardAnalyzer};
 use crate::codecs::{
-    DocValuesColumn, FieldPoints, FieldPostings, Posting, TermVector, TermVectorTerm,
+    DocValuesColumn, FieldPoints, FieldPostings, FieldVectors, Posting, TermVector, TermVectorTerm,
     sorted_column, sorted_set_column,
 };
 use crate::document::{Document, Field, FieldType};
@@ -17,13 +17,22 @@ use crate::error::{Error, Result};
 use crate::util::bkd::BKDConfig;
 use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
 
-use super::{DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions};
+use super::{
+    DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions, VectorSimilarityFunction,
+};
 
 /// Per-document term frequencies and positions, keyed by term text.
 type TermFrequencies = BTreeMap<String, (i32, Vec<i32>)>;
 
 /// Packed points buffered for one field, with their configuration and docs.
 type PointsBuffer = BTreeMap<i32, (BKDConfig, Vec<(Vec<u8>, i32)>)>;
+
+/// Dense vectors buffered for one field, with their dimensions and similarity.
+struct VectorBuffer {
+    dims: usize,
+    similarity: VectorSimilarityFunction,
+    vectors: Vec<(Vec<f32>, i32)>,
+}
 
 /// In-memory doc values for one field while a segment is being built.
 enum DocValuesBuffer {
@@ -51,6 +60,8 @@ pub struct SegmentData {
     pub doc_values: BTreeMap<i32, DocValuesColumn>,
     /// Points per field, ready for the BKD-backed points format.
     pub points: Vec<FieldPoints>,
+    /// Dense vectors per field, ready for the flat vector values format.
+    pub vectors: Vec<FieldVectors>,
     /// The number of documents buffered.
     pub max_doc: i32,
 }
@@ -66,6 +77,7 @@ pub struct SegmentWriter {
     term_vectors: BTreeMap<i32, Vec<TermFrequencies>>,
     doc_values: BTreeMap<i32, DocValuesBuffer>,
     points: PointsBuffer,
+    vectors: BTreeMap<i32, VectorBuffer>,
     doc_count: i32,
 }
 
@@ -93,6 +105,7 @@ impl SegmentWriter {
             term_vectors: BTreeMap::new(),
             doc_values: BTreeMap::new(),
             points: BTreeMap::new(),
+            vectors: BTreeMap::new(),
             doc_count: 0,
         }
     }
@@ -129,6 +142,9 @@ impl SegmentWriter {
         }
         if field_type.has_points() {
             self.add_point(number, field, field_type)?;
+        }
+        if field_type.has_vector() {
+            self.add_vector(number, field, field_type)?;
         }
         if field_type.is_stored() {
             self.stored[self.doc_count as usize]
@@ -307,6 +323,29 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// Records one document's vector value for a field.
+    fn add_vector(&mut self, number: i32, field: &Field, field_type: FieldType) -> Result<()> {
+        let dims = field_type.vector_dimensions();
+        let similarity = field_type.vector_similarity();
+        let vector = Field::decode_vector_f32(field.value(), dims).map_err(|reason| {
+            Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
+        })?;
+        let doc = self.doc_count;
+        let entry = self.vectors.entry(number).or_insert_with(|| VectorBuffer {
+            dims,
+            similarity,
+            vectors: Vec::new(),
+        });
+        if entry.dims != dims || entry.similarity != similarity {
+            return Err(Error::illegal_argument(format!(
+                "inconsistent vector dimensions or similarity for field \"{}\"",
+                field.name()
+            )));
+        }
+        entry.vectors.push((vector, doc));
+        Ok(())
+    }
+
     /// Consumes the buffer, returning its data and resetting the writer.
     pub fn take(&mut self) -> Result<SegmentData> {
         let max_doc = self.doc_count;
@@ -399,6 +438,16 @@ impl SegmentWriter {
             })
             .collect();
 
+        let vectors = std::mem::take(&mut self.vectors)
+            .into_iter()
+            .map(|(field_number, buffer)| FieldVectors {
+                field_number,
+                dims: buffer.dims,
+                similarity: buffer.similarity,
+                vectors: buffer.vectors,
+            })
+            .collect();
+
         self.numbers = FieldNumbers::new();
         self.doc_count = 0;
 
@@ -410,6 +459,7 @@ impl SegmentWriter {
             term_vectors,
             doc_values,
             points,
+            vectors,
             max_doc,
         })
     }
@@ -453,6 +503,7 @@ fn pack_point(field: &Field, num_dims: usize, bytes_per_dim: usize) -> Result<Ve
 
 #[cfg(test)]
 mod tests {
+    use crate::codecs::vector_values;
     use crate::document::Document;
     use crate::document::Field;
 
@@ -518,5 +569,64 @@ mod tests {
         assert!(writer.is_empty());
         let data = writer.take().unwrap();
         assert_eq!(data.max_doc, 0);
+    }
+
+    #[test]
+    fn collects_dense_vectors_per_document() {
+        let mut writer = SegmentWriter::new();
+        let mut first = Document::new();
+        first.add(Field::vector(
+            "v",
+            &[1.0, -2.0, 3.5],
+            VectorSimilarityFunction::Cosine,
+        ));
+        writer.add_document(&first).unwrap();
+        let mut second = Document::new();
+        second.add(Field::vector(
+            "v",
+            &[0.0, 0.5, f32::NAN],
+            VectorSimilarityFunction::Cosine,
+        ));
+        writer.add_document(&second).unwrap();
+
+        let data = writer.take().unwrap();
+        assert_eq!(data.vectors.len(), 1);
+        let field = &data.vectors[0];
+        assert_eq!(field.dims, 3);
+        assert_eq!(field.similarity, VectorSimilarityFunction::Cosine);
+        assert_eq!(field.vectors.len(), 2);
+        assert_eq!(field.vectors[0], (vec![1.0f32, -2.0, 3.5], 0));
+        assert_eq!(field.vectors[1].1, 1);
+        assert!(field.vectors[1].0[2].is_nan());
+
+        // The codec round-trips the segment's vectors.
+        let files = vector_values::write_all(&data.vectors).unwrap();
+        let reader = vector_values::VectorValuesReader::open(&files.vem, &files.vec).unwrap();
+        assert_eq!(reader.dims(field.field_number), Some(3));
+        assert_eq!(
+            reader.vector(field.field_number, 0),
+            Some(vec![1.0f32, -2.0, 3.5])
+        );
+        assert_eq!(reader.vector(field.field_number, 1).unwrap()[0], 0.0);
+    }
+
+    #[test]
+    fn rejects_inconsistent_vector_dimensions() {
+        let mut writer = SegmentWriter::new();
+        let mut first = Document::new();
+        first.add(Field::vector(
+            "v",
+            &[1.0, 2.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(&first).unwrap();
+
+        let mut second = Document::new();
+        second.add(Field::vector(
+            "v",
+            &[1.0, 2.0, 3.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        assert!(writer.add_document(&second).is_err());
     }
 }

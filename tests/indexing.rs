@@ -1,8 +1,11 @@
 //! End-to-end indexing tests: write documents with an `IndexWriter` and read
 //! them back with an `IndexReader`.
 
+use ruscene::codecs::{FOOTER_LENGTH, VectorValuesReader, read_footer, read_index_header};
 use ruscene::document::{Document, Field};
-use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, OpenMode};
+use ruscene::index::{
+    IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorSimilarityFunction,
+};
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
 use ruscene::store::{Directory, IOContext, RamDirectory};
 use ruscene::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
@@ -1085,4 +1088,69 @@ fn points_survive_a_merge() {
         true
     });
     assert_eq!(docs.len(), 4);
+}
+
+/// Reads a codec file's payload bytes, stripping the header and CRC footer.
+fn read_codec_payload(directory: &RamDirectory, name: &str) -> Vec<u8> {
+    let mut input = directory.open_input(name, IOContext::DEFAULT).unwrap();
+    read_index_header(&mut *input).unwrap();
+    let remaining = input.length() - input.file_pointer() - FOOTER_LENGTH;
+    let mut payload = vec![0u8; remaining as usize];
+    input.read_bytes(&mut payload).unwrap();
+    read_footer(&mut *input).unwrap();
+    payload
+}
+
+#[test]
+fn writes_and_reads_back_vector_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::vector(
+        "embedding",
+        &[1.0, 2.0, 3.0],
+        VectorSimilarityFunction::Cosine,
+    ));
+    first.add(Field::stored("title", "One"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::vector(
+        "embedding",
+        &[-1.5, 0.0, 4.25],
+        VectorSimilarityFunction::Cosine,
+    ));
+    second.add(Field::stored("title", "Two"));
+    writer.add_document(second).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    // The flat vector values files are written alongside the segment.
+    let files = directory.list_all().unwrap();
+    let vec_file = files
+        .iter()
+        .find(|name| name.ends_with(".vec"))
+        .expect("a .vec file was written")
+        .clone();
+    let vem_file = files
+        .iter()
+        .find(|name| name.ends_with(".vem"))
+        .expect("a .vem file was written")
+        .clone();
+
+    let vec_payload = read_codec_payload(&directory, &vec_file);
+    let vem_payload = read_codec_payload(&directory, &vem_file);
+    let reader = VectorValuesReader::open(&vem_payload, &vec_payload).unwrap();
+
+    let field_number = reader.field_numbers()[0];
+    assert_eq!(reader.dims(field_number), Some(3));
+    assert_eq!(
+        reader.similarity(field_number),
+        Some(VectorSimilarityFunction::Cosine)
+    );
+    assert_eq!(reader.vector(field_number, 0), Some(vec![1.0, 2.0, 3.0]));
+    assert_eq!(reader.vector(field_number, 1), Some(vec![-1.5, 0.0, 4.25]));
+    assert_eq!(reader.vector(field_number, 2), None);
 }
