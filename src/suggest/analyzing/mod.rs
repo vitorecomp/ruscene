@@ -11,6 +11,7 @@
 
 pub mod analyzing_suggester;
 pub mod blended_infix_suggester;
+pub mod free_text_suggester;
 pub mod fst_util;
 pub mod fuzzy_suggester;
 pub mod infix_suggester;
@@ -22,6 +23,7 @@ pub use analyzing_suggester::{
 pub use blended_infix_suggester::{
     BlendedInfixSuggester, BlenderType, DEFAULT_EXPONENT, DEFAULT_NUM_FACTOR, LINEAR_COEF,
 };
+pub use free_text_suggester::{ALPHA, DEFAULT_GRAMS, DEFAULT_SEPARATOR, FreeTextSuggester};
 pub use fst_util::{Path, intersect_prefix_paths};
 pub use fuzzy_suggester::{
     DEFAULT_MAX_EDITS, DEFAULT_MIN_FUZZY_LENGTH, DEFAULT_NON_FUZZY_PREFIX, DEFAULT_TRANSPOSITIONS,

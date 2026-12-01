@@ -16,8 +16,8 @@ pub mod input;
 pub mod tst;
 
 pub use analyzing::{
-    AnalyzingSuggester, EXACT_FIRST, PRESERVE_SEP, Path, SuggestStopFilter, intersect_prefix_paths,
-    replace_sep,
+    ALPHA, AnalyzingSuggester, DEFAULT_GRAMS, DEFAULT_SEPARATOR, EXACT_FIRST, FreeTextSuggester,
+    PRESERVE_SEP, Path, SuggestStopFilter, intersect_prefix_paths, replace_sep,
 };
 pub use document_dictionary::DocumentDictionary;
 pub use file_dictionary::{DEFAULT_FIELD_DELIMITER, Dictionary, FileDictionary};

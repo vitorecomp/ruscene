@@ -17,4 +17,5 @@ pub mod util;
 pub use core::{Fst, FstCompiler};
 pub use enumerate::FstEnum;
 pub use outputs::{ByteSequenceOutputs, Outputs, Pair, PairOutputs, PositiveIntOutputs};
+pub(crate) use util::prefix_node;
 pub use util::{TopResults, get_by_output, shortest_paths};

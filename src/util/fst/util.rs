@@ -23,6 +23,25 @@ pub struct TopResults {
     pub outputs: Vec<i64>,
 }
 
+/// Descends `fst` along `labels`, returning the reached node and the output
+/// accumulated on the way, or `None` when no such path exists.
+///
+/// Lucene's `FreeTextSuggester.lookupPrefix`: unlike [`Fst::get`] the path need
+/// not end at a key, which is what lets a completer start from a prefix that is
+/// itself the beginning of longer keys.
+pub(crate) fn prefix_node(fst: &Fst<i64>, labels: &[i32]) -> Option<(usize, i64)> {
+    let outputs = fst.outputs();
+    let mut node = fst.root_index();
+    let mut accumulated = outputs.get_no_output();
+    for &label in labels {
+        let index = fst.find_arc_index(node, label)?;
+        let arc = &fst.node_arcs(node)[index];
+        accumulated = outputs.add(&accumulated, &arc.output);
+        node = arc.target;
+    }
+    Some((node, accumulated))
+}
+
 /// A depth-first frame in [`get_by_output`]: the node, the next arc to try, the
 /// output accumulated to reach it, and whether it has been tested as a key yet.
 struct SearchFrame {
