@@ -14,15 +14,23 @@
 //! [`PlainTextDictionary`] reads a word list, [`LuceneDictionary`] the terms of
 //! one index field and [`HighFrequencyDictionary`] only those frequent enough.
 
+pub mod combine_suggestion;
 pub mod dictionary;
 pub mod high_frequency_dictionary;
 pub mod lucene_dictionary;
 pub mod plain_text_dictionary;
+pub mod spell_checker;
+pub mod suggest_word_queue;
 
+pub use combine_suggestion::CombineSuggestion;
 pub use dictionary::Dictionary;
 pub use high_frequency_dictionary::HighFrequencyDictionary;
 pub use lucene_dictionary::LuceneDictionary;
 pub use plain_text_dictionary::PlainTextDictionary;
+pub use spell_checker::{F_WORD, SpellChecker};
+pub use suggest_word_queue::{
+    SuggestWordComparator, SuggestWordQueue, compare_by_frequency, compare_by_score,
+};
 
 use std::fmt;
 
