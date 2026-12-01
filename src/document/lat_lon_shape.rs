@@ -7,8 +7,10 @@
 //! Finding the shapes that intersect a region at search time is then a matter of
 //! pruning that points index.
 //!
-//! The doc-value variants of Lucene's factories — `createDocValueField` and the
-//! `LatLonShapeDocValues` it builds — are not ported yet.
+//! The doc-value variants of Lucene's factories store the same tessellation as
+//! one packed binary doc value instead of a points tree (see
+//! [`shape_doc_values`](super::shape_doc_values)); they are the
+//! `*_doc_values_field` functions and [`new_slow_doc_values_box_query`].
 //!
 //! # Queries
 //!
@@ -24,7 +26,8 @@
 //! computed, not in which documents come back.
 
 use super::field::Field;
-use super::shape_field::{self, QueryRelation};
+use super::shape_doc_values::{self, ShapeDocValues, ShapeDocValuesQuery};
+use super::shape_field::{self, DecodedTriangle, QueryRelation, TriangleType};
 use super::spatial_query::LatLonShapeQuery;
 use crate::error::{Error, Result};
 use crate::geo::{
@@ -121,6 +124,132 @@ pub fn point_indexable_fields(
     Ok(vec![shape_field::flat_triangle_field(
         name, x, y, x, y, x, y,
     )?])
+}
+
+/// The doc-value field for a polygon, Lucene's
+/// `LatLonShape.createDocValueField(String, Polygon, boolean)`.
+///
+/// Lucene returns a `LatLonShapeDocValuesField`, which is a `Field` that also
+/// exposes the centroid and bounding box. ruscene stores the shape and returns
+/// the [`Field`] to add; build a [`ShapeDocValues`] from the same tessellation
+/// when the centroid or the bounding box is wanted.
+pub fn polygon_doc_values_field(
+    name: impl Into<String>,
+    polygon: &Polygon,
+    check_self_intersections: bool,
+) -> Result<Field> {
+    let name = name.into();
+    let tessellation = tessellate(polygon, check_self_intersections)?;
+    let components = shape_doc_values::polygon_components(&tessellation);
+    let values = ShapeDocValues::lat_lon(&components)?;
+    Ok(Field::binary_doc_values(name, values.binary_value()))
+}
+
+/// The doc-value field for a linestring, Lucene's
+/// `LatLonShape.createDocValueField(String, Line)`.
+///
+/// Each segment becomes a "flat" component whose third vertex repeats the first.
+pub fn line_doc_values_field(name: impl Into<String>, line: &Line) -> Result<Field> {
+    let name = name.into();
+    let num_points = line.num_points();
+    let mut components = Vec::with_capacity(num_points.saturating_sub(1));
+    for vertex in 0..num_points.saturating_sub(1) {
+        let next = vertex + 1;
+        let a_x = encode_longitude(line.lon(vertex))?;
+        let a_y = encode_latitude(line.lat(vertex))?;
+        let b_x = encode_longitude(line.lon(next))?;
+        let b_y = encode_latitude(line.lat(next))?;
+        components.push(DecodedTriangle {
+            a_x,
+            a_y,
+            b_x,
+            b_y,
+            c_x: a_x,
+            c_y: a_y,
+            ab: true,
+            bc: true,
+            ca: true,
+            triangle_type: TriangleType::Line,
+        });
+    }
+    let values = ShapeDocValues::lat_lon(&components)?;
+    Ok(Field::binary_doc_values(name, values.binary_value()))
+}
+
+/// The doc-value field for a point, Lucene's
+/// `LatLonShape.createDocValueField(String, double, double)`.
+pub fn point_doc_values_field(
+    name: impl Into<String>,
+    latitude: f64,
+    longitude: f64,
+) -> Result<Field> {
+    let x = encode_longitude(longitude)?;
+    let y = encode_latitude(latitude)?;
+    let components = vec![DecodedTriangle {
+        a_x: x,
+        a_y: y,
+        b_x: x,
+        b_y: y,
+        c_x: x,
+        c_y: y,
+        ab: true,
+        bc: true,
+        ca: true,
+        triangle_type: TriangleType::Point,
+    }];
+    let values = ShapeDocValues::lat_lon(&components)?;
+    Ok(Field::binary_doc_values(name, values.binary_value()))
+}
+
+/// The doc-value field for an already packed shape, Lucene's
+/// `LatLonShape.createDocValueField(String, BytesRef)`.
+pub fn doc_values_field_from_binary(name: impl Into<String>, binary: &[u8]) -> Field {
+    Field::binary_doc_values(name, binary)
+}
+
+/// Creates a doc-values query matching stored shapes that have `relation` with
+/// the bounding box, Lucene's `LatLonShape.newSlowDocValuesBoxQuery`.
+pub fn new_slow_doc_values_box_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    min_latitude: f64,
+    max_latitude: f64,
+    min_longitude: f64,
+    max_longitude: f64,
+) -> Result<Box<dyn Query>> {
+    let field = field.into();
+    if relation == QueryRelation::Contains && min_longitude > max_longitude {
+        let mut builder = BooleanQuery::new();
+        builder.add(
+            Occur::Must,
+            new_slow_doc_values_box_query(
+                field.clone(),
+                relation,
+                min_latitude,
+                max_latitude,
+                min_longitude,
+                MAX_LON_INCL,
+            )?,
+        );
+        builder.add(
+            Occur::Must,
+            new_slow_doc_values_box_query(
+                field,
+                relation,
+                min_latitude,
+                max_latitude,
+                MIN_LON_INCL,
+                max_longitude,
+            )?,
+        );
+        return Ok(Box::new(builder));
+    }
+    let rectangle = Rectangle::new(min_latitude, max_latitude, min_longitude, max_longitude)?;
+    Ok(Box::new(ShapeDocValuesQuery::lat_lon(
+        field,
+        relation,
+        rectangle.to_component_2d()?,
+    )?))
 }
 
 /// Rejects the geometry/relation pairs Lucene's shape query cannot answer.
