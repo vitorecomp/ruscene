@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
 use crate::store::{ByteArrayDataInput, ByteArrayDataOutput, DataInput, DataOutput};
-use crate::util::bkd::{BKDConfig, BKDReader, BKDWriter};
+use crate::util::bkd::{BKDConfig, BKDReader, BKDWriter, IntersectVisitor};
 
 /// Codec name recorded in the `.dim` header.
 pub const POINTS_CODEC: &str = "RuscenePoints";
@@ -150,6 +150,25 @@ impl PointsReader {
         match self.readers.get(&field_number) {
             Some(reader) => {
                 reader.intersect(min, max, visitor);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Walks the tree of `field_number` with a cell-aware visitor.
+    ///
+    /// Returns `false` when the field has no points index (nothing is visited).
+    /// Unlike [`intersect`](PointsReader::intersect), which only answers a box,
+    /// this lets the visitor decide how each cell relates to an arbitrary query.
+    pub fn intersect_visitor(
+        &self,
+        field_number: i32,
+        visitor: &mut impl IntersectVisitor,
+    ) -> bool {
+        match self.readers.get(&field_number) {
+            Some(reader) => {
+                reader.intersect_visitor(visitor);
                 true
             }
             None => false,

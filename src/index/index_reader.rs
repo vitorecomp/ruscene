@@ -16,13 +16,13 @@ use crate::codecs::{
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
-use crate::util::bkd::BKDConfig;
+use crate::util::bkd::{BKDConfig, IntersectVisitor};
 use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
-use super::{FieldInfo, FieldInfos, SegmentInfo, SegmentInfos, VectorEncoding};
+use super::{FieldInfo, FieldInfos, Relation, SegmentInfo, SegmentInfos, VectorEncoding};
 
 /// Reads a terms file's payload bytes, verifying its header and CRC footer.
 fn read_terms_payload(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
@@ -48,6 +48,35 @@ fn read_framed_payload(
     input.read_bytes(&mut payload)?;
     check_footer(&mut input)?;
     Ok(payload)
+}
+
+/// Adapts one segment's tree walk to the reader's global document space.
+///
+/// Deleted documents are dropped, live ones are shifted by the segment's
+/// document base, so a caller sees the same ids it would get from
+/// [`IndexReader::live_docs`].
+struct SegmentIntersectVisitor<'a, V: IntersectVisitor> {
+    inner: &'a mut V,
+    live: &'a [bool],
+    base: i32,
+}
+
+impl<V: IntersectVisitor> IntersectVisitor for SegmentIntersectVisitor<'_, V> {
+    fn compare(&mut self, min: &[u8], max: &[u8]) -> Relation {
+        self.inner.compare(min, max)
+    }
+
+    fn visit_doc(&mut self, doc: i32) {
+        if self.live.get(doc as usize).copied().unwrap_or(false) {
+            self.inner.visit_doc(self.base + doc);
+        }
+    }
+
+    fn visit_point(&mut self, doc: i32, packed_value: &[u8]) {
+        if self.live.get(doc as usize).copied().unwrap_or(false) {
+            self.inner.visit_point(self.base + doc, packed_value);
+        }
+    }
 }
 
 /// One open segment, with its metadata and decoded file structures.
@@ -470,6 +499,31 @@ impl IndexReader {
                     true
                 }
             });
+        }
+    }
+
+    /// Walks every points tree of `field` with a cell-aware visitor.
+    ///
+    /// Mirrors Lucene's `LeafReader.getPointValues(field).intersect(visitor)`:
+    /// the visitor sees one cell at a time and decides whether to prune it,
+    /// accept every document under it, or inspect its points. Deleted documents
+    /// are skipped and document ids are translated to the global space, so the
+    /// visitor can compare them directly against
+    /// [`live_docs`](IndexReader::live_docs).
+    pub fn points_intersect_visitor(&self, field: &str, visitor: &mut impl IntersectVisitor) {
+        for segment in &self.segments {
+            let Some(points) = &segment.points else {
+                continue;
+            };
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let mut adapter = SegmentIntersectVisitor {
+                inner: visitor,
+                live: &segment.live,
+                base: segment.doc_base,
+            };
+            points.intersect_visitor(info.number(), &mut adapter);
         }
     }
 

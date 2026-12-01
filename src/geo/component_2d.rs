@@ -43,7 +43,11 @@ impl WithinRelation {
 
 /// A 2D geometry object that supports spatial relationships with bounding boxes,
 /// triangles and points, Lucene's `Component2D`.
-pub trait Component2D {
+///
+/// The `Send + Sync` supertraits let a query own a component behind a
+/// `Box<dyn Component2D>` and still satisfy the [`Query`](crate::search::Query)
+/// trait.
+pub trait Component2D: Send + Sync {
     /// Minimum X value.
     fn min_x(&self) -> f64;
     /// Maximum X value.
