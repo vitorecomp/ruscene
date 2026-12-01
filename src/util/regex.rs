@@ -21,6 +21,10 @@ enum Expr {
         negated: bool,
         ranges: Vec<(char, char)>,
     },
+    /// The `^` anchor, which only matches at the start of the input.
+    AnchorStart,
+    /// The `$` anchor, which only matches at the end of the input.
+    AnchorEnd,
     Concat(Vec<Expr>),
     Alternate(Vec<Expr>),
     Repeat {
@@ -38,10 +42,27 @@ pub struct Regex {
 
 impl Regex {
     /// Compiles `pattern`, rejecting malformed syntax.
+    ///
+    /// `^` and `$` are literal characters, matching Lucene's `RegExp` syntax.
     pub fn new(pattern: &str) -> Result<Regex> {
+        Regex::compile(pattern, false)
+    }
+
+    /// Compiles `pattern` with `^` and `$` as start-of-input and end-of-input
+    /// anchors, matching Java's `Pattern`.
+    ///
+    /// This is the dialect of the resource files Beider-Morse rule tables are
+    /// compiled from.
+    pub fn new_anchored(pattern: &str) -> Result<Regex> {
+        Regex::compile(pattern, true)
+    }
+
+    /// Shared constructor for both dialects.
+    fn compile(pattern: &str, anchors: bool) -> Result<Regex> {
         let mut parser = Parser {
             chars: pattern.chars().collect(),
             pos: 0,
+            anchors,
         };
         let expr = parser.parse_alternation()?;
         if let Some(&ch) = parser.chars.get(parser.pos) {
@@ -58,6 +79,16 @@ impl Regex {
         let mut ends = BTreeSet::new();
         match_expr(&self.expr, &chars, 0, &mut ends);
         ends.contains(&chars.len())
+    }
+
+    /// Whether the pattern matches anywhere in `text`, Java's `Matcher.find`.
+    pub fn find(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        (0..=chars.len()).any(|start| {
+            let mut ends = BTreeSet::new();
+            match_expr(&self.expr, &chars, start, &mut ends);
+            !ends.is_empty()
+        })
     }
 
     /// Replaces every leftmost-longest match in `text` with `replacement`.
@@ -113,6 +144,8 @@ impl Regex {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    /// Whether `^` and `$` are anchors rather than literal characters.
+    anchors: bool,
 }
 
 impl Parser {
@@ -200,6 +233,14 @@ impl Parser {
             '.' => {
                 self.pos += 1;
                 Ok(Expr::Any)
+            }
+            '^' if self.anchors => {
+                self.pos += 1;
+                Ok(Expr::AnchorStart)
+            }
+            '$' if self.anchors => {
+                self.pos += 1;
+                Ok(Expr::AnchorEnd)
             }
             '\\' => {
                 self.pos += 1;
@@ -306,6 +347,16 @@ fn match_expr(expr: &Expr, chars: &[char], pos: usize, out: &mut BTreeSet<usize>
                 && class_matches(*negated, ranges, ch)
             {
                 out.insert(pos + 1);
+            }
+        }
+        Expr::AnchorStart => {
+            if pos == 0 {
+                out.insert(pos);
+            }
+        }
+        Expr::AnchorEnd => {
+            if pos == chars.len() {
+                out.insert(pos);
             }
         }
         Expr::Concat(parts) => {
@@ -430,5 +481,46 @@ mod tests {
         assert_eq!(regex.replace_first("a1b22c333", "#"), "a#b22c333");
         let regex = Regex::new("x").unwrap();
         assert_eq!(regex.replace_first("nothing", "y"), "nothing");
+    }
+
+    #[test]
+    fn anchors_are_literal_without_the_anchored_dialect() {
+        assert!(matches("^a", "^a"));
+        assert!(!matches("^a", "a"));
+        assert!(matches("a$", "a$"));
+    }
+
+    #[test]
+    fn anchored_dialect_binds_start_and_end() {
+        let at_start = Regex::new_anchored("^tz").unwrap();
+        assert!(at_start.find("tzaddik"));
+        assert!(!at_start.find("atz"));
+        let at_end = Regex::new_anchored("eaux$").unwrap();
+        assert!(at_end.find("bordeauxeaux"));
+        assert!(!at_end.find("eauxb"));
+        let whole = Regex::new_anchored("^abc$").unwrap();
+        assert!(whole.find("abc"));
+        assert!(!whole.find("abcd"));
+        assert!(!whole.find("xabc"));
+        let empty_anchor = Regex::new_anchored("$").unwrap();
+        assert!(empty_anchor.find("anything"));
+    }
+
+    #[test]
+    fn find_reports_a_match_anywhere() {
+        let regex = Regex::new("z").unwrap();
+        assert!(regex.find("zebra"));
+        assert!(!regex.find("horse"));
+        // A pattern matching the empty string matches every input.
+        let empty = Regex::new("a*").unwrap();
+        assert!(empty.find("bbb"));
+    }
+
+    #[test]
+    fn anchored_classes_match_their_branches() {
+        assert!(Regex::new_anchored("^[bcdf]rz").unwrap().find("drz"));
+        assert!(!Regex::new_anchored("^[bcdf]rz").unwrap().find("zrz"));
+        assert!(Regex::new_anchored("[^aoeiuy]$").unwrap().find("xyz"));
+        assert!(!Regex::new_anchored("[^aoeiuy]$").unwrap().find("xya"));
     }
 }

@@ -10,6 +10,8 @@
 //! [`encoder_by_name`] resolves the short names Lucene's
 //! `PhoneticFilterFactory` accepts.
 
+pub mod beider_morse_filter;
+pub mod bm;
 pub mod caverphone2;
 pub mod cologne_phonetic;
 pub mod daitch_mokotoff;
@@ -21,6 +23,11 @@ pub mod refined_soundex;
 pub mod soundex;
 pub mod soundex_utils;
 
+pub use beider_morse_filter::BeiderMorseFilter;
+pub use bm::{
+    ANY, BeiderMorseEncoder, DEFAULT_MAX_PHONEMES, Lang, LanguageSet, Languages, NameType, Phoneme,
+    PhonemeExpr, PhoneticEngine, RPattern, Rule, RuleType,
+};
 pub use caverphone2::Caverphone2;
 pub use cologne_phonetic::ColognePhonetic;
 pub use daitch_mokotoff::{DaitchMokotoffSoundex, DaitchMokotoffSoundexFilter};
