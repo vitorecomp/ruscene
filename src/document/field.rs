@@ -406,6 +406,16 @@ impl Field {
         ))
     }
 
+    /// Creates an indexed internet address field, Lucene's
+    /// `InetAddressPoint`.
+    ///
+    /// The address is stored as its 16-byte RFC 4291 encoding, produced by
+    /// [`inet_address_point::encode`](super::inet_address_point::encode) when
+    /// the field is indexed.
+    pub fn inet_address_point(name: impl Into<String>, value: std::net::IpAddr) -> Self {
+        Field::with_type(name, value.to_string(), FieldType::inet_address_point())
+    }
+
     /// Creates a field with an explicit [`FieldType`].
     pub fn with_type(
         name: impl Into<String>,

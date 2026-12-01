@@ -17,6 +17,42 @@ pub fn int_to_sortable_bytes(value: i32) -> [u8; 4] {
     ((value ^ i32::MIN) as u32).to_be_bytes()
 }
 
+/// Adds two fixed-width big-endian unsigned numbers, Lucene's
+/// `NumericUtils.add`.
+///
+/// `a` and `b` must be the same length; the sum wraps modulo that width, exactly
+/// as Lucene's byte arithmetic does. Used to step an address encoding by one.
+pub fn add_be_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut result = vec![0u8; a.len()];
+    let mut carry = 0u16;
+    for index in (0..a.len()).rev() {
+        let sum = u16::from(a[index]) + u16::from(b[index]) + carry;
+        result[index] = sum as u8;
+        carry = sum >> 8;
+    }
+    result
+}
+
+/// Subtracts two fixed-width big-endian unsigned numbers, Lucene's
+/// `NumericUtils.subtract`.
+///
+/// `a` and `b` must be the same length; the difference wraps modulo that width.
+pub fn subtract_be_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut result = vec![0u8; a.len()];
+    let mut borrow = 0i16;
+    for index in (0..a.len()).rev() {
+        let difference = i16::from(a[index]) - i16::from(b[index]) - borrow;
+        if difference < 0 {
+            result[index] = (difference + 256) as u8;
+            borrow = 1;
+        } else {
+            result[index] = difference as u8;
+            borrow = 0;
+        }
+    }
+    result
+}
+
 /// Reverses [`int_to_sortable_bytes`] over the first four bytes of `bytes`.
 ///
 /// # Panics
@@ -247,5 +283,20 @@ mod tests {
         for pair in values.windows(2) {
             assert!(double_to_sortable_bytes(pair[0]) < double_to_sortable_bytes(pair[1]));
         }
+    }
+
+    #[test]
+    fn byte_arithmetic_carries_and_borrows_across_the_width() {
+        let one = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        // 0x00ff + 1 carries into the next byte.
+        assert_eq!(add_be_bytes(&[0, 0xff], &[0, 1]), vec![0x01, 0x00]);
+        // The maximum wraps to zero, Lucene's modular semantics.
+        let max = [0xffu8; 16];
+        assert_eq!(add_be_bytes(&max, &one), vec![0u8; 16]);
+        assert_eq!(subtract_be_bytes(&[0, 0], &[0, 1]), vec![0xff, 0xff]);
+        // Subtracting one from a value round-trips with adding one.
+        let address = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let up = add_be_bytes(&address, &one);
+        assert_eq!(subtract_be_bytes(&up, &one), address.to_vec());
     }
 }
