@@ -721,11 +721,17 @@ impl TokenFilter for LimitTokenCountFilter {
     }
 }
 
+/// The token type a common-grams bigram carries, Lucene's
+/// `CommonGramsFilter.GRAM_TYPE`.
+pub const GRAM_TYPE: &str = "gram";
+
 /// Emits bigrams around common words, keeping the original tokens.
 ///
-/// Lucene's `CommonGramsFilter`. A bigram `"common next"` is produced whenever
-/// the token before it is a common word. The bigram sits at the common word's
-/// position spanning two positions, and its offsets span both words.
+/// Lucene's `CommonGramsFilter`: a bigram `"common_next"` is produced whenever
+/// either side of the pair is a common word. The bigram is emitted between the
+/// two unigrams with a position increment of zero, so it sits at the previous
+/// token's position spanning two positions, and its offsets span both words.
+/// Lucene joins the words with `_`.
 #[derive(Clone, Debug, Default)]
 pub struct CommonGramsFilter {
     words: BTreeSet<String>,
@@ -760,34 +766,101 @@ impl CommonGramsFilter {
 impl TokenFilter for CommonGramsFilter {
     fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
         let mut result = Vec::new();
+        let mut previous_was_common = false;
         for (index, token) in tokens.iter().enumerate() {
-            if self.output_unigrams {
-                result.push(token.clone());
-            }
-            if index == 0 {
-                continue;
-            }
-            let previous = &tokens[index - 1];
-            if self.words.contains(&previous.term) {
+            // A bigram is overlaid on the previous token whenever either side of
+            // the pair is a common word, and it comes between the two unigrams
+            // with a position increment of zero, so it sits at the previous
+            // token's position.
+            if index > 0 && (previous_was_common || self.is_common(&token.term)) {
+                let previous = &tokens[index - 1];
                 result.push(Token {
-                    term: format!("{} {}", previous.term, token.term),
-                    // Lucene emits the gram at the common word's position with
-                    // an increment of 0, so it spans from the previous token.
+                    term: format!("{}_{}", previous.term, token.term),
                     position: previous.position,
                     start_offset: previous.start_offset,
                     end_offset: token.end_offset,
                     // The bigram spans the previous and current positions.
                     position_length: 2,
-                    token_type: "gram".to_string(),
+                    token_type: GRAM_TYPE.to_string(),
                     ..Token::default()
                 });
             }
+            if self.output_unigrams {
+                result.push(token.clone());
+            }
+            previous_was_common = self.is_common(&token.term);
         }
         result
     }
 
     fn clone_box(&self) -> Box<dyn TokenFilter> {
         Box::new(self.clone())
+    }
+}
+
+/// Rewrites a [`CommonGramsFilter`]'s output for querying, Lucene's
+/// `CommonGramsQueryFilter`.
+///
+/// Indexing keeps both the unigrams and the bigrams so a query can match either
+/// form; a *query* only needs one token per position, so this keeps the bigram
+/// and drops the unigrams it contains. A unigram is kept only where no bigram
+/// covers it, and a trailing unigram is dropped when the token before it was a
+/// bigram.
+///
+/// Input `"the", "the_fox", "fox"` becomes just `"the_fox"`; input
+/// `"the", "the_quick", "quick", "brown"` becomes
+/// `"the_quick", "quick", "brown"`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommonGramsQueryFilter;
+
+impl CommonGramsQueryFilter {
+    /// Creates a common-grams query filter.
+    pub const fn new() -> Self {
+        CommonGramsQueryFilter
+    }
+}
+
+/// Whether `token` is a common-grams bigram.
+fn is_gram(token: &Token) -> bool {
+    token.token_type == GRAM_TYPE
+}
+
+impl TokenFilter for CommonGramsQueryFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut result: Vec<Token> = Vec::new();
+        let mut pending: Option<&Token> = None;
+        // Whether the last token this filter emitted was a bigram; a trailing
+        // unigram is dropped when it was.
+        let mut last_emitted_was_gram = false;
+
+        for token in &tokens {
+            if let Some(previous) = pending
+                && !is_gram(token)
+            {
+                last_emitted_was_gram = is_gram(previous);
+                result.push(previous.clone());
+            }
+            pending = Some(token);
+        }
+
+        if let Some(previous) = pending
+            && !last_emitted_was_gram
+        {
+            result.push(previous.clone());
+        }
+
+        // Every emitted token advances the position by one, Lucene's
+        // `posIncAttribute.setPositionIncrement(1)` for the bigrams and the
+        // tokenizer's own increment for the surviving unigrams.
+        for (position, token) in result.iter_mut().enumerate() {
+            token.position = position as i32;
+            token.position_length = 1;
+        }
+        result
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
     }
 }
 
@@ -3521,10 +3594,10 @@ mod tests {
     fn common_grams_bigram_sits_at_the_common_word() {
         let tokens =
             CommonGramsFilter::new(["the"]).filter(vec![token("the", 0), token("quick", 1)]);
-        let bigram = tokens
-            .iter()
-            .find(|token| token.term == "the quick")
-            .expect("bigram present");
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        // The bigram comes between the two unigrams.
+        assert_eq!(terms, ["the", "the_quick", "quick"]);
+        let bigram = &tokens[1];
         assert_eq!(bigram.position, 0);
         assert_eq!(bigram.position_length, 2);
         assert_eq!(bigram.token_type, "gram");
@@ -3620,17 +3693,110 @@ mod tests {
         assert_eq!(tokens[1].term, "b");
     }
 
+    /// Runs a chain of `words` common words over `input`, returning the terms
+    /// the indexing filter emits (`token.term` at each position).
+    fn common_grams(words: &[&str], input: &[&str]) -> Vec<String> {
+        CommonGramsFilter::new(words.iter().copied())
+            .filter(
+                input
+                    .iter()
+                    .enumerate()
+                    .map(|(position, term)| token(term, position as i32))
+                    .collect(),
+            )
+            .into_iter()
+            .map(|token| token.term)
+            .collect()
+    }
+
     #[test]
     fn common_grams_filter_emits_bigrams_around_common_words() {
-        let filter = CommonGramsFilter::new(["the", "and"]);
+        let filter = CommonGramsFilter::new(["the", "of"]);
+        // "s n n": the bigram sits between the two unigrams, at the common
+        // word's position and spanning two positions.
         let tokens = filter.filter(vec![token("the", 0), token("quick", 1), token("fox", 2)]);
         let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
-        assert_eq!(terms, ["the", "quick", "the quick", "fox"]);
-        // The bigram sits at the common word's position, spanning two positions.
-        assert_eq!(tokens[2].position, 0);
-        assert_eq!(tokens[2].position_length, 2);
+        assert_eq!(terms, ["the", "the_quick", "quick", "fox"]);
+        assert_eq!(tokens[1].position, 0);
+        assert_eq!(tokens[1].position_length, 2);
+        assert_eq!(tokens[1].token_type, GRAM_TYPE);
         assert!(filter.is_common("the"));
         assert!(!filter.is_common("quick"));
+
+        // Either side may be the common word, so a non-common word before a
+        // common one still forms a bigram. Lucene's `"fox of the"`.
+        assert_eq!(
+            common_grams(&["the", "of"], &["fox", "of", "the"]),
+            ["fox", "fox_of", "of", "of_the", "the"]
+        );
+        // "of the" starts with the common word, so only the trailing bigram.
+        assert_eq!(
+            common_grams(&["the", "of"], &["of", "the"]),
+            ["of", "of_the", "the"]
+        );
+        // Nothing common: every unigram, no bigram.
+        assert_eq!(
+            common_grams(&["the"], &["quick", "brown"]),
+            ["quick", "brown"]
+        );
+        // Three common words -> both facing bigrams.
+        assert_eq!(
+            common_grams(&["of", "the"], &["of", "the", "of"]),
+            ["of", "of_the", "the", "the_of", "of"]
+        );
+    }
+
+    /// Posts `input` through both common-grams filters, returning the query
+    /// filter's terms. Lucene's `TestCommonGramsFilter` helper.
+    fn common_grams_query(words: &[&str], input: &[&str]) -> Vec<String> {
+        let grams = CommonGramsFilter::new(words.iter().copied()).filter(
+            input
+                .iter()
+                .enumerate()
+                .map(|(position, term)| token(term, position as i32))
+                .collect(),
+        );
+        CommonGramsQueryFilter::new()
+            .filter(grams)
+            .into_iter()
+            .map(|token| token.term)
+            .collect()
+    }
+
+    #[test]
+    fn common_grams_query_filter_keeps_one_token_per_position() {
+        // s n n: the unigram inside the bigram goes, the rest stay.
+        assert_eq!(
+            common_grams_query(&["the"], &["the", "quick", "brown"]),
+            ["the_quick", "quick", "brown"]
+        );
+        // n s n: the common word between the two bigrams goes, but Lucene
+        // still drops the trailing unigram (its `previousType` is the bigram).
+        assert_eq!(
+            common_grams_query(&["the"], &["quick", "the", "brown"]),
+            ["quick_the", "the_brown"]
+        );
+        // s n s: both surviving tokens are bigrams.
+        assert_eq!(
+            common_grams_query(&["the"], &["the", "quick", "the"]),
+            ["the_quick", "quick_the"]
+        );
+        // s s n / n s s.
+        assert_eq!(
+            common_grams_query(&["of", "the"], &["of", "the", "fox"]),
+            ["of_the", "the_fox"]
+        );
+        assert_eq!(
+            common_grams_query(&["of", "the"], &["fox", "of", "the"]),
+            ["fox_of", "of_the"]
+        );
+        // A word with no common neighbour is left alone.
+        assert_eq!(
+            common_grams_query(&["the"], &["quick", "brown"]),
+            ["quick", "brown"]
+        );
+        // A lone token survives.
+        assert_eq!(common_grams_query(&["the"], &["the"]), ["the"]);
     }
 
     #[test]
