@@ -14,8 +14,8 @@ pub mod token_filter;
 pub mod tokenizer;
 pub mod word_delimiter;
 pub use analyzer::{
-    Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper,
-    SimpleAnalyzer, StopAnalyzer, TokenizerAnalyzer, WhitespaceAnalyzer,
+    Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, LimitTokenCountAnalyzer,
+    PerFieldAnalyzerWrapper, SimpleAnalyzer, StopAnalyzer, TokenizerAnalyzer, WhitespaceAnalyzer,
 };
 pub use char_filter::{
     CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter,
@@ -34,18 +34,19 @@ pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
     ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, CapitalizationFilter, ClassicFilter,
-    CodepointCountFilter, CommonGramsFilter, DecimalDigitFilter, DelimitedPayloadTokenFilter,
-    EdgeNGramTokenFilter, ElisionFilter, EnglishPossessiveFilter, FingerprintFilter,
-    GermanNormalizationFilter, GreekLowerCaseFilter, HyphenatedWordsFilter, IrishLowerCaseFilter,
-    KeepWordFilter, KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter,
-    LimitTokenOffsetFilter, LimitTokenPositionFilter, LowerCaseFilter, NGramTokenFilter,
-    NumericPayloadTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter, PayloadEncoder,
-    PorterStemFilter, RemoveDuplicatesTokenFilter, ReverseStringFilter, ScandinavianFoldingFilter,
-    ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
-    StemmerOverrideFilter, StemmerOverrideFilterBuilder, StemmerOverrideMap, StopFilter,
-    SynonymFilter, TokenFilter, TokenOffsetPayloadTokenFilter, TrimFilter, TruncateTokenFilter,
-    TypeAsPayloadTokenFilter, TypeAsSynonymFilter, TypeTokenFilter, UniqueTokenFilter,
-    UpperCaseFilter,
+    CodepointCountFilter, CommonGramsFilter, ConditionalTokenFilter, DecimalDigitFilter,
+    DelimitedPayloadTokenFilter, DropIfFlaggedFilter, EdgeNGramTokenFilter, ElisionFilter,
+    EnglishPossessiveFilter, FingerprintFilter, Foldings, GermanNormalizationFilter,
+    GreekLowerCaseFilter, HyphenatedWordsFilter, IrishLowerCaseFilter, KeepWordFilter,
+    KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter, LimitTokenOffsetFilter,
+    LimitTokenPositionFilter, LowerCaseFilter, NGramTokenFilter, NumericPayloadTokenFilter,
+    PatternKeywordMarkerFilter, PatternReplaceFilter, PayloadEncoder, PorterStemFilter,
+    ProtectedTermFilter, RemoveDuplicatesTokenFilter, ReverseStringFilter,
+    ScandinavianFoldingFilter, ScandinavianNormalizationFilter, ScandinavianNormalizer,
+    SetKeywordMarkerFilter, ShingleFilter, SnowballFilter, StemmerOverrideFilter,
+    StemmerOverrideFilterBuilder, StemmerOverrideMap, StopFilter, SynonymFilter, TokenFilter,
+    TokenOffsetPayloadTokenFilter, TrimFilter, TruncateTokenFilter, TypeAsPayloadTokenFilter,
+    TypeAsSynonymFilter, TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
 };
 pub use token_filter::{
     decode_float_payload, decode_int_payload, encode_float_payload, encode_int_payload,

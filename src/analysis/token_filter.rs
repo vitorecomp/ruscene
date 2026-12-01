@@ -1719,6 +1719,135 @@ impl TokenFilter for ScandinavianFoldingFilter {
     }
 }
 
+/// A folding rule [`ScandinavianNormalizer`] can apply to a doubled spelling.
+///
+/// Lucene's `ScandinavianNormalizer.Foldings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Foldings {
+    /// `aa` or `aA`/`Aa`/`AA` folds to a ring (`å`/`Å`).
+    Aa,
+    /// `ao` (any case) folds to a ring (`å`/`Å`).
+    Ao,
+    /// `ae` (any case) folds to an ash (`æ`/`Æ`).
+    Ae,
+    /// `oe` (any case) folds to an o-slash (`ø`/`Ø`).
+    Oe,
+    /// `oo` (any case) folds to an o-slash (`ø`/`Ø`).
+    Oo,
+}
+
+impl Foldings {
+    /// Every folding, Lucene's `ALL_FOLDINGS`.
+    pub const ALL: [Foldings; 5] = [
+        Foldings::Aa,
+        Foldings::Ao,
+        Foldings::Ae,
+        Foldings::Oe,
+        Foldings::Oo,
+    ];
+}
+
+/// Folds interchangeable Scandinavian spellings in a token term.
+///
+/// Lucene's `ScandinavianNormalizer`. The `ä`/`ö` variants collapse to their
+/// Norwegian/Danish counterparts unconditionally, and the doubled spellings
+/// (`aa`, `ao`, `ae`, `oe`, `oo`) collapse according to the enabled
+/// [`Foldings`], preserving case. [`ScandinavianNormalizationFilter`] uses every
+/// folding.
+#[derive(Clone, Debug)]
+pub struct ScandinavianNormalizer {
+    foldings: BTreeSet<Foldings>,
+}
+
+impl Default for ScandinavianNormalizer {
+    fn default() -> Self {
+        ScandinavianNormalizer::new(Foldings::ALL)
+    }
+}
+
+impl ScandinavianNormalizer {
+    /// Creates a normalizer applying the given `foldings`.
+    pub fn new(foldings: impl IntoIterator<Item = Foldings>) -> Self {
+        ScandinavianNormalizer {
+            foldings: foldings.into_iter().collect(),
+        }
+    }
+
+    /// The enabled foldings, in order.
+    pub fn foldings(&self) -> Vec<Foldings> {
+        self.foldings.iter().copied().collect()
+    }
+
+    /// Whether `folding` is enabled.
+    pub fn folds(&self, folding: Foldings) -> bool {
+        self.foldings.contains(&folding)
+    }
+
+    /// Folds `term`, returning the normalized string.
+    ///
+    /// A convenience over [`process`](Self::process) for callers that hold a
+    /// term rather than a character buffer.
+    pub fn process_str(&self, term: &str) -> String {
+        let mut chars: Vec<char> = term.chars().collect();
+        self.process(&mut chars);
+        chars.into_iter().collect()
+    }
+
+    /// Folds `chars` in place, Lucene's `processToken`.
+    ///
+    /// A doubled spelling consumes its second character and is replaced by the
+    /// matching one-character form, so the caller must pass an owned buffer that
+    /// may shrink.
+    pub fn process(&self, chars: &mut Vec<char>) {
+        let mut index = 0;
+        while index < chars.len() {
+            let current = chars[index];
+            if current == 'ä' {
+                chars[index] = 'æ';
+            } else if current == 'Ä' {
+                chars[index] = 'Æ';
+            } else if current == 'ö' {
+                chars[index] = 'ø';
+            } else if current == 'Ö' {
+                chars[index] = 'Ø';
+            } else if index + 1 < chars.len() {
+                let next = chars[index + 1];
+                // `aa`/`ao` fold to a ring, `ae` to an ash, `oe`/`oo` to an
+                // o-slash; case is preserved.
+                let fold = match current {
+                    'a' | 'A'
+                        if (self.folds(Foldings::Aa) && matches!(next, 'a' | 'A'))
+                            || (self.folds(Foldings::Ao) && matches!(next, 'o' | 'O')) =>
+                    {
+                        Some(('å', 'Å'))
+                    }
+                    'a' | 'A' if self.folds(Foldings::Ae) && matches!(next, 'e' | 'E') => {
+                        Some(('æ', 'Æ'))
+                    }
+                    'o' | 'O'
+                        if (self.folds(Foldings::Oe) && matches!(next, 'e' | 'E'))
+                            || (self.folds(Foldings::Oo) && matches!(next, 'o' | 'O')) =>
+                    {
+                        Some(('ø', 'Ø'))
+                    }
+                    _ => None,
+                };
+                if let Some((lower, upper)) = fold {
+                    chars[index] = if current.is_ascii_uppercase() {
+                        upper
+                    } else {
+                        lower
+                    };
+                    chars.remove(index + 1);
+                    index += 1;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+    }
+}
+
 /// Normalizes interchangeable Scandinavian characters, Lucene's
 /// `ScandinavianNormalizationFilter`.
 ///
@@ -1740,42 +1869,10 @@ impl ScandinavianNormalizationFilter {
 
 impl TokenFilter for ScandinavianNormalizationFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        let normalizer = ScandinavianNormalizer::default();
         for token in &mut tokens {
             let mut chars: Vec<char> = token.term.chars().collect();
-            let mut index = 0;
-            while index < chars.len() {
-                let current = chars[index];
-                if current == 'ä' {
-                    chars[index] = 'æ';
-                } else if current == 'Ä' {
-                    chars[index] = 'Æ';
-                } else if current == 'ö' {
-                    chars[index] = 'ø';
-                } else if current == 'Ö' {
-                    chars[index] = 'Ø';
-                } else if index + 1 < chars.len() {
-                    let next = chars[index + 1];
-                    // `aa`/`ao` fold to a ring, `ae` to an ash, `oe`/`oo` to an
-                    // o-slash; case is preserved.
-                    let fold = match current {
-                        'a' | 'A' if matches!(next, 'a' | 'A' | 'o' | 'O') => Some(('å', 'Å')),
-                        'a' | 'A' if matches!(next, 'e' | 'E') => Some(('æ', 'Æ')),
-                        'o' | 'O' if matches!(next, 'e' | 'E' | 'o' | 'O') => Some(('ø', 'Ø')),
-                        _ => None,
-                    };
-                    if let Some((lower, upper)) = fold {
-                        chars[index] = if current.is_ascii_uppercase() {
-                            upper
-                        } else {
-                            lower
-                        };
-                        chars.remove(index + 1);
-                        index += 1;
-                        continue;
-                    }
-                }
-                index += 1;
-            }
+            normalizer.process(&mut chars);
             token.term = chars.into_iter().collect();
         }
         tokens
@@ -2662,6 +2759,156 @@ impl TokenFilter for TypeAsSynonymFilter {
     }
 }
 
+/// Runs a wrapped [`TokenFilter`] only over selected runs of tokens.
+///
+/// Lucene's `ConditionalTokenFilter`. The stream is walked left to right; each
+/// maximal run of tokens for which [`should_filter`](Self::should_filter) holds
+/// is passed through `filter`, and every other token is emitted untouched. This
+/// is how Lucene's streaming delegate behaves: the wrapped filter sees only the
+/// tokens it is meant to touch, with their original neighbours preserved within
+/// the run, and the run's output is spliced back into the stream in place.
+pub struct ConditionalTokenFilter {
+    wrapped: Box<dyn TokenFilter>,
+    should_filter: std::sync::Arc<dyn Fn(&Token) -> bool + Send + Sync>,
+}
+
+impl ConditionalTokenFilter {
+    /// Creates a filter that applies `wrapped` to the tokens `should_filter`
+    /// admits.
+    pub fn new(
+        wrapped: Box<dyn TokenFilter>,
+        should_filter: impl Fn(&Token) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        ConditionalTokenFilter {
+            wrapped,
+            should_filter: std::sync::Arc::new(should_filter),
+        }
+    }
+}
+
+impl fmt::Debug for ConditionalTokenFilter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConditionalTokenFilter")
+            .field("wrapped", &self.wrapped)
+            .finish()
+    }
+}
+
+impl TokenFilter for ConditionalTokenFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut run = Vec::new();
+        for token in tokens {
+            if (self.should_filter)(&token) {
+                run.push(token);
+                continue;
+            }
+            flush_run(&mut out, &mut run, &*self.wrapped);
+            out.push(token);
+        }
+        flush_run(&mut out, &mut run, &*self.wrapped);
+        out
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(ConditionalTokenFilter {
+            wrapped: self.wrapped.clone(),
+            // Sharing the predicate keeps the clone's behaviour identical.
+            should_filter: std::sync::Arc::clone(&self.should_filter),
+        })
+    }
+}
+
+/// Applies the wrapped filter to a buffered run and appends its output.
+fn flush_run(out: &mut Vec<Token>, run: &mut Vec<Token>, wrapped: &dyn TokenFilter) {
+    if run.is_empty() {
+        return;
+    }
+    out.extend(wrapped.filter(std::mem::take(run)));
+}
+
+/// Applies a wrapped filter to every token except a protected set.
+///
+/// Lucene's `ProtectedTermFilter`, a [`ConditionalTokenFilter`] whose predicate
+/// admits tokens that are *not* protected terms. Protected terms — dictionary
+/// words, for instance — pass through unmodified while everything else is
+/// filtered.
+#[derive(Clone, Debug)]
+pub struct ProtectedTermFilter {
+    protected: BTreeSet<String>,
+    wrapped: Box<dyn TokenFilter>,
+}
+
+impl ProtectedTermFilter {
+    /// Creates a filter applying `wrapped` only to unprotected tokens.
+    pub fn new<I, S>(protected: I, wrapped: Box<dyn TokenFilter>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        ProtectedTermFilter {
+            protected: protected.into_iter().map(Into::into).collect(),
+            wrapped,
+        }
+    }
+
+    /// The protected terms, in sorted order.
+    pub fn protected(&self) -> Vec<&str> {
+        self.protected.iter().map(String::as_str).collect()
+    }
+}
+
+impl TokenFilter for ProtectedTermFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut run = Vec::new();
+        for token in tokens {
+            // Runs are built by hand rather than through `ConditionalTokenFilter`
+            // so the predicate borrows `self.protected` without boxing.
+            if self.protected.contains(&token.term) {
+                flush_run(&mut out, &mut run, &*self.wrapped);
+                out.push(token);
+            } else {
+                run.push(token);
+            }
+        }
+        flush_run(&mut out, &mut run, &*self.wrapped);
+        out
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Drops tokens carrying a flag.
+///
+/// Lucene's `DropIfFlaggedFilter`, which removes a token when all bits of a
+/// `dropFlags` mask are set on its `FlagsAttribute`. This port keeps a single
+/// boolean flag, [`Token::keyword`], so the filter drops the keyword-flagged
+/// tokens that a marker such as [`SetKeywordMarkerFilter`] or
+/// [`KeywordRepeatFilter`] produced.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DropIfFlaggedFilter;
+
+impl DropIfFlaggedFilter {
+    /// Creates a filter dropping keyword-flagged tokens.
+    pub const fn new() -> Self {
+        DropIfFlaggedFilter
+    }
+}
+
+impl TokenFilter for DropIfFlaggedFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        tokens.into_iter().filter(|token| !token.keyword).collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2674,6 +2921,97 @@ mod tests {
             end_offset: 0,
             ..Token::default()
         }
+    }
+
+    /// The recorded terms of a token vector, for terser assertions.
+    fn terms(tokens: &[Token]) -> Vec<&str> {
+        tokens.iter().map(|token| token.term.as_str()).collect()
+    }
+
+    #[test]
+    fn conditional_filter_applies_the_wrapped_filter_per_run() {
+        // Every run is truncated to its first token, so the runs on either side
+        // of "STOP" are handled independently and "STOP" is spliced back in
+        // place.
+        let filter = ConditionalTokenFilter::new(
+            Box::new(LimitTokenCountFilter::new(1)),
+            |token: &Token| token.term != "STOP",
+        );
+        let input = vec![
+            token("a", 0),
+            token("b", 1),
+            token("STOP", 2),
+            token("c", 3),
+            token("d", 4),
+        ];
+        assert_eq!(terms(&filter.filter(input)), ["a", "STOP", "c"]);
+
+        // A run at the very end is flushed too.
+        let trailing = vec![token("x", 0), token("y", 1)];
+        assert_eq!(terms(&filter.filter(trailing)), ["x"]);
+
+        // Cloning shares the predicate and the wrapped filter.
+        let clone = filter.clone_box();
+        assert_eq!(
+            terms(&clone.filter(vec![token("p", 0), token("q", 1)])),
+            ["p"]
+        );
+
+        // The predicate is never consulted for an empty stream.
+        assert!(filter.filter(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn protected_term_filter_leaves_protected_terms_alone() {
+        let filter = ProtectedTermFilter::new(["abcdef"], Box::new(TruncateTokenFilter::new(3)));
+        let input = vec![token("abcdef", 0), token("ghijkl", 1), token("mn", 2)];
+        // The protected term keeps its length; the others are truncated, and
+        // "mn" is untouched because it is already short.
+        assert_eq!(terms(&filter.filter(input)), ["abcdef", "ghi", "mn"]);
+        assert_eq!(filter.protected(), ["abcdef"]);
+
+        let clone = filter.clone_box();
+        assert_eq!(terms(&clone.filter(vec![token("ghijkl", 0)])), ["ghi"]);
+    }
+
+    #[test]
+    fn drop_if_flagged_filter_removes_keyword_tokens() {
+        let mut keyword = token("running", 0);
+        keyword.keyword = true;
+        let kept = DropIfFlaggedFilter::new().filter(vec![keyword, token("dogs", 1)]);
+        assert_eq!(terms(&kept), ["dogs"]);
+        assert!(DropIfFlaggedFilter::new().filter(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn scandinavian_normalizer_foldings_are_configurable() {
+        // Every folding maps the doubled spellings and the Swedish variants.
+        let all = ScandinavianNormalizer::default();
+        assert_eq!(all.foldings().len(), 5);
+        for (input, expected) in [
+            ("aa", "å"),
+            ("AA", "Å"),
+            ("ao", "å"),
+            ("ae", "æ"),
+            ("oe", "ø"),
+            ("oo", "ø"),
+            ("blåbærsyltetøj", "blåbærsyltetøj"),
+            ("träffa", "træffa"),
+            ("tröja", "trøja"),
+            ("Träffa", "Træffa"),
+        ] {
+            assert_eq!(all.process_str(input), expected, "all foldings of {input}");
+        }
+
+        // A subset only applies the foldings it was given; the Swedish variants
+        // still collapse unconditionally.
+        let ae_only = ScandinavianNormalizer::new([Foldings::Ae]);
+        assert_eq!(ae_only.foldings(), [Foldings::Ae]);
+        assert!(ae_only.folds(Foldings::Ae));
+        assert!(!ae_only.folds(Foldings::Aa));
+        assert_eq!(ae_only.process_str("aa"), "aa");
+        assert_eq!(ae_only.process_str("ae"), "æ");
+        assert_eq!(ae_only.process_str("ä"), "æ");
     }
 
     #[test]

@@ -280,6 +280,78 @@ impl Analyzer for SimpleAnalyzer {
     }
 }
 
+/// Truncates a delegate analyzer's output to a maximum number of tokens.
+///
+/// Lucene's `LimitTokenCountAnalyzer`. It wraps another [`Analyzer`] and keeps
+/// only the first `max_token_count` tokens, which is the analyzer-level
+/// counterpart of [`LimitTokenCountFilter`](super::token_filter::LimitTokenCountFilter).
+///
+/// Lucene's `consumeAllTokens` flag decides whether the wrapped stream is
+/// drained after enough tokens are seen; the eager model already produced every
+/// token, so it changes nothing here and is kept only for parity and for
+/// [`consumes_all_tokens`](Self::consumes_all_tokens).
+#[derive(Debug)]
+pub struct LimitTokenCountAnalyzer {
+    delegate: Box<dyn Analyzer>,
+    max_token_count: usize,
+    consume_all_tokens: bool,
+}
+
+impl LimitTokenCountAnalyzer {
+    /// Wraps `delegate`, keeping at most `max_token_count` tokens.
+    pub fn new(delegate: Box<dyn Analyzer>, max_token_count: usize) -> Self {
+        LimitTokenCountAnalyzer {
+            delegate,
+            max_token_count,
+            consume_all_tokens: false,
+        }
+    }
+
+    /// Wraps `delegate` with an explicit `consume_all_tokens` flag.
+    pub fn with_consume_all_tokens(
+        delegate: Box<dyn Analyzer>,
+        max_token_count: usize,
+        consume_all_tokens: bool,
+    ) -> Self {
+        LimitTokenCountAnalyzer {
+            delegate,
+            max_token_count,
+            consume_all_tokens,
+        }
+    }
+
+    /// The wrapped analyzer.
+    pub fn delegate(&self) -> &dyn Analyzer {
+        self.delegate.as_ref()
+    }
+
+    /// The maximum number of tokens kept.
+    pub fn max_token_count(&self) -> usize {
+        self.max_token_count
+    }
+
+    /// Whether the wrapped stream is drained after the limit is reached.
+    pub fn consumes_all_tokens(&self) -> bool {
+        self.consume_all_tokens
+    }
+}
+
+impl Analyzer for LimitTokenCountAnalyzer {
+    fn analyze(&self, field: &str, text: &str) -> Vec<Token> {
+        let mut tokens = self.delegate.analyze(field, text);
+        tokens.truncate(self.max_token_count);
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(LimitTokenCountAnalyzer {
+            delegate: self.delegate.clone(),
+            max_token_count: self.max_token_count,
+            consume_all_tokens: self.consume_all_tokens,
+        })
+    }
+}
+
 /// [`SimpleAnalyzer`] with stop words removed.
 ///
 /// Lucene's `StopAnalyzer`.
@@ -451,6 +523,40 @@ mod tests {
         assert_eq!(
             analyzer.terms("body", "The running dogs are jumping"),
             ["run", "dog", "jump"]
+        );
+    }
+
+    #[test]
+    fn limit_token_count_analyzer_truncates_its_delegate() {
+        let analyzer = LimitTokenCountAnalyzer::new(Box::new(StandardAnalyzer::new()), 2);
+        assert_eq!(
+            analyzer.terms("body", "The Quick Brown Fox"),
+            ["the", "quick"]
+        );
+        assert_eq!(analyzer.max_token_count(), 2);
+        assert!(!analyzer.consumes_all_tokens());
+        assert!(analyzer.delegate().analyze("body", "Fox").len() == 1);
+
+        // A longer limit keeps everything; a zero limit keeps nothing.
+        let three = LimitTokenCountAnalyzer::new(Box::new(StandardAnalyzer::new()), 3);
+        assert_eq!(
+            three.terms("body", "The Quick Brown Fox"),
+            ["the", "quick", "brown"]
+        );
+        let none = LimitTokenCountAnalyzer::with_consume_all_tokens(
+            Box::new(StandardAnalyzer::new()),
+            0,
+            true,
+        );
+        assert!(none.terms("body", "The Quick Brown Fox").is_empty());
+        assert!(none.consumes_all_tokens());
+
+        // Boxed analyzers clone their delegate and settings.
+        let boxed: Box<dyn Analyzer> = Box::new(three);
+        let copy = boxed.clone();
+        assert_eq!(
+            copy.terms("body", "The Quick Brown Fox"),
+            ["the", "quick", "brown"]
         );
     }
 }
