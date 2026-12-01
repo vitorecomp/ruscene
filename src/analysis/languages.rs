@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 
 use super::analyzer::Analyzer;
+use super::bulgarian::BulgarianStemFilter;
 use super::czech::CzechStemFilter;
 use super::indic::IndicNormalizationFilter;
 use super::indonesian::IndonesianStemFilter;
@@ -48,6 +49,8 @@ const CZECH_STOPWORDS: &str = include_str!("stopwords/cz.txt");
 const LATVIAN_STOPWORDS: &str = include_str!("stopwords/lv.txt");
 /// The Indonesian default stop word list.
 const INDONESIAN_STOPWORDS: &str = include_str!("stopwords/id.txt");
+/// The Bulgarian default stop word list.
+const BULGARIAN_STOPWORDS: &str = include_str!("stopwords/bg.txt");
 
 /// Parses a stop word list, Lucene's `WordlistLoader.getWordSet`.
 ///
@@ -208,6 +211,11 @@ pub fn latvian_stopwords() -> Vec<String> {
 /// The default Indonesian stop words.
 pub fn indonesian_stopwords() -> Vec<String> {
     parse_wordlist(INDONESIAN_STOPWORDS)
+}
+
+/// The default Bulgarian stop words.
+pub fn bulgarian_stopwords() -> Vec<String> {
+    parse_wordlist(BULGARIAN_STOPWORDS)
 }
 
 /// The Arabic analyzer, Lucene's `ArabicAnalyzer`.
@@ -829,6 +837,68 @@ impl Analyzer for IndonesianAnalyzer {
     }
 }
 
+/// The Bulgarian analyzer, Lucene's `BulgarianAnalyzer`.
+///
+/// A standard tokenizer, lowercasing, the default stop words, an optional stem
+/// exclusion marker and the light [`BulgarianStemFilter`]; there is no
+/// decimal-digit folding.
+#[derive(Clone, Debug)]
+pub struct BulgarianAnalyzer {
+    state: LanguageState,
+}
+
+impl Default for BulgarianAnalyzer {
+    fn default() -> Self {
+        BulgarianAnalyzer::new()
+    }
+}
+
+impl BulgarianAnalyzer {
+    /// Creates an analyzer using the default Bulgarian stop words.
+    pub fn new() -> Self {
+        BulgarianAnalyzer {
+            state: LanguageState::new(BULGARIAN_STOPWORDS),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords`.
+    pub fn with_stopwords<I, S>(stopwords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        BulgarianAnalyzer {
+            state: LanguageState::with_stopwords(stopwords),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords` and sparing `exclusions` from
+    /// stemming.
+    pub fn with_stopwords_and_exclusions<I, S, J, T>(stopwords: I, exclusions: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        J: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        BulgarianAnalyzer {
+            state: LanguageState::with_stopwords_and_exclusions(stopwords, exclusions),
+        }
+    }
+}
+
+impl Analyzer for BulgarianAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let tokens = self.state.plain_prelude(text);
+        let tokens = self.state.stop_filter(tokens);
+        BulgarianStemFilter::new().filter(tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,5 +1080,22 @@ mod tests {
             ["berlari"],
         );
         assert_eq!(terms(&analyzer, "berlari buku"), ["berlari", "buku"]);
+    }
+
+    #[test]
+    fn bulgarian_analyzer_stops_and_stems() {
+        assert!(bulgarian_stopwords().iter().any(|word| word == "и"));
+
+        let analyzer = BulgarianAnalyzer::new();
+        assert_eq!(terms(&analyzer, "градовете морето"), ["град", "мор"]);
+        // `и` is a default stop word.
+        assert_eq!(terms(&analyzer, "и градовете"), ["град"]);
+
+        // An excluded term is marked before the stemmer, so it survives whole.
+        let analyzer = BulgarianAnalyzer::with_stopwords_and_exclusions(
+            std::iter::empty::<String>(),
+            ["градовете"],
+        );
+        assert_eq!(terms(&analyzer, "градовете морето"), ["градовете", "мор"]);
     }
 }
