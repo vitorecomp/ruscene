@@ -112,15 +112,15 @@ pub fn new_box_query(
         let mut builder = BooleanQuery::new();
         builder.add(
             Occur::Should,
-            Box::new(PointRangeQuery::new(field.clone(), left_open, upper)),
+            Box::new(PointRangeQuery::new(field.clone(), 2, left_open, upper)),
         );
         builder.add(
             Occur::Should,
-            Box::new(PointRangeQuery::new(field, lower, right_open)),
+            Box::new(PointRangeQuery::new(field, 2, lower, right_open)),
         );
         Ok(Box::new(ConstantScoreQuery::new(Box::new(builder))))
     } else {
-        Ok(Box::new(PointRangeQuery::new(field, lower, upper)))
+        Ok(Box::new(PointRangeQuery::new(field, 2, lower, upper)))
     }
 }
 

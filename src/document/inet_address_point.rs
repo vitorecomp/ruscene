@@ -182,6 +182,7 @@ pub fn new_range_query(
 ) -> Box<dyn Query> {
     Box::new(PointRangeQuery::new(
         field,
+        1,
         encode(lower_value).to_vec(),
         encode(upper_value).to_vec(),
     ))
@@ -264,7 +265,7 @@ mod tests {
         let upper = encode(ip("1.2.3.255"));
         assert_eq!(
             new_range_query("address", ip("1.2.3.0"), ip("1.2.3.255")).describe(),
-            PointRangeQuery::new("address", lower.to_vec(), upper.to_vec()).describe()
+            PointRangeQuery::new("address", 1, lower.to_vec(), upper.to_vec()).describe()
         );
 
         assert!(new_prefix_query("address", ip("1.2.3.4"), 33).is_err());

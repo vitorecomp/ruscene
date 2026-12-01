@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
 use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
@@ -1887,11 +1887,14 @@ impl Query for DoublePointRangeQuery {
 /// `num_dims * bytes_per_dim` value; the bounds are compared dimension by
 /// dimension, bytewise. Every match scores a constant `1.0`.
 ///
-/// The box is answered through the BKD tree, so a field whose width does not
-/// match the bounds matches nothing.
+/// The box is answered through the BKD tree. Querying a points field whose
+/// dimension count differs from the query's is an error, Lucene's
+/// `numIndexDimensions` check; querying a field that does not exist matches
+/// nothing.
 #[derive(Clone, Debug)]
 pub struct PointRangeQuery {
     field: String,
+    num_dims: usize,
     min: Vec<u8>,
     max: Vec<u8>,
 }
@@ -1901,10 +1904,11 @@ impl PointRangeQuery {
     /// `PointRangeQuery(String, byte[], byte[], int)`.
     ///
     /// Both bounds must be the field's full `num_dims * bytes_per_dim` packed
-    /// value; a bound of any other length never matches.
-    pub fn new(field: impl Into<String>, min: Vec<u8>, max: Vec<u8>) -> Self {
+    /// value.
+    pub fn new(field: impl Into<String>, num_dims: usize, min: Vec<u8>, max: Vec<u8>) -> Self {
         PointRangeQuery {
             field: field.into(),
+            num_dims,
             min,
             max,
         }
@@ -1913,6 +1917,11 @@ impl PointRangeQuery {
     /// The field being matched.
     pub fn field(&self) -> &str {
         &self.field
+    }
+
+    /// The number of dimensions the packed bounds carry.
+    pub fn num_dims(&self) -> usize {
+        self.num_dims
     }
 
     /// The inclusive lower bound.
@@ -1932,6 +1941,13 @@ impl Query for PointRangeQuery {
         let Some(config) = reader.points_config(&self.field) else {
             return Ok(Vec::new());
         };
+        if config.num_dims != self.num_dims {
+            return Err(Error::illegal_argument(format!(
+                "field=\"{}\" was indexed with numIndexDimensions={} but this query has \
+                 numDims={}",
+                self.field, config.num_dims, self.num_dims
+            )));
+        }
         let width = config.bytes_per_point();
         if width == 0 || self.min.len() != width || self.max.len() != width {
             return Ok(Vec::new());
