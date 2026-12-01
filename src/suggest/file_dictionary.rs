@@ -18,6 +18,8 @@ use std::io::BufRead;
 
 use crate::error::{Error, Result};
 
+pub use crate::search::spell::Dictionary;
+
 use super::input::{InputEntry, InputIterator};
 
 /// The default field separator, a tab, Lucene's `DEFAULT_FIELD_DELIMITER`.
@@ -168,13 +170,6 @@ impl InputIterator for FileDictionary {
     fn has_contexts(&self) -> bool {
         false
     }
-}
-
-/// A dictionary of terms for a suggester or spell checker, Lucene's
-/// `spell.Dictionary`.
-pub trait Dictionary {
-    /// An iterator over the dictionary's entries.
-    fn entry_iterator(&self) -> Box<dyn InputIterator>;
 }
 
 impl Dictionary for FileDictionary {

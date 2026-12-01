@@ -9,6 +9,20 @@
 //! `search.spell` string metrics — plain [`LevenshteinDistance`], the
 //! transposition-aware [`LuceneLevenshteinDistance`], the n-gram
 //! [`NGramDistance`] and the [`JaroWinklerDistance`] name-similarity measure.
+//!
+//! A [`Dictionary`] is where a checker's terms come from.
+//! [`PlainTextDictionary`] reads a word list, [`LuceneDictionary`] the terms of
+//! one index field and [`HighFrequencyDictionary`] only those frequent enough.
+
+pub mod dictionary;
+pub mod high_frequency_dictionary;
+pub mod lucene_dictionary;
+pub mod plain_text_dictionary;
+
+pub use dictionary::Dictionary;
+pub use high_frequency_dictionary::HighFrequencyDictionary;
+pub use lucene_dictionary::LuceneDictionary;
+pub use plain_text_dictionary::PlainTextDictionary;
 
 use std::fmt;
 
