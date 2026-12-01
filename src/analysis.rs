@@ -65,10 +65,12 @@ pub use languages::{
 };
 pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
-    EnglishMinimalStemFilter, EnglishMinimalStemmer, GermanLightStemFilter, GermanLightStemmer,
-    GermanMinimalStemFilter, GermanMinimalStemmer, PortugueseLightStemFilter,
-    PortugueseLightStemmer, RussianLightStemFilter, RussianLightStemmer, SpanishLightStemFilter,
-    SpanishLightStemmer, SwedishLightStemFilter, SwedishLightStemmer,
+    EnglishMinimalStemFilter, EnglishMinimalStemmer, FinnishLightStemFilter, FinnishLightStemmer,
+    FrenchLightStemFilter, FrenchLightStemmer, FrenchMinimalStemFilter, FrenchMinimalStemmer,
+    GermanLightStemFilter, GermanLightStemmer, GermanMinimalStemFilter, GermanMinimalStemmer,
+    HungarianLightStemFilter, HungarianLightStemmer, ItalianLightStemFilter, ItalianLightStemmer,
+    PortugueseLightStemFilter, PortugueseLightStemmer, RussianLightStemFilter, RussianLightStemmer,
+    SpanishLightStemFilter, SpanishLightStemmer, SwedishLightStemFilter, SwedishLightStemmer,
 };
 pub use normalization::{
     ArabicNormalizationFilter, ArabicNormalizer, BengaliNormalizationFilter, BengaliNormalizer,
@@ -77,7 +79,10 @@ pub use normalization::{
 };
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;
-pub use rslp::{GalicianStemFilter, GalicianStemmer, PortugueseStemFilter, PortugueseStemmer};
+pub use rslp::{
+    GalicianStemFilter, GalicianStemmer, PortugueseMinimalStemFilter, PortugueseMinimalStemmer,
+    PortugueseStemFilter, PortugueseStemmer,
+};
 pub use standard_analyzer::StandardAnalyzer;
 pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,

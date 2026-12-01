@@ -525,6 +525,64 @@ impl TokenFilter for PortugueseStemFilter {
     }
 }
 
+/// The minimal Portuguese stemmer, Lucene's
+/// `org.apache.lucene.analysis.pt.PortugueseMinimalStemmer`.
+///
+/// It is just the "Plural" step of the Portuguese RSLP description — the
+/// "RSLP-S" algorithm of Orengo et al. — with no accent folding.
+pub struct PortugueseMinimalStemmer;
+
+impl PortugueseMinimalStemmer {
+    /// The parsed `portuguese.rslp` steps, parsed once.
+    fn steps() -> &'static BTreeMap<String, Step> {
+        static STEPS: OnceLock<BTreeMap<String, Step>> = OnceLock::new();
+        STEPS.get_or_init(|| parse(PORTUGUESE).expect("the bundled Portuguese description parses"))
+    }
+
+    /// Stems `word` in place with the "Plural" step.
+    pub fn stem(word: &mut Vec<char>) {
+        let steps = Self::steps();
+        let step = steps
+            .get("Plural")
+            .expect("the Portuguese description declares the Plural step");
+        step.apply(word);
+    }
+
+    /// Stems `term`, returning the stemmed string.
+    pub fn stem_str(term: &str) -> String {
+        let mut chars: Vec<char> = term.chars().collect();
+        Self::stem(&mut chars);
+        chars.into_iter().collect()
+    }
+}
+
+/// Stems every token with [`PortugueseMinimalStemmer`], Lucene's
+/// `PortugueseMinimalStemFilter`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PortugueseMinimalStemFilter;
+
+impl PortugueseMinimalStemFilter {
+    /// Creates the filter.
+    pub const fn new() -> Self {
+        PortugueseMinimalStemFilter
+    }
+}
+
+impl TokenFilter for PortugueseMinimalStemFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if !token.keyword {
+                token.term = PortugueseMinimalStemmer::stem_str(&token.term);
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
