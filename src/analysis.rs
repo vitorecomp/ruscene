@@ -10,6 +10,7 @@ pub mod czech;
 pub mod hyphenation;
 pub mod indic;
 pub mod languages;
+pub mod latvian;
 pub mod light_stemmers;
 pub mod normalization;
 pub mod pattern;
@@ -45,10 +46,11 @@ pub use hyphenation::{
 pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use languages::{
     ArabicAnalyzer, BengaliAnalyzer, CzechAnalyzer, GalicianAnalyzer, HindiAnalyzer,
-    PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer, arabic_stopwords, bengali_stopwords,
-    czech_stopwords, galician_stopwords, hindi_stopwords, persian_stopwords, portuguese_stopwords,
-    sorani_stopwords,
+    LatvianAnalyzer, PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer, arabic_stopwords,
+    bengali_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords, latvian_stopwords,
+    persian_stopwords, portuguese_stopwords, sorani_stopwords,
 };
+pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
     EnglishMinimalStemFilter, EnglishMinimalStemmer, GermanLightStemFilter, GermanLightStemmer,
     GermanMinimalStemFilter, GermanMinimalStemmer, PortugueseLightStemFilter,
