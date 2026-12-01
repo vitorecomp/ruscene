@@ -25,6 +25,7 @@ use super::standard_analyzer::StandardAnalyzer;
 use super::stemmers::{
     ArabicStemFilter, BengaliStemFilter, HindiStemFilter, PersianStemFilter, SoraniStemFilter,
 };
+use super::telugu::{TeluguNormalizationFilter, TeluguStemFilter};
 use super::token_filter::{
     DecimalDigitFilter, LowerCaseFilter, SetKeywordMarkerFilter, StopFilter, TokenFilter,
 };
@@ -54,6 +55,8 @@ const INDONESIAN_STOPWORDS: &str = include_str!("stopwords/id.txt");
 const BULGARIAN_STOPWORDS: &str = include_str!("stopwords/bg.txt");
 /// The Albanian default stop word list.
 const ALBANIAN_STOPWORDS: &str = include_str!("stopwords/sq.txt");
+/// The Telugu default stop word list.
+const TELUGU_STOPWORDS: &str = include_str!("stopwords/te.txt");
 
 /// Parses a stop word list, Lucene's `WordlistLoader.getWordSet`.
 ///
@@ -165,6 +168,18 @@ impl LanguageState {
         self.mark_exclusions(tokens)
     }
 
+    /// The Telugu prefix, which has no lowercasing: tokenize, fold the
+    /// decimal digits, mark any stem exclusions, then the Indic and Telugu
+    /// normalizers, then the stop words — Lucene's `TeluguAnalyzer` order.
+    fn telugu_prelude(&self, text: &str) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = DecimalDigitFilter::new().filter(tokens);
+        let tokens = self.mark_exclusions(tokens);
+        let tokens = IndicNormalizationFilter::new().filter(tokens);
+        let tokens = TeluguNormalizationFilter::new().filter(tokens);
+        self.stop_filter(tokens)
+    }
+
     /// Marks the stem exclusions as keywords, if any are configured.
     fn mark_exclusions(&self, tokens: Vec<Token>) -> Vec<Token> {
         if self.stem_exclusions.is_empty() {
@@ -242,6 +257,11 @@ pub fn albanian_stopwords() -> Vec<String> {
         .into_iter()
         .map(|word| normalizer.normalize_str(&word))
         .collect()
+}
+
+/// The default Telugu stop words.
+pub fn telugu_stopwords() -> Vec<String> {
+    parse_wordlist(TELUGU_STOPWORDS)
 }
 
 /// The Arabic analyzer, Lucene's `ArabicAnalyzer`.
@@ -986,6 +1006,69 @@ impl Analyzer for AlbanianAnalyzer {
             .state
             .normalized_prelude(text, &AlbanianNormalizationFilter::new());
         AlbanianLightStemFilter::new().filter(tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(self.clone())
+    }
+}
+
+/// The Telugu analyzer, Lucene's `TeluguAnalyzer`.
+///
+/// There is no lowercasing (Telugu has no case): a standard tokenizer, the
+/// decimal-digit folding, the [`IndicNormalizationFilter`] and the
+/// [`TeluguNormalizationFilter`], the default stop words, an optional stem
+/// exclusion marker (placed before the normalizers, so an excluded word keeps
+/// its normalized spelling) and the light [`TeluguStemFilter`].
+#[derive(Clone, Debug)]
+pub struct TeluguAnalyzer {
+    state: LanguageState,
+}
+
+impl Default for TeluguAnalyzer {
+    fn default() -> Self {
+        TeluguAnalyzer::new()
+    }
+}
+
+impl TeluguAnalyzer {
+    /// Creates an analyzer using the default Telugu stop words.
+    pub fn new() -> Self {
+        TeluguAnalyzer {
+            state: LanguageState::new(TELUGU_STOPWORDS),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords`.
+    pub fn with_stopwords<I, S>(stopwords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        TeluguAnalyzer {
+            state: LanguageState::with_stopwords(stopwords),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords` and sparing `exclusions` from
+    /// stemming.
+    pub fn with_stopwords_and_exclusions<I, S, J, T>(stopwords: I, exclusions: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        J: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        TeluguAnalyzer {
+            state: LanguageState::with_stopwords_and_exclusions(stopwords, exclusions),
+        }
+    }
+}
+
+impl Analyzer for TeluguAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let tokens = self.state.telugu_prelude(text);
+        TeluguStemFilter::new().filter(tokens)
     }
 
     fn clone_box(&self) -> Box<dyn Analyzer> {

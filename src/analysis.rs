@@ -22,6 +22,7 @@ pub mod rslp;
 pub mod snowball;
 pub mod standard_analyzer;
 pub mod stemmers;
+pub mod telugu;
 pub mod token_filter;
 pub mod tokenizer;
 pub mod word_delimiter;
@@ -55,10 +56,10 @@ pub use indonesian::{IndonesianStemFilter, IndonesianStemmer};
 pub use languages::{
     AlbanianAnalyzer, ArabicAnalyzer, BengaliAnalyzer, BulgarianAnalyzer, CzechAnalyzer,
     GalicianAnalyzer, HindiAnalyzer, IndonesianAnalyzer, LatvianAnalyzer, PersianAnalyzer,
-    PortugueseAnalyzer, SoraniAnalyzer, albanian_stopwords, arabic_stopwords, bengali_stopwords,
-    bulgarian_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords,
+    PortugueseAnalyzer, SoraniAnalyzer, TeluguAnalyzer, albanian_stopwords, arabic_stopwords,
+    bengali_stopwords, bulgarian_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords,
     indonesian_stopwords, latvian_stopwords, persian_stopwords, portuguese_stopwords,
-    sorani_stopwords,
+    sorani_stopwords, telugu_stopwords,
 };
 pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
@@ -80,6 +81,7 @@ pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,
     HindiStemmer, PersianStemFilter, PersianStemmer, SoraniStemFilter, SoraniStemmer,
 };
+pub use telugu::{TeluguNormalizationFilter, TeluguNormalizer, TeluguStemFilter, TeluguStemmer};
 pub use token_filter::{
     ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, CapitalizationFilter, ClassicFilter,
     CodepointCountFilter, CommonGramsFilter, ConcatenateGraphFilter, ConditionalTokenFilter,
