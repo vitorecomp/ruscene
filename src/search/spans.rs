@@ -71,8 +71,6 @@ pub(crate) fn score_span_query(
     let field = query.field();
     let reader = searcher.reader();
     let live = reader.live_docs();
-    let doc_count = i64::from(reader.max_doc());
-    let average_length = searcher.average_field_length(field);
 
     let mut frequencies: Vec<(i32, i32)> = Vec::new();
     for doc in 0..reader.max_doc() {
@@ -85,10 +83,30 @@ pub(crate) fn score_span_query(
         }
     }
 
+    score_span_frequencies(searcher, field, &frequencies)
+}
+
+/// Scores span matches from their per-document span counts.
+///
+/// The span count plays the role of term frequency and the number of documents
+/// with at least one span the role of document frequency — the same BM25 inputs
+/// [`score_span_query`] derives, exposed separately so a span query that keeps
+/// only *some* of its spans (see
+/// [`SpanPayloadCheckQuery`](super::SpanPayloadCheckQuery)) can score the ones
+/// that survive.
+pub(crate) fn score_span_frequencies(
+    searcher: &IndexSearcher,
+    field: &str,
+    frequencies: &[(i32, i32)],
+) -> Result<Vec<(i32, f32)>> {
+    let reader = searcher.reader();
+    let doc_count = i64::from(reader.max_doc());
+    let average_length = searcher.average_field_length(field);
     let doc_freq = frequencies.len() as i64;
     let sum_total_term_freq = reader.field_length_sum(field);
+
     let mut results = Vec::with_capacity(frequencies.len());
-    for (doc, freq) in frequencies {
+    for &(doc, freq) in frequencies {
         let length = searcher.field_length(doc, field);
         let score = searcher.similarity().score(
             &TermStats::new(freq as f32, length, average_length, doc_freq, doc_count)

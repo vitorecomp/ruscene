@@ -44,8 +44,10 @@ pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJoinQuery};
 pub use more_like_this::MoreLikeThis;
 pub use payloads::{
-    AveragePayloadFunction, MaxPayloadFunction, MinPayloadFunction, PayloadDecoder,
-    PayloadFunction, PayloadScoreQuery, SumPayloadFunction,
+    AveragePayloadFunction, EqualityPayloadMatcher, InequalityPayloadMatcher, MatchOperation,
+    MaxPayloadFunction, MinPayloadFunction, PayloadDecoder, PayloadFunction, PayloadMatcher,
+    PayloadMatcherFactory, PayloadScoreQuery, PayloadType, SpanPayloadCheckQuery,
+    SumPayloadFunction,
 };
 pub use query::{
     AutomatonQuery, BlendedRewrite, BlendedTerm, BlendedTermQuery, BlendedTermQueryBuilder,

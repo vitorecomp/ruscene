@@ -3,11 +3,12 @@
 
 use ruscene::analysis::{
     DelimitedPayloadTokenFilter, PayloadEncoder, TokenizerAnalyzer, WhitespaceTokenizer,
-    decode_float_payload,
+    decode_float_payload, encode_float_payload,
 };
 use ruscene::document::{Document, Field};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
 use ruscene::store::RamDirectory;
+use ruscene::util::BytesRef;
 
 /// A whitespace tokenizer plus a delimited-payload filter turns each
 /// `term|weight` token into a term carrying an encoded payload.
@@ -259,4 +260,119 @@ fn first_byte_decoder_reads_the_payload_byte() {
         "score = {}",
         top.score_docs[0].score
     );
+}
+
+/// A searcher over `(body, value)` documents indexed with the payload analyzer.
+fn searcher_over(values: &[&str]) -> ruscene::search::IndexSearcher {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(payload_analyzer())),
+        Box::new(directory.clone()),
+    );
+    for value in values {
+        let mut document = Document::new();
+        document.add(Field::text_with_payloads("body", *value));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+    }
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    ruscene::search::IndexSearcher::new(reader)
+}
+
+fn float_payload(value: f32) -> BytesRef {
+    BytesRef::from_slice(&encode_float_payload(value))
+}
+
+#[test]
+fn span_payload_check_query_keeps_only_matching_spans() {
+    use ruscene::search::{Span, SpanPayloadCheckQuery, SpanQuery, SpanTermQuery};
+
+    let searcher = searcher_over(&["fox|1.5 quick fox|2.5", "fox|9.5"]);
+    let query = SpanPayloadCheckQuery::new(
+        Box::new(SpanTermQuery::new("body", "fox")),
+        vec![Some(float_payload(1.5))],
+    );
+
+    // Only doc 0's first `fox` carries 1.5.
+    let top = searcher.search(&query, 10).unwrap();
+    assert_eq!(top.total_hits, 1);
+    assert_eq!(top.doc_ids(), vec![0]);
+
+    // As a span query it reports just the surviving span.
+    assert_eq!(query.spans(&searcher, 0).unwrap(), vec![Span::term(0)]);
+    assert!(query.spans(&searcher, 1).unwrap().is_empty());
+}
+
+#[test]
+fn span_payload_check_query_applies_an_inequality() {
+    use ruscene::search::{MatchOperation, PayloadType, SpanPayloadCheckQuery, SpanTermQuery};
+
+    // `gt 1.5` keeps doc 0's second `fox` and doc 1's only `fox`.
+    let searcher = searcher_over(&["fox|1.5 quick fox|2.5", "fox|9.5"]);
+    let query = SpanPayloadCheckQuery::with_matcher(
+        Box::new(SpanTermQuery::new("body", "fox")),
+        vec![Some(float_payload(1.5))],
+        PayloadType::Float,
+        MatchOperation::Gt,
+    );
+
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 1]);
+}
+
+#[test]
+fn span_payload_check_query_matches_multi_leaf_spans() {
+    use ruscene::search::{SpanNearQuery, SpanPayloadCheckQuery, SpanQuery, SpanTermQuery};
+
+    // A two-leaf span: `quick` then `fox`, each carrying 2.5.
+    let searcher = searcher_over(&["quick|2.5 fox|2.5"]);
+    let near = || {
+        Box::new(SpanNearQuery::new(vec![
+            Box::new(SpanTermQuery::new("body", "quick")) as Box<dyn SpanQuery>,
+            Box::new(SpanTermQuery::new("body", "fox")),
+        ])) as Box<dyn SpanQuery>
+    };
+
+    // The supplied list must line up with the span's leaves, in order.
+    let matching = SpanPayloadCheckQuery::new(
+        near(),
+        vec![Some(float_payload(2.5)), Some(float_payload(2.5))],
+    );
+    assert_eq!(searcher.search(&matching, 10).unwrap().total_hits, 1);
+
+    let too_short = SpanPayloadCheckQuery::new(near(), vec![Some(float_payload(2.5))]);
+    assert_eq!(searcher.search(&too_short, 10).unwrap().total_hits, 0);
+
+    let wrong_order = SpanPayloadCheckQuery::new(
+        near(),
+        vec![Some(float_payload(2.5)), Some(float_payload(1.5))],
+    );
+    assert_eq!(searcher.search(&wrong_order, 10).unwrap().total_hits, 0);
+}
+
+#[test]
+fn span_payload_check_query_requires_an_absent_payload_to_be_declared() {
+    use ruscene::search::{SpanNearQuery, SpanPayloadCheckQuery, SpanQuery, SpanTermQuery};
+
+    // `plain` has no delimiter, so its payload is absent.
+    let searcher = searcher_over(&["plain fox|4.5"]);
+    let near = || {
+        Box::new(SpanNearQuery::new(vec![
+            Box::new(SpanTermQuery::new("body", "plain")) as Box<dyn SpanQuery>,
+            Box::new(SpanTermQuery::new("body", "fox")),
+        ])) as Box<dyn SpanQuery>
+    };
+
+    let declared = SpanPayloadCheckQuery::new(near(), vec![None, Some(float_payload(4.5))]);
+    assert_eq!(searcher.search(&declared, 10).unwrap().total_hits, 1);
+
+    // A `None` entry only matches a position without a payload.
+    let unexpected = SpanPayloadCheckQuery::new(
+        near(),
+        vec![Some(float_payload(4.5)), Some(float_payload(4.5))],
+    );
+    assert_eq!(searcher.search(&unexpected, 10).unwrap().total_hits, 0);
 }
