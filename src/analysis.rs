@@ -19,6 +19,7 @@ pub mod latvian;
 pub mod light_stemmers;
 pub mod normalization;
 pub mod pattern;
+pub mod phonetic;
 pub mod porter_stemmer;
 pub mod rslp;
 pub mod serbian;
@@ -92,6 +93,7 @@ pub use normalization::{
     SoraniNormalizationFilter, SoraniNormalizer,
 };
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
+pub use phonetic::{Encoder, PhoneticFilter, RefinedSoundex, Soundex, encoder_by_name};
 pub use porter_stemmer::stem;
 pub use rslp::{
     GalicianStemFilter, GalicianStemmer, PortugueseMinimalStemFilter, PortugueseMinimalStemmer,
