@@ -21,6 +21,7 @@ pub mod lucene_dictionary;
 pub mod plain_text_dictionary;
 pub mod spell_checker;
 pub mod suggest_word_queue;
+pub mod word_break_spell_checker;
 
 pub use combine_suggestion::CombineSuggestion;
 pub use dictionary::Dictionary;
@@ -30,6 +31,9 @@ pub use plain_text_dictionary::PlainTextDictionary;
 pub use spell_checker::{F_WORD, SpellChecker};
 pub use suggest_word_queue::{
     SuggestWordComparator, SuggestWordQueue, compare_by_frequency, compare_by_score,
+};
+pub use word_break_spell_checker::{
+    BreakSuggestionSortMethod, SEPARATOR_TERM, WordBreakSpellChecker, is_separator,
 };
 
 use std::fmt;

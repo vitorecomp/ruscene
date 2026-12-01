@@ -81,9 +81,10 @@ pub use spans::{
     SpanWithinQuery,
 };
 pub use spell::{
-    CombineSuggestion, Dictionary, DirectSpellChecker, F_WORD, HighFrequencyDictionary,
-    JaroWinklerDistance, LevenshteinDistance, LuceneDictionary, LuceneLevenshteinDistance,
-    NGramDistance, PlainTextDictionary, SpellChecker, StringDistance, SuggestMode, SuggestWord,
-    SuggestWordComparator, SuggestWordQueue, compare_by_frequency, compare_by_score,
+    BreakSuggestionSortMethod, CombineSuggestion, Dictionary, DirectSpellChecker, F_WORD,
+    HighFrequencyDictionary, JaroWinklerDistance, LevenshteinDistance, LuceneDictionary,
+    LuceneLevenshteinDistance, NGramDistance, PlainTextDictionary, SEPARATOR_TERM, SpellChecker,
+    StringDistance, SuggestMode, SuggestWord, SuggestWordComparator, SuggestWordQueue,
+    WordBreakSpellChecker, compare_by_frequency, compare_by_score, is_separator,
 };
 pub use top_docs::{ScoreDoc, TopDocs};
