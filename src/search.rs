@@ -68,9 +68,11 @@ pub use similarity::{
     BasicModel, BasicModelG, BasicModelIF, BasicModelIn, BasicModelIne, BooleanSimilarity,
     ClassicSimilarity, DEFAULT_MU, DFISimilarity, DFRSimilarity, Distribution, DistributionLL,
     DistributionSPL, IBSimilarity, Independence, IndependenceChiSquared, IndependenceSaturated,
-    IndependenceStandardized, LMDirichletSimilarity, LMJelinekMercerSimilarity, Lambda, LambdaDF,
-    LambdaTTF, MultiSimilarity, NoNormalization, Normalization, NormalizationH1, NormalizationH2,
-    NormalizationH3, NormalizationZ, PerFieldSimilarity, Similarity, TermStats, log2,
+    IndependenceStandardized, IndriDirichletSimilarity, LMDirichletSimilarity,
+    LMJelinekMercerSimilarity, Lambda, LambdaDF, LambdaTTF, MultiSimilarity,
+    NON_UTF_8_DEFAULT_TERM_LENGTH, NoNormalization, Normalization, NormalizationH1,
+    NormalizationH2, NormalizationH3, NormalizationZ, PerFieldSimilarity, RawTFSimilarity,
+    Similarity, StableTflSimilarity, TermStats, log2,
 };
 pub use sort::{Sort, SortField};
 pub use spans::{
