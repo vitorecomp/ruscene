@@ -56,8 +56,8 @@ pub use query::{
     DoublePointRangeQuery, FieldExistsQuery, Float16VectorSimilarityQuery, FloatPointRangeQuery,
     FloatVectorSimilarityQuery, FuzzyQuery, KnnByteVectorQuery, KnnFloat16VectorQuery,
     KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, MultiTermQuery,
-    NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query, RegexpQuery,
-    SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery, PointRangeQuery, PrefixQuery, Query,
+    RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};

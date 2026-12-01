@@ -598,6 +598,18 @@ fn pack_point(
                     packed.extend_from_slice(&long_to_sortable_bytes(value));
                 }
             }
+            // A 128-bit internet address, Lucene's `InetAddressPoint`: the
+            // value is an IP literal, widened to its IPv6-mapped 16 bytes.
+            16 => {
+                let value = dim.parse::<std::net::IpAddr>().map_err(|_| {
+                    Error::illegal_argument(format!(
+                        "address points field \"{}\" has a non-address value \"{}\"",
+                        field.name(),
+                        field.value()
+                    ))
+                })?;
+                packed.extend_from_slice(&crate::document::inet_address_point::encode(value));
+            }
             other => {
                 return Err(Error::illegal_argument(format!(
                     "unsupported point width {other} for field \"{}\"",

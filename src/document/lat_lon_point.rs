@@ -8,7 +8,6 @@
 //! The doc-value variants of Lucene's field — `LatLonDocValuesField` and the
 //! distance sort it drives — are not ported yet.
 
-use std::collections::HashSet;
 use std::fmt;
 
 use super::lat_lon_shape::GeometryRef;
@@ -24,7 +23,8 @@ use crate::geo::geometry::LatLonGeometry;
 use crate::geo::{Component2D, Polygon, Rectangle, WithinRelation, lat_lon_geometry};
 use crate::index::Relation;
 use crate::search::{
-    BooleanQuery, ConstantScoreQuery, IndexSearcher, MatchNoDocsQuery, Occur, Query,
+    BooleanQuery, ConstantScoreQuery, IndexSearcher, MatchNoDocsQuery, Occur, PointRangeQuery,
+    Query,
 };
 use crate::util::numeric::{int_to_sortable_bytes, sortable_bytes_to_int};
 
@@ -112,15 +112,15 @@ pub fn new_box_query(
         let mut builder = BooleanQuery::new();
         builder.add(
             Occur::Should,
-            Box::new(PackedPointQuery::new(field.clone(), left_open, upper)),
+            Box::new(PointRangeQuery::new(field.clone(), left_open, upper)),
         );
         builder.add(
             Occur::Should,
-            Box::new(PackedPointQuery::new(field, lower, right_open)),
+            Box::new(PointRangeQuery::new(field, lower, right_open)),
         );
         Ok(Box::new(ConstantScoreQuery::new(Box::new(builder))))
     } else {
-        Ok(Box::new(PackedPointQuery::new(field, lower, upper)))
+        Ok(Box::new(PointRangeQuery::new(field, lower, upper)))
     }
 }
 
@@ -272,62 +272,6 @@ fn geometry_ref_component(geometries: &[GeometryRef<'_>]) -> Result<Box<dyn Comp
         .map(|geometry| geometry.as_geometry())
         .collect();
     lat_lon_geometry(&refs)
-}
-
-/// A points field intersected with a packed box, Lucene's `PointRangeQuery` as
-/// `LatLonPoint.newBoxInternal` builds it.
-///
-/// Any value inside the inclusive `[min, max]` box matches its document, and a
-/// document matches when *any* of its values does. Multi-valued documents are
-/// deduplicated, and every match scores a constant `1.0`.
-struct PackedPointQuery {
-    field: String,
-    min: Vec<u8>,
-    max: Vec<u8>,
-}
-
-impl PackedPointQuery {
-    fn new(field: String, min: Vec<u8>, max: Vec<u8>) -> PackedPointQuery {
-        PackedPointQuery { field, min, max }
-    }
-}
-
-impl Query for PackedPointQuery {
-    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        let config = searcher.reader().points_config(&self.field);
-        // A box is only meaningful over a two-dimensional latitude/longitude
-        // field; anything else is not the field this query was built for.
-        if config.map(|config| config.num_dims) != Some(POINT_DIMS) {
-            return Ok(Vec::new());
-        }
-        let mut seen: HashSet<i32> = HashSet::new();
-        let mut docs: Vec<(i32, f32)> = Vec::new();
-        searcher
-            .reader()
-            .points_intersect(&self.field, &self.min, &self.max, &mut |doc, _| {
-                if seen.insert(doc) {
-                    docs.push((doc, 1.0));
-                }
-                true
-            });
-        docs.sort_unstable_by_key(|(doc, _)| *doc);
-        Ok(docs)
-    }
-
-    fn describe(&self) -> String {
-        format!(
-            "LatLonPoint: field={}: box=[{:?}..{:?}]",
-            self.field, self.min, self.max
-        )
-    }
-}
-
-impl fmt::Debug for PackedPointQuery {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PackedPointQuery")
-            .field("field", &self.field)
-            .finish()
-    }
 }
 
 /// Matches points within a distance of a location,
