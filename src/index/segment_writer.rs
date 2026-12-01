@@ -21,7 +21,8 @@ use crate::util::numeric::{
 };
 
 use super::{
-    DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions, VectorSimilarityFunction,
+    DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions, VectorEncoding,
+    VectorSimilarityFunction,
 };
 
 /// Per-document term frequencies and positions, keyed by term text.
@@ -33,6 +34,7 @@ type PointsBuffer = BTreeMap<i32, (BKDConfig, Vec<(Vec<u8>, i32)>)>;
 /// Dense vectors buffered for one field, with their dimensions and similarity.
 struct VectorBuffer {
     dims: usize,
+    encoding: VectorEncoding,
     similarity: VectorSimilarityFunction,
     vectors: Vec<(Vec<f32>, i32)>,
 }
@@ -178,6 +180,10 @@ impl SegmentWriter {
         }
         if field_type.has_vector() {
             info.put_attribute("vector_dims", field_type.vector_dimensions().to_string());
+            info.put_attribute(
+                "vector_encoding",
+                field_type.vector_encoding().code().to_string(),
+            );
             info.put_attribute(
                 "vector_similarity",
                 field_type.vector_similarity().code().to_string(),
@@ -336,19 +342,34 @@ impl SegmentWriter {
     /// Records one document's vector value for a field.
     fn add_vector(&mut self, number: i32, field: &Field, field_type: FieldType) -> Result<()> {
         let dims = field_type.vector_dimensions();
+        let encoding = field_type.vector_encoding();
         let similarity = field_type.vector_similarity();
-        let vector = Field::decode_vector_f32(field.value(), dims).map_err(|reason| {
-            Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
-        })?;
+        // Byte vectors are held internally as their exact integer value in an
+        // `f32`, so both encodings share one buffer.
+        let vector = match encoding {
+            VectorEncoding::Float32 => {
+                Field::decode_vector_f32(field.value(), dims).map_err(|reason| {
+                    Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
+                })?
+            }
+            VectorEncoding::Byte => Field::decode_vector_bytes(field.value(), dims)
+                .map_err(|reason| {
+                    Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
+                })?
+                .into_iter()
+                .map(f32::from)
+                .collect(),
+        };
         let doc = self.doc_count;
         let entry = self.vectors.entry(number).or_insert_with(|| VectorBuffer {
             dims,
+            encoding,
             similarity,
             vectors: Vec::new(),
         });
-        if entry.dims != dims || entry.similarity != similarity {
+        if entry.dims != dims || entry.encoding != encoding || entry.similarity != similarity {
             return Err(Error::illegal_argument(format!(
-                "inconsistent vector dimensions or similarity for field \"{}\"",
+                "inconsistent vector dimensions, encoding or similarity for field \"{}\"",
                 field.name()
             )));
         }
@@ -453,6 +474,7 @@ impl SegmentWriter {
             .map(|(field_number, buffer)| FieldVectors {
                 field_number,
                 dims: buffer.dims,
+                encoding: buffer.encoding,
                 similarity: buffer.similarity,
                 vectors: buffer.vectors,
             })

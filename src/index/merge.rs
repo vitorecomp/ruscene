@@ -13,7 +13,9 @@ use crate::codecs::{
 };
 use crate::error::Result;
 
-use super::{DocValuesType, FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData};
+use super::{
+    DocValuesType, FieldInfos, FieldNumbers, IndexOptions, IndexReader, SegmentData, VectorEncoding,
+};
 
 /// Reads every segment in `reader` and produces the data for one merged segment.
 pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
@@ -193,6 +195,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         }
 
         if let Some(dims) = info.vector_dimensions() {
+            let encoding = info.vector_encoding().unwrap_or(VectorEncoding::Float32);
             let similarity = info
                 .vector_similarity()
                 .expect("a vector field records its similarity");
@@ -211,6 +214,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
             vectors.push(FieldVectors {
                 field_number: number,
                 dims,
+                encoding,
                 similarity,
                 vectors: field_vectors,
             });

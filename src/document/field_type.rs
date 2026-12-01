@@ -6,7 +6,7 @@
 //! ([`Field::text`](super::Field::text), [`Field::string`](super::Field::string),
 //! [`Field::stored`](super::Field::stored)) are thin presets over this type.
 
-use crate::index::{DocValuesType, IndexOptions, VectorSimilarityFunction};
+use crate::index::{DocValuesType, IndexOptions, VectorEncoding, VectorSimilarityFunction};
 
 /// The indexing/storing options attached to a [`Field`](super::Field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub struct FieldType {
     point_bytes_per_dim: usize,
     point_float: bool,
     vector_dims: usize,
+    vector_encoding: VectorEncoding,
     vector_similarity: VectorSimilarityFunction,
 }
 
@@ -46,6 +47,7 @@ impl FieldType {
             point_bytes_per_dim: 0,
             point_float: false,
             vector_dims: 0,
+            vector_encoding: VectorEncoding::Float32,
             vector_similarity: VectorSimilarityFunction::Euclidean,
         }
     }
@@ -149,14 +151,34 @@ impl FieldType {
         self.vector_similarity
     }
 
-    /// Sets the vector dimensions and similarity, Lucene's
-    /// `setVectorAttributes`.
+    /// The element type the field's vectors are stored as. Meaningful only when
+    /// [`has_vector`](Self::has_vector) holds.
+    pub const fn vector_encoding(&self) -> VectorEncoding {
+        self.vector_encoding
+    }
+
+    /// Sets the vector dimensions and similarity with the default `Float32`
+    /// encoding.
     pub const fn set_vector_dimensions(
         mut self,
         dims: usize,
         similarity: VectorSimilarityFunction,
     ) -> Self {
         self.vector_dims = dims;
+        self.vector_similarity = similarity;
+        self
+    }
+
+    /// Sets the vector dimensions, element encoding and similarity, Lucene's
+    /// `setVectorAttributes(dimension, encoding, similarityFunction)`.
+    pub const fn set_vector_attributes(
+        mut self,
+        dims: usize,
+        encoding: VectorEncoding,
+        similarity: VectorSimilarityFunction,
+    ) -> Self {
+        self.vector_dims = dims;
+        self.vector_encoding = encoding;
         self.vector_similarity = similarity;
         self
     }

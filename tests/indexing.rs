@@ -1272,6 +1272,41 @@ fn writes_and_reads_back_vector_values() {
 }
 
 #[test]
+fn byte_vector_values_round_trip_and_survive_a_merge() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    // Two commits so a merge has something to combine; the byte samples include
+    // the extreme values a signed byte can take.
+    for vector in [[-128i8, 0, 127], [1, -2, 3]] {
+        let mut document = Document::new();
+        document.add(Field::byte_vector(
+            "v",
+            &vector,
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+    }
+    assert_eq!(
+        IndexReader::open(Box::new(directory.clone()))
+            .unwrap()
+            .num_segments(),
+        2
+    );
+
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    // The reader hands byte samples back as the exact integer they encode.
+    let values = reader.vector_values("v").expect("a vector field");
+    assert_eq!(values[0], Some(vec![-128.0, 0.0, 127.0]));
+    assert_eq!(values[1], Some(vec![1.0, -2.0, 3.0]));
+}
+
+#[test]
 fn vector_values_round_trip_through_the_index() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

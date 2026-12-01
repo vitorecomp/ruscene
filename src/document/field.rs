@@ -6,7 +6,7 @@
 //! [`Field::text`], [`Field::string`] and [`Field::stored`].
 
 use super::field_type::FieldType;
-use crate::index::{DocValuesType, VectorSimilarityFunction};
+use crate::index::{DocValuesType, VectorEncoding, VectorSimilarityFunction};
 
 /// A single name/value pair belonging to a [`Document`](super::Document).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,6 +203,73 @@ impl Field {
         Ok(values)
     }
 
+    /// Creates a dense vector field of signed 8-bit samples, Lucene's
+    /// `KnnByteVectorField`.
+    ///
+    /// `values` are encoded as lowercase hex of their raw bytes, so a
+    /// `d`-dimensional vector becomes `d * 2` hex characters (see
+    /// [`Field::encode_vector_bytes`]). The field type records the number of
+    /// dimensions, the `Byte` encoding and the similarity function.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` is empty.
+    pub fn byte_vector(
+        name: impl Into<String>,
+        values: &[i8],
+        similarity: VectorSimilarityFunction,
+    ) -> Self {
+        assert!(
+            !values.is_empty(),
+            "vector must have at least one dimension"
+        );
+        Field::with_type(
+            name,
+            Field::encode_vector_bytes(values),
+            FieldType::new().set_vector_attributes(values.len(), VectorEncoding::Byte, similarity),
+        )
+    }
+
+    /// Encodes a slice of `i8` values as lowercase hex of their raw bytes, one
+    /// byte per dimension.
+    pub fn encode_vector_bytes(values: &[i8]) -> String {
+        let mut hex = String::with_capacity(values.len() * 2);
+        for value in values {
+            hex.push_str(&format!("{:02x}", *value as u8));
+        }
+        hex
+    }
+
+    /// Decodes a hex string produced by [`Field::encode_vector_bytes`] back into
+    /// `dims` `i8` values.
+    ///
+    /// Returns an error when the string is not exactly `dims * 2` hex characters
+    /// long or contains a non-hex character.
+    pub fn decode_vector_bytes(hex: &str, dims: usize) -> Result<Vec<i8>, String> {
+        if !hex.len().is_multiple_of(2) {
+            return Err(format!("hex string has odd length {}", hex.len()));
+        }
+        let expected = dims
+            .checked_mul(2)
+            .ok_or_else(|| format!("vector dimension count {dims} is too large"))?;
+        if hex.len() != expected {
+            return Err(format!(
+                "expected {expected} hex characters for {dims} dimensions, found {}",
+                hex.len()
+            ));
+        }
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("hex string contains non-hex characters".to_string());
+        }
+        let mut values = Vec::with_capacity(dims);
+        for start in (0..hex.len()).step_by(2) {
+            let byte = u8::from_str_radix(&hex[start..start + 2], 16)
+                .map_err(|err| format!("invalid hex byte at {start}: {err}"))?;
+            values.push(byte as i8);
+        }
+        Ok(values)
+    }
+
     /// Creates a field with an explicit [`FieldType`].
     pub fn with_type(
         name: impl Into<String>,
@@ -253,6 +320,26 @@ mod tests {
     #[test]
     fn vector_hex_is_lowercase_little_endian() {
         assert_eq!(Field::encode_vector_f32(&[1.0]), "0000803f");
+    }
+
+    #[test]
+    fn byte_vector_hex_is_lowercase_of_the_raw_bytes() {
+        assert_eq!(Field::encode_vector_bytes(&[1, -1, 127, -128]), "01ff7f80");
+        let values = [1i8, -1, 127, -128, 0, 42, -42];
+        let encoded = Field::encode_vector_bytes(&values);
+        assert_eq!(encoded.len(), values.len() * 2);
+        assert_eq!(
+            Field::decode_vector_bytes(&encoded, values.len()).unwrap(),
+            values
+        );
+        assert_eq!(
+            Field::byte_vector("v", &[0, 1], VectorSimilarityFunction::Euclidean)
+                .field_type()
+                .vector_encoding(),
+            VectorEncoding::Byte
+        );
+        assert!(Field::decode_vector_bytes("01ff", 3).is_err());
+        assert!(Field::decode_vector_bytes("zz", 1).is_err());
     }
 
     #[test]

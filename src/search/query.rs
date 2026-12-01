@@ -1897,8 +1897,116 @@ impl Query for KnnFloatVectorQuery {
     }
 }
 
-/// Matches no documents.
+/// Finds the `k` nearest-neighbour documents to a query **byte** vector.
 ///
+/// Lucene's `KnnByteVectorQuery`. It behaves exactly like
+/// [`KnnFloatVectorQuery`] except that the field's samples are signed 8-bit
+/// integers and the comparison uses Lucene's integer byte arithmetic, so the
+/// scores differ from the float path even for the same field shape.
+///
+/// The field must be a dense byte-vector field (see
+/// [`Field::byte_vector`](crate::document::Field::byte_vector)). A query vector
+/// whose length does not match the field's dimensions is an error.
+#[derive(Debug)]
+pub struct KnnByteVectorQuery {
+    field: String,
+    query_vector: Vec<i8>,
+    k: usize,
+    ef_search: usize,
+    filter: Option<Box<dyn Query>>,
+}
+
+impl KnnByteVectorQuery {
+    /// Creates a query for the `k` documents nearest `query_vector` in `field`.
+    pub fn new(field: impl Into<String>, query_vector: Vec<i8>, k: usize) -> Self {
+        KnnByteVectorQuery {
+            field: field.into(),
+            query_vector,
+            k,
+            ef_search: DEFAULT_EF_SEARCH,
+            filter: None,
+        }
+    }
+
+    /// Sets the search beam width (`efSearch`) used when a graph is available.
+    pub fn with_ef_search(mut self, ef_search: usize) -> Self {
+        self.ef_search = ef_search;
+        self
+    }
+
+    /// Restricts the search to documents `filter` matches.
+    pub fn with_filter(mut self, filter: impl Query + 'static) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// The filter restricting the candidates, if one was set.
+    pub fn filter(&self) -> Option<&dyn Query> {
+        self.filter.as_deref()
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The query vector.
+    pub fn query_vector(&self) -> &[i8] {
+        &self.query_vector
+    }
+
+    /// The number of neighbours to return.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// The search beam width.
+    pub fn ef_search(&self) -> usize {
+        self.ef_search
+    }
+}
+
+impl Query for KnnByteVectorQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        match &self.filter {
+            Some(filter) => {
+                let allowed: BTreeSet<i32> = filter
+                    .matches(searcher)?
+                    .into_iter()
+                    .map(|(doc, _)| doc)
+                    .collect();
+                searcher.reader().knn_byte_search_filtered(
+                    &self.field,
+                    &self.query_vector,
+                    self.k,
+                    self.ef_search,
+                    Some(&allowed),
+                )
+            }
+            None => searcher.reader().knn_byte_search(
+                &self.field,
+                &self.query_vector,
+                self.k,
+                self.ef_search,
+            ),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let filter = match &self.filter {
+            Some(filter) => format!(", filter={}", filter.describe()),
+            None => String::new(),
+        };
+        format!(
+            "KnnByteVectorQuery [field={}, k={}, dims={}{filter}]",
+            self.field,
+            self.k,
+            self.query_vector.len()
+        )
+    }
+}
+
+/// Matches no documents.///
 /// Useful as the analyzed form of an empty query, and as a placeholder in
 /// boolean rewrites.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -21,7 +21,7 @@ use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
-use super::{FieldInfo, FieldInfos, SegmentInfo, SegmentInfos};
+use super::{FieldInfo, FieldInfos, SegmentInfo, SegmentInfos, VectorEncoding};
 
 /// Reads a terms file's payload bytes, verifying its header and CRC footer.
 fn read_terms_payload(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
@@ -533,6 +533,37 @@ impl IndexReader {
         self.knn_search_filtered(field, query, k, ef, None)
     }
 
+    /// The `k` documents nearest a **byte** `query` in `field`, Lucene's
+    /// `KnnByteVectorQuery`.
+    ///
+    /// The samples of `query` are converted to the internal `f32` value each
+    /// `i8` represents, then scored with the field's byte arithmetic; see
+    /// [`knn_search_filtered`](Self::knn_search_filtered) for the search
+    /// contract.
+    pub fn knn_byte_search(
+        &self,
+        field: &str,
+        query: &[i8],
+        k: usize,
+        ef: usize,
+    ) -> Result<Vec<(i32, f32)>> {
+        self.knn_byte_search_filtered(field, query, k, ef, None)
+    }
+
+    /// The `k` documents nearest a **byte** `query` in `field` that are in
+    /// `allowed`.
+    pub fn knn_byte_search_filtered(
+        &self,
+        field: &str,
+        query: &[i8],
+        k: usize,
+        ef: usize,
+        allowed: Option<&BTreeSet<i32>>,
+    ) -> Result<Vec<(i32, f32)>> {
+        let query: Vec<f32> = query.iter().map(|&sample| f32::from(sample)).collect();
+        self.knn_search_filtered(field, &query, k, ef, allowed)
+    }
+
     /// The `k` documents nearest `query` in `field` that are in `allowed`.
     ///
     /// Each segment is searched through its HNSW graph when the segment has one,
@@ -571,6 +602,7 @@ impl IndexReader {
             let Some(dims) = info.vector_dimensions() else {
                 continue;
             };
+            let encoding = info.vector_encoding().unwrap_or(VectorEncoding::Float32);
             if query.len() != dims {
                 return Err(Error::illegal_argument(format!(
                     "query vector has {} dimensions but field \"{field}\" has {dims}",
@@ -595,7 +627,7 @@ impl IndexReader {
             {
                 let distance = |local: i32| -> f32 {
                     match vectors.and_then(|reader| reader.vector(number, local)) {
-                        Some(vector) => -similarity.compare(&vector, query),
+                        Some(vector) => -similarity.compare_values(encoding, &vector, query),
                         None => f32::INFINITY,
                     }
                 };
@@ -612,7 +644,10 @@ impl IndexReader {
                     continue;
                 }
                 if let Some(vector) = vectors.and_then(|reader| reader.vector(number, local)) {
-                    scored.push((base + local, similarity.compare(&vector, query)));
+                    scored.push((
+                        base + local,
+                        similarity.compare_values(encoding, &vector, query),
+                    ));
                 }
             }
         }

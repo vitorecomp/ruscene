@@ -1,10 +1,16 @@
 //! Flat vector values, a dense-vector analog of Lucene's `Lucene90VectorFormat`.
 //!
-//! A vector field stores one fixed-width `f32` vector per document so that
+//! A vector field stores one fixed-width vector per document so that
 //! nearest-neighbour queries can be answered from an index instead of a field
 //! linear scan. The pairing mirrors Lucene: a `.vem` **metadata** file lists
 //! each field's shape and where its vectors live, and a `.vec` **data** file
-//! holds the raw little-endian `f32` payloads.
+//! holds the raw payloads.
+//!
+//! A field's samples are either little-endian `f32` values (`Float32`, four
+//! bytes each) or signed 8-bit integers (`Byte`, one byte each); the
+//! [`VectorEncoding`] recorded in the metadata says which. Byte samples are
+//! exposed internally as the exact integer they represent, so both encodings
+//! flow through the same `f32`-valued API.
 //!
 //! The layout is this port's own-native serialization, not Lucene's byte
 //! compatible framing. Vectors are addressed by their 0-based ordinal within a
@@ -17,14 +23,14 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::index::VectorSimilarityFunction;
+use crate::index::{VectorEncoding, VectorSimilarityFunction};
 use crate::store::{ByteArrayDataInput, ByteArrayDataOutput, DataInput, DataOutput};
 
 /// Codec name recorded in the `.vem` header.
 pub const VECTOR_VALUES_CODEC: &str = "RusceneVectors";
 
 /// Format version recorded in the `.vem` header.
-pub const VECTOR_VALUES_VERSION: i32 = 1;
+pub const VECTOR_VALUES_VERSION: i32 = 2;
 
 /// One field's dense vectors, ready to be written.
 #[derive(Clone, Debug)]
@@ -33,9 +39,12 @@ pub struct FieldVectors {
     pub field_number: i32,
     /// The number of dimensions each vector has.
     pub dims: usize,
+    /// The element type the samples are stored as.
+    pub encoding: VectorEncoding,
     /// How the field's vectors are compared for similarity.
     pub similarity: VectorSimilarityFunction,
-    /// Each vector paired with its document number, in ascending doc order.
+    /// Each vector paired with its document number, in ascending doc order. A
+    /// byte field's samples are the exact integer value each `i8` represents.
     pub vectors: Vec<(Vec<f32>, i32)>,
 }
 
@@ -50,9 +59,10 @@ pub struct VectorValuesFiles {
 
 /// Encodes `fields` into a vector metadata and data payload.
 ///
-/// The `.vec` payload holds, per field, `count * dims` little-endian `f32`
-/// values in ascending document order. The `.vem` payload records each field's
-/// number, dimensions, similarity, vector count, the offset and length of its
+/// The `.vec` payload holds, per field, `count * dims` samples in ascending
+/// document order, four little-endian bytes each for `Float32` fields and one
+/// byte each for `Byte` fields. The `.vem` payload records each field's number,
+/// dimensions, encoding, similarity, vector count, the offset and length of its
 /// slice of `.vec`, and the ascending document ids that own those vectors.
 pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
     let mut vec_data = Vec::new();
@@ -92,14 +102,13 @@ pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
                     field.dims
                 )));
             }
-            for value in *vector {
-                vec_data.extend_from_slice(&value.to_le_bytes());
-            }
+            write_vector(&mut vec_data, field, vector)?;
         }
         let byte_len = vec_data.len() - offset;
 
         vem.write_vint(field.field_number)?;
         vem.write_vint(field.dims as i32)?;
+        vem.write_vint(field.encoding.code())?;
         vem.write_vint(field.similarity.code())?;
         vem.write_vlong(ordered.len() as i64)?;
         vem.write_vlong(offset as i64)?;
@@ -114,6 +123,31 @@ pub fn write_all(fields: &[FieldVectors]) -> Result<VectorValuesFiles> {
     })
 }
 
+/// Appends one vector's samples to the `.vec` payload under `field.encoding`.
+fn write_vector(data: &mut Vec<u8>, field: &FieldVectors, vector: &[f32]) -> Result<()> {
+    match field.encoding {
+        VectorEncoding::Float32 => {
+            for value in vector {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        VectorEncoding::Byte => {
+            for value in vector {
+                // Fail closed rather than let an out-of-range `f32` saturate
+                // silently in the cast below.
+                if value.trunc() != *value || !(-128.0..=127.0).contains(value) {
+                    return Err(Error::corrupt(format!(
+                        "byte vector sample {value} in field {} is not an integer in -128..=127",
+                        field.field_number
+                    )));
+                }
+                data.push(*value as i8 as u8);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads the vector metadata and data built by [`write_all`].
 pub struct VectorValuesReader {
     fields: BTreeMap<i32, FieldMeta>,
@@ -124,6 +158,7 @@ pub struct VectorValuesReader {
 #[derive(Clone, Debug)]
 struct FieldMeta {
     dims: usize,
+    encoding: VectorEncoding,
     similarity: VectorSimilarityFunction,
     /// The document ids that have a vector, in ascending order.
     docs: Vec<i32>,
@@ -134,8 +169,8 @@ impl VectorValuesReader {
     /// Opens a reader over a `.vem` metadata payload and `.vec` data payload.
     ///
     /// Errors when the metadata is truncated, when a field's dimensions are
-    /// non-positive, when a similarity code is unknown, or when a field's
-    /// recorded slice does not fit exactly within the `.vec` payload.
+    /// non-positive, when an encoding or similarity code is unknown, or when a
+    /// field's recorded slice does not fit exactly within the `.vec` payload.
     pub fn open(vem: &[u8], vec: &[u8]) -> Result<VectorValuesReader> {
         let mut input = ByteArrayDataInput::new(vem.to_vec());
         let field_count = input.read_vint()?;
@@ -148,6 +183,7 @@ impl VectorValuesReader {
         for _ in 0..field_count {
             let field_number = input.read_vint()?;
             let dims = input.read_vint()?;
+            let encoding_code = input.read_vint()?;
             let similarity_code = input.read_vint()?;
             let vector_count = input.read_vlong()?;
             let offset = input.read_vlong()?;
@@ -158,6 +194,7 @@ impl VectorValuesReader {
                     "invalid vector dims for field {field_number}: {dims}"
                 )));
             }
+            let encoding = VectorEncoding::from_code(encoding_code)?;
             let similarity = VectorSimilarityFunction::from_code(similarity_code)?;
             if vector_count < 0 || offset < 0 || byte_len < 0 {
                 return Err(Error::corrupt(format!(
@@ -171,7 +208,7 @@ impl VectorValuesReader {
 
             let expected = vector_count
                 .checked_mul(dims)
-                .and_then(|count| count.checked_mul(4))
+                .and_then(|count| count.checked_mul(encoding.byte_size()))
                 .ok_or_else(|| Error::corrupt("vector data length overflows"))?;
             if byte_len != expected {
                 return Err(Error::corrupt(format!(
@@ -203,6 +240,7 @@ impl VectorValuesReader {
                 field_number,
                 FieldMeta {
                     dims,
+                    encoding,
                     similarity,
                     docs,
                     offset,
@@ -230,24 +268,33 @@ impl VectorValuesReader {
         self.fields.get(&field_number).map(|meta| meta.similarity)
     }
 
+    /// The element encoding of `field_number`, if the field exists.
+    pub fn encoding(&self, field_number: i32) -> Option<VectorEncoding> {
+        self.fields.get(&field_number).map(|meta| meta.encoding)
+    }
+
     /// The vector of document `doc` in `field_number`.
     ///
-    /// Returns `None` when the field is absent or `doc` has no vector.
+    /// Returns `None` when the field is absent or `doc` has no vector. A byte
+    /// field's samples are returned as the exact integer value each `i8`
+    /// represents; use [`encoding`](Self::encoding) to tell the two apart.
     pub fn vector(&self, field_number: i32, doc: i32) -> Option<Vec<f32>> {
         let meta = self.fields.get(&field_number)?;
         let ordinal = meta.docs.binary_search(&doc).ok()?;
-        let start = meta.offset + ordinal * meta.dims * 4;
-        let end = start + meta.dims * 4;
+        let width = meta.encoding.byte_size();
+        let start = meta.offset + ordinal * meta.dims * width;
+        let end = start + meta.dims * width;
         let bytes = self.vec.get(start..end)?;
-        // `end - start == dims * 4`, so `as_chunks` leaves no remainder.
-        Some(
-            bytes
+        Some(match meta.encoding {
+            // `end - start == dims * 4`, so `as_chunks` leaves no remainder.
+            VectorEncoding::Float32 => bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect(),
-        )
+            VectorEncoding::Byte => bytes.iter().map(|byte| *byte as i8 as f32).collect(),
+        })
     }
 
     /// The document ids that have a vector in `field_number`, ascending.
@@ -267,6 +314,7 @@ mod tests {
             FieldVectors {
                 field_number: 0,
                 dims: 3,
+                encoding: VectorEncoding::Float32,
                 similarity: VectorSimilarityFunction::Euclidean,
                 vectors: vec![
                     (vec![f32::NAN, -0.0, 1.5], 0),
@@ -276,6 +324,7 @@ mod tests {
             FieldVectors {
                 field_number: 5,
                 dims: 2,
+                encoding: VectorEncoding::Float32,
                 similarity: VectorSimilarityFunction::Cosine,
                 vectors: vec![(vec![0.0, -0.0], 0)],
             },
@@ -324,6 +373,7 @@ mod tests {
         let files = write_all(&[FieldVectors {
             field_number: 7,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::DotProduct,
             vectors: vec![(vec![1.0, -2.5], 0)],
         }])
@@ -350,7 +400,24 @@ mod tests {
         vem.write_vint(1).unwrap(); // field count
         vem.write_vint(0).unwrap(); // field number
         vem.write_vint(2).unwrap(); // dims
+        vem.write_vint(VectorEncoding::Float32.code()).unwrap();
         vem.write_vint(9).unwrap(); // not a known similarity code
+        vem.write_vlong(1).unwrap(); // vector count
+        vem.write_vlong(0).unwrap(); // offset
+        vem.write_vlong(8).unwrap(); // byte length
+        vem.write_vlong(0).unwrap(); // doc id
+        let vec = vec![0u8; 8];
+        assert!(VectorValuesReader::open(&vem.into_bytes(), &vec).is_err());
+    }
+
+    #[test]
+    fn unknown_encoding_code_is_rejected() {
+        let mut vem = ByteArrayDataOutput::new();
+        vem.write_vint(1).unwrap(); // field count
+        vem.write_vint(0).unwrap(); // field number
+        vem.write_vint(2).unwrap(); // dims
+        vem.write_vint(5).unwrap(); // not a known encoding code
+        vem.write_vint(0).unwrap(); // similarity code
         vem.write_vlong(1).unwrap(); // vector count
         vem.write_vlong(0).unwrap(); // offset
         vem.write_vlong(8).unwrap(); // byte length
@@ -364,6 +431,7 @@ mod tests {
         let files = write_all(&[FieldVectors {
             field_number: 0,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             // Doc 1 has no vector; the reader must still map docs 0 and 2.
             vectors: vec![(vec![1.0, 2.0], 0), (vec![3.0, 4.0], 2)],
@@ -398,6 +466,7 @@ mod tests {
         let zero_dims = FieldVectors {
             field_number: 0,
             dims: 0,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             vectors: Vec::new(),
         };
@@ -406,9 +475,61 @@ mod tests {
         let wrong_length = FieldVectors {
             field_number: 0,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             vectors: vec![(vec![1.0], 0)],
         };
         assert!(write_all(&[wrong_length]).is_err());
+    }
+
+    #[test]
+    fn byte_fields_round_trip_one_byte_per_dimension() {
+        let files = write_all(&[FieldVectors {
+            field_number: 2,
+            dims: 3,
+            encoding: VectorEncoding::Byte,
+            similarity: VectorSimilarityFunction::DotProduct,
+            vectors: vec![(vec![-128.0, 0.0, 127.0], 4), (vec![1.0, -2.0, 3.0], 9)],
+        }])
+        .unwrap();
+
+        // 2 vectors x 3 dimensions x 1 byte each.
+        assert_eq!(
+            files.vec,
+            vec![0x80, 0x00, 0x7f, 0x01, 0xfe, 0x03],
+            "one byte per sample, two's complement"
+        );
+
+        let reader = VectorValuesReader::open(&files.vem, &files.vec).unwrap();
+        assert_eq!(reader.encoding(2), Some(VectorEncoding::Byte));
+        assert_eq!(
+            reader.similarity(2),
+            Some(VectorSimilarityFunction::DotProduct)
+        );
+        assert_eq!(reader.dims(2), Some(3));
+        assert_eq!(reader.vector(2, 4), Some(vec![-128.0, 0.0, 127.0]));
+        assert_eq!(reader.vector(2, 9), Some(vec![1.0, -2.0, 3.0]));
+        assert_eq!(reader.vector(2, 5), None);
+    }
+
+    #[test]
+    fn a_byte_field_rejects_a_non_integer_sample() {
+        let field = FieldVectors {
+            field_number: 0,
+            dims: 2,
+            encoding: VectorEncoding::Byte,
+            similarity: VectorSimilarityFunction::Euclidean,
+            vectors: vec![(vec![1.5, 0.0], 0)],
+        };
+        assert!(write_all(&[field]).is_err());
+
+        let too_large = FieldVectors {
+            field_number: 0,
+            dims: 1,
+            encoding: VectorEncoding::Byte,
+            similarity: VectorSimilarityFunction::Euclidean,
+            vectors: vec![(vec![200.0], 0)],
+        };
+        assert!(write_all(&[too_large]).is_err());
     }
 }

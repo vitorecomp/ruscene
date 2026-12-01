@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::store::{DataInput, DataOutput};
 
-use super::VectorSimilarityFunction;
+use super::{VectorEncoding, VectorSimilarityFunction};
 
 /// Bit flags packed into the `bits` byte of a serialized [`FieldInfo`].
 const BIT_STORE_TERM_VECTOR: u8 = 0x01;
@@ -217,6 +217,15 @@ impl FieldInfo {
     pub fn vector_similarity(&self) -> Option<VectorSimilarityFunction> {
         let code = self.attribute("vector_similarity")?.parse().ok()?;
         VectorSimilarityFunction::from_code(code).ok()
+    }
+
+    /// The recorded vector element encoding, if any.
+    ///
+    /// Absent for a field indexed before the encoding was recorded, in which
+    /// case [`Float32`](VectorEncoding::Float32) is the implied default.
+    pub fn vector_encoding(&self) -> Option<VectorEncoding> {
+        let code = self.attribute("vector_encoding")?.parse().ok()?;
+        VectorEncoding::from_code(code).ok()
     }
 
     /// Whether this field carries dense vector values.

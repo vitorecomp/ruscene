@@ -7,12 +7,13 @@ use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, CombinedFieldQuery, ConstantScoreQuery,
     DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery,
     FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
-    IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
-    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    QueryParser, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery,
-    SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery,
-    TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery,
-    TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery, KnnFloatVectorQuery, LongRange,
+    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
+    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SortField, SpanContainingQuery,
+    SpanFirstQuery, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery,
+    SpanWithinQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
+    ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector,
+    WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -2308,6 +2309,75 @@ fn knn_float_vector_query_returns_the_nearest_documents() {
     assert_eq!(
         searcher
             .search(&KnnFloatVectorQuery::new("body", vec![1.0, 0.0], 3), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+}
+
+#[test]
+fn knn_byte_vector_query_uses_integer_similarity() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Byte samples, including negatives, indexed with dot-product similarity.
+    let corpus: [[i8; 3]; 4] = [[100, 100, 0], [-100, -100, 0], [1, 2, 3], [0, 0, 0]];
+    for (index, vector) in corpus.iter().enumerate() {
+        let mut document = Document::new();
+        document.add(Field::byte_vector(
+            "v",
+            vector,
+            VectorSimilarityFunction::DotProduct,
+        ));
+        document.add(Field::string(
+            "tag",
+            if index % 2 == 0 { "keep" } else { "drop" },
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Lucene's byte dot product is `0.5 + dot / (dims * 2^15)`, centred on 0.5
+    // rather than a raw product: doc 0 scores highest, then the small positive
+    // vector, the zero vector, and finally the negative vector below 0.5.
+    let query = vec![100i8, 100, 0];
+    let top = searcher
+        .search(&KnnByteVectorQuery::new("v", query.clone(), 2), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![0, 2]);
+    assert!((top.score_docs[0].score - (0.5 + 20000.0 / 98304.0)).abs() < 1e-6);
+    assert!(top.score_docs[0].score > top.score_docs[1].score);
+
+    let all = searcher
+        .search(&KnnByteVectorQuery::new("v", query.clone(), 4), 10)
+        .unwrap();
+    assert_eq!(all.doc_ids(), vec![0, 2, 3, 1]);
+    assert_eq!(all.score_docs[2].score, 0.5);
+    assert!(all.score_docs[3].score < 0.5);
+
+    // A filter restricts the candidates, and the graph walk still finds the
+    // surviving nearest document.
+    let filtered = searcher
+        .search(
+            &KnnByteVectorQuery::new("v", query.clone(), 4)
+                .with_filter(TermQuery::new("tag", "keep")),
+            10,
+        )
+        .unwrap();
+    assert_eq!(filtered.doc_ids(), vec![0, 2]);
+
+    // k = 0 and a field with no vectors match nothing.
+    assert_eq!(
+        searcher
+            .search(&KnnByteVectorQuery::new("v", vec![1i8, 0, 0], 0), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    assert_eq!(
+        searcher
+            .search(&KnnByteVectorQuery::new("missing", vec![1i8, 0, 0], 3), 10)
             .unwrap()
             .total_hits,
         0

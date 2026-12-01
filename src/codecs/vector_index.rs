@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::index::VectorSimilarityFunction;
+use crate::index::{VectorEncoding, VectorSimilarityFunction};
 use crate::store::{ByteArrayDataInput, ByteArrayDataOutput, DataInput, DataOutput};
 use crate::util::hnsw::{HnswBuilder, HnswConfig};
 
@@ -26,7 +26,7 @@ use super::vector_values::FieldVectors;
 pub const VECTOR_INDEX_CODEC: &str = "RusceneVectorIndex";
 
 /// Format version recorded in the `.vex` header.
-pub const VECTOR_INDEX_VERSION: i32 = 1;
+pub const VECTOR_INDEX_VERSION: i32 = 2;
 
 /// The default maximum number of neighbours per node (Lucene's `M`).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 16;
@@ -53,6 +53,8 @@ pub struct FieldVectorGraph {
     pub field_number: i32,
     /// The number of dimensions of the field's vectors.
     pub dims: usize,
+    /// The element type the field's vectors are stored as.
+    pub encoding: VectorEncoding,
     /// How the field's vectors are compared for similarity.
     pub similarity: VectorSimilarityFunction,
     /// The maximum number of neighbours kept per node (`M`).
@@ -82,6 +84,7 @@ pub fn write_all(fields: &[FieldVectorGraph]) -> Result<Vec<u8>> {
         }
         out.write_vint(field.field_number)?;
         out.write_vint(field.dims as i32)?;
+        out.write_vint(field.encoding.code())?;
         out.write_vint(field.similarity.code())?;
         out.write_vint(field.max_connections as i32)?;
         out.write_vint(field.beam_width as i32)?;
@@ -127,8 +130,9 @@ pub fn build_graph(
     max_connections: usize,
     beam_width: usize,
 ) -> FieldVectorGraph {
+    let encoding = field.encoding;
     let similarity = field.similarity;
-    let metric = move |a: &[f32], b: &[f32]| -similarity.compare(a, b);
+    let metric = move |a: &[f32], b: &[f32]| -similarity.compare_values(encoding, a, b);
     let mut builder = HnswBuilder::new(HnswConfig::new(max_connections, beam_width), metric);
 
     // The document id that owns each inserted ordinal.
@@ -167,6 +171,7 @@ pub fn build_graph(
     FieldVectorGraph {
         field_number: field.field_number,
         dims: field.dims,
+        encoding,
         similarity,
         max_connections,
         beam_width,
@@ -184,6 +189,7 @@ pub struct VectorIndexReader {
 #[derive(Clone, Debug)]
 struct FieldGraph {
     dims: usize,
+    encoding: VectorEncoding,
     similarity: VectorSimilarityFunction,
     max_connections: usize,
     beam_width: usize,
@@ -218,6 +224,7 @@ impl VectorIndexReader {
         for _ in 0..field_count {
             let field_number = input.read_vint()?;
             let dims = input.read_vint()?;
+            let encoding_code = input.read_vint()?;
             let similarity_code = input.read_vint()?;
             let max_connections = input.read_vint()?;
             let beam_width = input.read_vint()?;
@@ -229,6 +236,7 @@ impl VectorIndexReader {
                     "invalid vector index dims for field {field_number}: {dims}"
                 )));
             }
+            let encoding = VectorEncoding::from_code(encoding_code)?;
             let similarity = VectorSimilarityFunction::from_code(similarity_code)?;
             if max_connections < 0 || beam_width < 0 || node_count < 0 {
                 return Err(Error::corrupt(format!(
@@ -301,6 +309,7 @@ impl VectorIndexReader {
                 field_number,
                 FieldGraph {
                     dims,
+                    encoding,
                     similarity,
                     max_connections,
                     beam_width,
@@ -326,6 +335,11 @@ impl VectorIndexReader {
     /// The similarity function of `field_number`, if the field exists.
     pub fn similarity(&self, field_number: i32) -> Option<VectorSimilarityFunction> {
         self.fields.get(&field_number).map(|graph| graph.similarity)
+    }
+
+    /// The element encoding of `field_number`, if the field exists.
+    pub fn encoding(&self, field_number: i32) -> Option<VectorEncoding> {
+        self.fields.get(&field_number).map(|graph| graph.encoding)
     }
 
     /// The maximum connections per node, if the field exists.
@@ -489,6 +503,7 @@ mod tests {
         vec![FieldVectorGraph {
             field_number: 3,
             dims: 4,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Cosine,
             max_connections: 16,
             beam_width: 100,
@@ -521,6 +536,7 @@ mod tests {
         assert_eq!(reader.field_numbers(), vec![3]);
         assert_eq!(reader.dims(3), Some(4));
         assert_eq!(reader.similarity(3), Some(VectorSimilarityFunction::Cosine));
+        assert_eq!(reader.encoding(3), Some(VectorEncoding::Float32));
         assert_eq!(reader.max_connections(3), Some(16));
         assert_eq!(reader.beam_width(3), Some(100));
         assert_eq!(reader.entry_point(3), Some(1));
@@ -551,6 +567,7 @@ mod tests {
         let empty_field = FieldVectorGraph {
             field_number: 0,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             max_connections: 4,
             beam_width: 8,
@@ -569,6 +586,7 @@ mod tests {
         let bad = FieldVectorGraph {
             field_number: 0,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             max_connections: 4,
             beam_width: 8,
@@ -587,6 +605,7 @@ mod tests {
         let bad = FieldVectorGraph {
             field_number: 0,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             max_connections: 4,
             beam_width: 8,
@@ -614,6 +633,7 @@ mod tests {
         let field = FieldVectors {
             field_number: 2,
             dims: 2,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             vectors: vec![
                 (vec![0.0, 0.0], 3),
@@ -651,6 +671,7 @@ mod tests {
         let field = FieldVectors {
             field_number: 0,
             dims: 4,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Cosine,
             vectors: Vec::new(),
         };
@@ -666,6 +687,7 @@ mod tests {
         let field = FieldVectors {
             field_number: 1,
             dims: 1,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             vectors: vec![
                 (vec![0.0], 0),
@@ -700,6 +722,7 @@ mod tests {
         let field = FieldVectors {
             field_number: 0,
             dims: 1,
+            encoding: VectorEncoding::Float32,
             similarity: VectorSimilarityFunction::Euclidean,
             vectors: (0..5).map(|doc| (vec![doc as f32], doc)).collect(),
         };
@@ -713,6 +736,42 @@ mod tests {
         assert_eq!(
             found.iter().map(|&(doc, _)| doc).collect::<Vec<_>>(),
             vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn build_graph_supports_byte_vectors() {
+        // Byte samples carried as their exact integer value in an `f32`.
+        let field = FieldVectors {
+            field_number: 1,
+            dims: 2,
+            encoding: VectorEncoding::Byte,
+            similarity: VectorSimilarityFunction::Euclidean,
+            vectors: vec![
+                (vec![0.0, 0.0], 0),
+                (vec![1.0, 1.0], 1),
+                (vec![2.0, 2.0], 2),
+                (vec![3.0, 3.0], 3),
+            ],
+        };
+        let graph = build_graph(&field, 8, 32);
+        assert_eq!(graph.encoding, VectorEncoding::Byte);
+        assert_eq!(graph.nodes.len(), 4);
+
+        let payload = write_all(std::slice::from_ref(&graph)).unwrap();
+        let reader = VectorIndexReader::open(&payload).unwrap();
+        assert_eq!(reader.encoding(1), Some(VectorEncoding::Byte));
+
+        // Distance from the byte query (0, 0): the squared integer distance.
+        let found = reader.search(1, 2, 32, &|doc| match doc {
+            0 => 0.0,
+            1 => 2.0,
+            2 => 8.0,
+            _ => 18.0,
+        });
+        assert_eq!(
+            found.iter().map(|&(doc, _)| doc).collect::<Vec<_>>(),
+            vec![0, 1]
         );
     }
 }

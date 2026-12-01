@@ -40,10 +40,10 @@ pub use more_like_this::MoreLikeThis;
 pub use query::{
     AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, CombinedFieldQuery,
     CombinedFieldQueryBuilder, ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery,
-    DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery, KnnFloatVectorQuery,
-    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
-    WildcardQuery,
+    DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery, KnnByteVectorQuery,
+    KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery,
+    Occur, PhraseQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery,
+    TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
