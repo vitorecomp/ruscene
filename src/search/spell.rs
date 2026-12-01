@@ -40,6 +40,25 @@ impl SuggestWord {
     }
 }
 
+/// When a [`DirectSpellChecker`] is allowed to return suggestions.
+///
+/// Lucene's `search.spell.SuggestMode`. The mode sets the minimum document
+/// frequency `df` a candidate must clear: `SUGGEST_ALWAYS` asks only that the
+/// term exists, `SUGGEST_MORE_POPULAR` that it is more frequent than the query
+/// term, and the default also requires the query term to be absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SuggestMode {
+    /// Suggest only when the query term is not already in the index; the
+    /// default, matching Lucene's three-argument `suggestSimilar`.
+    #[default]
+    WhenNotInIndex,
+    /// Suggest terms strictly more frequent than the query term, even if the
+    /// query term is itself in the index.
+    MorePopular,
+    /// Suggest any term close to the query, regardless of frequency.
+    Always,
+}
+
 /// Suggests alternative terms by edit distance over the index's dictionary.
 #[derive(Debug)]
 pub struct DirectSpellChecker {
@@ -115,13 +134,39 @@ impl DirectSpellChecker {
     /// document frequencies and similarity scores.
     ///
     /// Suggestions are ordered by decreasing score, then decreasing document
-    /// frequency, then lexicographically, and never include `term` itself.
+    /// frequency, then lexicographically, and never include `term` itself. This
+    /// is [`suggest_words_with_mode`](DirectSpellChecker::suggest_words_with_mode)
+    /// under [`SuggestMode::WhenNotInIndex`], Lucene's default.
     pub fn suggest_words(
         &self,
         searcher: &IndexSearcher,
         field: &str,
         term: &str,
         num_suggestions: usize,
+    ) -> Result<Vec<SuggestWord>> {
+        self.suggest_words_with_mode(
+            searcher,
+            field,
+            term,
+            num_suggestions,
+            SuggestMode::WhenNotInIndex,
+        )
+    }
+
+    /// Returns up to `num_suggestions` terms close to `term`, honoring `mode`.
+    ///
+    /// `mode` decides which candidates are eligible: [`SuggestMode::Always`]
+    /// accepts any close term, and the other two constrain the candidate's
+    /// document frequency — [`SuggestMode::MorePopular`] asks for one strictly
+    /// above the query term's, and [`SuggestMode::WhenNotInIndex`] additionally
+    /// gives up entirely when the query term is itself indexed.
+    pub fn suggest_words_with_mode(
+        &self,
+        searcher: &IndexSearcher,
+        field: &str,
+        term: &str,
+        num_suggestions: usize,
+        mode: SuggestMode,
     ) -> Result<Vec<SuggestWord>> {
         let reader = searcher.reader();
         let query = if self.lower_case_terms {
@@ -130,6 +175,17 @@ impl DirectSpellChecker {
             term.to_string()
         };
         let needle: Vec<char> = query.chars().collect();
+
+        // The query term's own frequency drives both modes that care about it.
+        let term_freq = reader.doc_freq(field, &query);
+        if mode == SuggestMode::WhenNotInIndex && term_freq > 0 {
+            return Ok(Vec::new());
+        }
+        let mode_min = match mode {
+            SuggestMode::MorePopular => term_freq + 1,
+            SuggestMode::Always | SuggestMode::WhenNotInIndex => 0,
+        };
+        let min_doc_freq = self.min_doc_freq.max(mode_min);
 
         let mut candidates: Vec<SuggestWord> = Vec::new();
         for candidate in reader.terms(field) {
@@ -141,7 +197,7 @@ impl DirectSpellChecker {
                 continue;
             }
             let doc_freq = reader.doc_freq(field, &candidate);
-            if doc_freq < self.min_doc_freq {
+            if doc_freq < min_doc_freq {
                 continue;
             }
             let score = self.distance.distance(&query, &candidate);
@@ -173,8 +229,31 @@ impl DirectSpellChecker {
         term: &str,
         num_suggestions: usize,
     ) -> Result<Vec<String>> {
+        self.suggest_similar_with_mode(
+            searcher,
+            field,
+            term,
+            num_suggestions,
+            SuggestMode::WhenNotInIndex,
+        )
+    }
+
+    /// Returns up to `num_suggestions` terms close to `term` under `mode`, best
+    /// first.
+    ///
+    /// A convenience wrapper over
+    /// [`suggest_words_with_mode`](DirectSpellChecker::suggest_words_with_mode)
+    /// that keeps only the terms.
+    pub fn suggest_similar_with_mode(
+        &self,
+        searcher: &IndexSearcher,
+        field: &str,
+        term: &str,
+        num_suggestions: usize,
+        mode: SuggestMode,
+    ) -> Result<Vec<String>> {
         Ok(self
-            .suggest_words(searcher, field, term, num_suggestions)?
+            .suggest_words_with_mode(searcher, field, term, num_suggestions, mode)?
             .into_iter()
             .map(|word| word.string)
             .collect())
@@ -622,6 +701,59 @@ mod tests {
             .suggest_similar(&searcher, "body", "QUIC", 5)
             .unwrap();
         assert!(exact.is_empty());
+    }
+
+    #[test]
+    fn suggest_mode_when_not_in_index_skips_known_terms() {
+        let searcher = searcher();
+        let checker = DirectSpellChecker::new();
+        // "quick" is indexed, so the default mode returns nothing.
+        assert!(
+            checker
+                .suggest_similar(&searcher, "body", "quick", 5)
+                .unwrap()
+                .is_empty()
+        );
+        // A term that is absent falls through to the candidates as before.
+        assert!(
+            !checker
+                .suggest_similar(&searcher, "body", "quic", 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn suggest_mode_always_ignores_the_query_term_frequency() {
+        let searcher = searcher();
+        let mut suggestions = DirectSpellChecker::new()
+            .suggest_similar_with_mode(&searcher, "body", "quick", 5, SuggestMode::Always)
+            .unwrap();
+        suggestions.sort();
+        // The one-edit neighbours are offered even though the query term is in
+        // the index; the term itself still never appears.
+        assert_eq!(suggestions, vec!["quack".to_string(), "quik".to_string()]);
+    }
+
+    #[test]
+    fn suggest_mode_more_popular_requires_a_higher_frequency() {
+        let searcher = searcher();
+        let checker = DirectSpellChecker::new();
+        // "quik" and "quack" both occur once, below "quick"'s three documents,
+        // so none of its neighbours outranks it.
+        assert!(
+            checker
+                .suggest_similar_with_mode(&searcher, "body", "quick", 5, SuggestMode::MorePopular)
+                .unwrap()
+                .is_empty()
+        );
+        // From the rarer "quik", "quick" is a strictly more popular neighbour.
+        assert_eq!(
+            checker
+                .suggest_similar_with_mode(&searcher, "body", "quik", 5, SuggestMode::MorePopular)
+                .unwrap(),
+            vec!["quick".to_string()]
+        );
     }
 
     /// Compares with Lucene's own tolerance of `0.001`.
