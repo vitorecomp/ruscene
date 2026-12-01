@@ -6,6 +6,7 @@ pub mod analyzer;
 pub mod char_filter;
 pub mod compound;
 pub mod hyphenation;
+pub mod normalization;
 pub mod pattern;
 pub mod porter_stemmer;
 pub mod snowball;
@@ -28,6 +29,11 @@ pub use compound::{
 pub use hyphenation::{
     ExceptionItem, Hyphen, Hyphenation, HyphenationCompoundWordTokenFilter, HyphenationTree,
     PatternParser, TernaryTree,
+};
+pub use normalization::{
+    ArabicNormalizationFilter, ArabicNormalizer, BengaliNormalizationFilter, BengaliNormalizer,
+    HindiNormalizationFilter, HindiNormalizer, PersianNormalizationFilter, PersianNormalizer,
+    SoraniNormalizationFilter, SoraniNormalizer,
 };
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;
