@@ -126,6 +126,7 @@ pub use token_filter::{
 pub use token_filter::{
     decode_float_payload, decode_int_payload, encode_float_payload, encode_int_payload,
 };
+pub use token_stream_to_automaton::{HOLE, POS_SEP, TokenStreamToAutomaton};
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,
     NGramTokenizer, PathHierarchyTokenizer, ReversePathHierarchyTokenizer, Token, Tokenizer,

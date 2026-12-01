@@ -120,9 +120,15 @@ impl<T: Resettable + Default> RollingBuffer<T> {
     ///
     /// # Panics
     ///
-    /// Panics when `pos` is ahead of the next position to be handed out, as
-    /// Lucene's assertion does.
+    /// Panics on the same two conditions Lucene asserts: `pos` ahead of the
+    /// next position to be handed out, and `pos` older than the live window
+    /// (already freed).
     pub fn free_before(&mut self, pos: usize) {
+        assert!(
+            pos + self.count >= self.next_pos,
+            "cannot free before {pos}: positions before {start} are already freed",
+            start = self.next_pos - self.count
+        );
         assert!(
             pos <= self.next_pos,
             "cannot free before {pos}: only {next} positions have been used",
@@ -288,6 +294,20 @@ mod tests {
             buffer.free_before(3);
         }));
         assert!(outcome.is_err(), "freeing a future position must panic");
+    }
+
+    #[test]
+    fn free_before_cannot_reach_behind_the_live_window() {
+        let mut buffer = RollingBuffer::<Slot>::new();
+        for pos in 0..4 {
+            buffer.get(pos);
+        }
+        buffer.free_before(3);
+        // Positions 0..3 are gone, so asking to free before 1 is too late.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            buffer.free_before(1);
+        }));
+        assert!(outcome.is_err(), "freeing past positions must panic");
     }
 
     #[test]
