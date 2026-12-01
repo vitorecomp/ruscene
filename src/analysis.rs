@@ -13,6 +13,7 @@ pub mod light_stemmers;
 pub mod normalization;
 pub mod pattern;
 pub mod porter_stemmer;
+pub mod rslp;
 pub mod snowball;
 pub mod standard_analyzer;
 pub mod stemmers;
