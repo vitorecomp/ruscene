@@ -160,13 +160,28 @@ impl SegmentWriter {
     }
 
     /// Returns (creating if needed) the number for `name`, recording its schema.
+    ///
+    /// A field name can appear in several fields of one document with different
+    /// aspects — Lucene's `LatLonPoint` and `LatLonDocValuesField`, for
+    /// instance, share a name and one [`FieldInfo`]. Each later field therefore
+    /// merges its schema into the record rather than being ignored, and a
+    /// conflicting doc values type is rejected.
     fn field_number(&mut self, name: &str, field_type: FieldType) -> Result<i32> {
-        if let Some(number) = self.numbers.number(name) {
-            return Ok(number);
-        }
         let number = self.numbers.add_or_get(name);
-        let mut info = FieldInfo::new(name, number, field_type.index_options());
-        info.set_doc_values_type(field_type.doc_values_type())?;
+        if self.infos.iter().all(|info| info.name() != name) {
+            self.infos
+                .push(FieldInfo::new(name, number, field_type.index_options()));
+        }
+        let info = self
+            .infos
+            .iter_mut()
+            .find(|info| info.name() == name)
+            .expect("field info was just pushed");
+        // Only a field that declares doc values updates the record: passing
+        // `None` would clear a type an earlier field with the same name set.
+        if field_type.doc_values_type() != DocValuesType::None {
+            info.set_doc_values_type(field_type.doc_values_type())?;
+        }
         if field_type.is_indexed() {
             if field_type.omits_norms() {
                 info.set_omits_norms()?;
@@ -193,7 +208,6 @@ impl SegmentWriter {
                 field_type.vector_similarity().code().to_string(),
             );
         }
-        self.infos.push(info);
         Ok(number)
     }
 

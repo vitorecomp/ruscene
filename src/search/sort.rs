@@ -20,7 +20,11 @@ use super::{IndexSearcher, ScoreDoc};
 pub type NumericSortColumn = (String, Vec<Option<i64>>);
 
 /// One key in a [`Sort`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`PartialEq`] and [`Eq`] are implemented by hand rather than derived so the
+/// [`Distance`](SortField::Distance) variant's `f64` centre can be compared
+/// bitwise, keeping the type totally ordered.
+#[derive(Clone, Debug)]
 pub enum SortField {
     /// Sort by relevance score, highest first.
     Score,
@@ -63,7 +67,97 @@ pub enum SortField {
         /// Whether the order is descending.
         reverse: bool,
     },
+    /// Sort by distance from a fixed point, Lucene's `LatLonPointSortField`.
+    ///
+    /// The field must hold latitude/longitude doc values (see
+    /// [`lat_lon_doc_values_field`](crate::document::lat_lon_doc_values::lat_lon_doc_values_field)).
+    /// A document with several locations sorts by its closest one, and one
+    /// without any sorts last.
+    Distance {
+        /// The field name.
+        field: String,
+        /// The latitude of the centre to measure from.
+        latitude: f64,
+        /// The longitude of the centre to measure from.
+        longitude: f64,
+        /// Whether the far documents come first.
+        reverse: bool,
+    },
 }
+
+impl PartialEq for SortField {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (SortField::Score, SortField::Score) | (SortField::Doc, SortField::Doc) => true,
+            (
+                SortField::Numeric {
+                    field: a,
+                    reverse: ar,
+                },
+                SortField::Numeric {
+                    field: b,
+                    reverse: br,
+                },
+            )
+            | (
+                SortField::Sorted {
+                    field: a,
+                    reverse: ar,
+                },
+                SortField::Sorted {
+                    field: b,
+                    reverse: br,
+                },
+            ) => a == b && ar == br,
+            (
+                SortField::SortedSet {
+                    field: a,
+                    max: am,
+                    reverse: ar,
+                },
+                SortField::SortedSet {
+                    field: b,
+                    max: bm,
+                    reverse: br,
+                },
+            )
+            | (
+                SortField::SortedNumeric {
+                    field: a,
+                    max: am,
+                    reverse: ar,
+                },
+                SortField::SortedNumeric {
+                    field: b,
+                    max: bm,
+                    reverse: br,
+                },
+            ) => a == b && am == bm && ar == br,
+            (
+                SortField::Distance {
+                    field: a,
+                    latitude: ala,
+                    longitude: alo,
+                    reverse: ar,
+                },
+                SortField::Distance {
+                    field: b,
+                    latitude: bla,
+                    longitude: blo,
+                    reverse: br,
+                },
+            ) => {
+                a == b
+                    && ala.to_bits() == bla.to_bits()
+                    && alo.to_bits() == blo.to_bits()
+                    && ar == br
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SortField {}
 
 impl SortField {
     /// Sorts by relevance score.
@@ -110,13 +204,25 @@ impl SortField {
         }
     }
 
+    /// Sorts ascending by distance from a point, Lucene's
+    /// `LatLonDocValuesField.newDistanceSort`.
+    pub fn distance(field: impl Into<String>, latitude: f64, longitude: f64) -> Self {
+        SortField::Distance {
+            field: field.into(),
+            latitude,
+            longitude,
+            reverse: false,
+        }
+    }
+
     /// Reverses this field's order.
     pub fn reversed(mut self) -> Self {
         match &mut self {
             SortField::Numeric { reverse, .. }
             | SortField::Sorted { reverse, .. }
             | SortField::SortedSet { reverse, .. }
-            | SortField::SortedNumeric { reverse, .. } => {
+            | SortField::SortedNumeric { reverse, .. }
+            | SortField::Distance { reverse, .. } => {
                 *reverse = !*reverse;
             }
             SortField::Score | SortField::Doc => {}
@@ -213,6 +319,28 @@ impl SortField {
                     ordering
                 }
             }
+            SortField::Distance {
+                field,
+                latitude,
+                longitude,
+                reverse,
+            } => {
+                let reader = searcher.reader();
+                // A document without a location is treated as infinitely far,
+                // Lucene's missing value, so it sorts last.
+                let value_of = |doc: i32| -> f64 {
+                    crate::document::lat_lon_doc_values::closest_distance(
+                        reader, doc, field, *latitude, *longitude,
+                    )
+                    .unwrap_or(f64::INFINITY)
+                };
+                let ordering = value_of(a.doc).total_cmp(&value_of(b.doc));
+                if *reverse {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
         }
     }
 }
@@ -262,6 +390,14 @@ impl Sort {
     pub fn by_sorted_numeric(field: impl Into<String>) -> Self {
         Sort {
             fields: vec![SortField::sorted_numeric(field)],
+        }
+    }
+
+    /// Sorts by distance from a point, Lucene's
+    /// `LatLonDocValuesField.newDistanceSort`.
+    pub fn by_distance(field: impl Into<String>, latitude: f64, longitude: f64) -> Self {
+        Sort {
+            fields: vec![SortField::distance(field, latitude, longitude)],
         }
     }
 
