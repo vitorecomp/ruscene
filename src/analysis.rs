@@ -5,6 +5,7 @@
 pub mod analyzer;
 pub mod char_filter;
 pub mod compound;
+pub mod hyphenation;
 pub mod pattern;
 pub mod porter_stemmer;
 pub mod snowball;
@@ -23,6 +24,10 @@ pub use char_filter::{
 pub use compound::{
     DEFAULT_MAX_SUBWORD_SIZE, DEFAULT_MIN_SUBWORD_SIZE, DEFAULT_MIN_WORD_SIZE,
     DictionaryCompoundWordTokenFilter, TOKEN_TYPE_SUBWORD, WordSet,
+};
+pub use hyphenation::{
+    ExceptionItem, Hyphen, Hyphenation, HyphenationCompoundWordTokenFilter, HyphenationTree,
+    PatternParser, TernaryTree,
 };
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;

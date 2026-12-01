@@ -100,7 +100,11 @@ type Subword = (usize, usize);
 /// `min_word_size` code points long, `decompose` is asked for subwords and each
 /// one is emitted as an extra token that shares the original's position, its
 /// offsets and its remaining attributes, and carries [`TOKEN_TYPE_SUBWORD`].
-fn decompose_tokens<F>(tokens: Vec<Token>, min_word_size: usize, decompose: F) -> Vec<Token>
+pub(super) fn decompose_tokens<F>(
+    tokens: Vec<Token>,
+    min_word_size: usize,
+    decompose: F,
+) -> Vec<Token>
 where
     F: Fn(&[char]) -> Vec<Subword>,
 {
