@@ -1,9 +1,16 @@
-//! Term spelling suggestions, Lucene's `search.spell.DirectSpellChecker`.
+//! Term spelling suggestions, Lucene's `search.spell`.
 //!
 //! [`DirectSpellChecker`] walks a field's term dictionary, keeps the terms
 //! within a small edit distance of the query term, and returns them ordered by
 //! document frequency. It needs no separate dictionary: the index's own terms
 //! are the candidate set.
+//!
+//! The [`StringDistance`] trait and its implementations mirror Lucene's
+//! `search.spell` string metrics — plain [`LevenshteinDistance`], the
+//! transposition-aware [`LuceneLevenshteinDistance`], the n-gram
+//! [`NGramDistance`] and the [`JaroWinklerDistance`] name-similarity measure.
+
+use std::fmt;
 
 use crate::error::Result;
 
@@ -80,6 +87,328 @@ impl DirectSpellChecker {
     }
 }
 
+/// Scores how similar two strings are, Lucene's `search.spell.StringDistance`.
+///
+/// Lucene kept the `getDistance` method name when it flipped the sign of the
+/// metric, so the returned value is a **similarity**: `1.0` means the strings
+/// are identical and `0.0` means they are maximally different. Higher is more
+/// similar throughout this module.
+///
+/// Lucene compares UTF-16 code units (`String.charAt`), except for
+/// [`LuceneLevenshteinDistance`], which — like Lucene's FuzzyTermsEnum — works
+/// on full Unicode code points. The implementations here follow that split.
+pub trait StringDistance: fmt::Debug + Send + Sync {
+    /// Scores how similar `s1` and `s2` are; `1.0` is identical.
+    fn distance(&self, s1: &str, s2: &str) -> f32;
+}
+
+/// The UTF-16 code units of `value`, matching Java's `String.charAt` indexing.
+fn utf16(value: &str) -> Vec<u16> {
+    value.encode_utf16().collect()
+}
+
+/// Plain Levenshtein edit similarity, Lucene's `LevenshteinDistance`.
+///
+/// The score is `1 - edits / max(len(s1), len(s2))`, so it is in `[0, 1]`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LevenshteinDistance;
+
+impl LevenshteinDistance {
+    /// Creates a Levenshtein similarity.
+    pub const fn new() -> Self {
+        LevenshteinDistance
+    }
+}
+
+impl StringDistance for LevenshteinDistance {
+    fn distance(&self, target: &str, other: &str) -> f32 {
+        let sa = utf16(target);
+        let n = sa.len();
+        let ta = utf16(other);
+        let m = ta.len();
+        if n == 0 || m == 0 {
+            return if n == m { 1.0 } else { 0.0 };
+        }
+
+        // Two rolling rows of the dynamic-programming matrix.
+        let mut previous: Vec<usize> = (0..=n).collect();
+        let mut current = vec![0usize; n + 1];
+        for j in 1..=m {
+            let t_j = ta[j - 1];
+            current[0] = j;
+            for i in 1..=n {
+                let cost = usize::from(sa[i - 1] != t_j);
+                current[i] = (current[i - 1] + 1)
+                    .min(previous[i] + 1)
+                    .min(previous[i - 1] + cost);
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+        1.0 - (previous[n] as f32 / n.max(m) as f32)
+    }
+}
+
+/// Damerau-Levenshtein (optimal string alignment) similarity.
+///
+/// Lucene's `LuceneLevenshteinDistance`: adjacent transpositions count as a
+/// single edit and characters are full Unicode code points, matching the metric
+/// Lucene's `FuzzyTermsEnum` scores with. The score is
+/// `1 - edits / min(len(s1), len(s2))`, so it can fall outside `[0, 1]` for
+/// strings of very different lengths.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LuceneLevenshteinDistance;
+
+impl LuceneLevenshteinDistance {
+    /// Creates a Damerau-Levenshtein similarity.
+    pub const fn new() -> Self {
+        LuceneLevenshteinDistance
+    }
+}
+
+impl StringDistance for LuceneLevenshteinDistance {
+    fn distance(&self, target: &str, other: &str) -> f32 {
+        let target: Vec<u32> = target.chars().map(u32::from).collect();
+        let other: Vec<u32> = other.chars().map(u32::from).collect();
+        let n = target.len();
+        let m = other.len();
+        if n == 0 || m == 0 {
+            // Lucene returns a raw distance here rather than a similarity; the
+            // asymmetry is part of the metric's observable behaviour.
+            return if n == m { 0.0 } else { n.max(m) as f32 };
+        }
+
+        let mut d = vec![vec![0usize; m + 1]; n + 1];
+        for (i, row) in d.iter_mut().enumerate() {
+            row[0] = i;
+        }
+        for (j, cell) in d[0].iter_mut().enumerate() {
+            *cell = j;
+        }
+        for j in 1..=m {
+            let t_j = other[j - 1];
+            for i in 1..=n {
+                let cost = usize::from(target[i - 1] != t_j);
+                d[i][j] = (d[i - 1][j] + 1)
+                    .min(d[i][j - 1] + 1)
+                    .min(d[i - 1][j - 1] + cost);
+                // A transposition of the last two characters.
+                if i > 1 && j > 1 && target[i - 1] == other[j - 2] && target[i - 2] == other[j - 1]
+                {
+                    d[i][j] = d[i][j].min(d[i - 2][j - 2] + cost);
+                }
+            }
+        }
+        1.0 - (d[n][m] as f32 / m.min(n) as f32)
+    }
+}
+
+/// N-gram edit similarity, Lucene's `NGramDistance`.
+///
+/// Based on Kondrak's "N-gram similarity and distance": the strings are
+/// compared through their overlapping n-grams, with a null-character prefix of
+/// `n - 1` so the first character sits in as many n-grams as a middle one.
+/// Prefix matches are discounted so unrelated strings score `0.0`.
+#[derive(Clone, Copy, Debug)]
+pub struct NGramDistance {
+    n: usize,
+}
+
+impl Default for NGramDistance {
+    fn default() -> Self {
+        NGramDistance::bigram()
+    }
+}
+
+impl NGramDistance {
+    /// Creates an n-gram similarity using n-grams of size `n`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is `0`.
+    pub fn new(n: usize) -> Self {
+        assert!(n > 0, "ngram size must be positive");
+        NGramDistance { n }
+    }
+
+    /// Creates an n-gram similarity using bigrams, the default.
+    pub const fn bigram() -> Self {
+        NGramDistance { n: 2 }
+    }
+
+    /// The n-gram size in use.
+    pub const fn size(&self) -> usize {
+        self.n
+    }
+}
+
+impl StringDistance for NGramDistance {
+    fn distance(&self, source: &str, target: &str) -> f32 {
+        let source = utf16(source);
+        let target = utf16(target);
+        let sl = source.len();
+        let tl = target.len();
+        if sl == 0 || tl == 0 {
+            return if sl == tl { 1.0 } else { 0.0 };
+        }
+        let n = self.n;
+
+        // Shorter than one n-gram on either side: a positional character match.
+        if sl < n || tl < n {
+            let shared = (0..sl.min(tl)).filter(|&i| source[i] == target[i]).count();
+            return shared as f32 / sl.max(tl) as f32;
+        }
+
+        // `sa` is `source` prefixed with `n - 1` null characters.
+        let mut sa = vec![0u16; sl + n - 1];
+        sa[n - 1..].copy_from_slice(&source);
+
+        let mut previous: Vec<f32> = (0..=sl).map(|i| i as f32).collect();
+        let mut current = vec![0f32; sl + 1];
+        for j in 1..=tl {
+            // The j-th n-gram of `target`, null-padded at its front.
+            let gram: Vec<u16> = if j < n {
+                let mut gram = vec![0u16; n];
+                gram[n - j..].copy_from_slice(&target[..j]);
+                gram
+            } else {
+                target[j - n..j].to_vec()
+            };
+            current[0] = j as f32;
+            for i in 1..=sl {
+                let mut cost = 0usize;
+                let mut compared = n;
+                for (ni, &gram_char) in gram.iter().enumerate() {
+                    if sa[i - 1 + ni] != gram_char {
+                        cost += 1;
+                    } else if sa[i - 1 + ni] == 0 {
+                        // A match on the null prefix is discounted.
+                        compared -= 1;
+                    }
+                }
+                let edit_cost = cost as f32 / compared as f32;
+                current[i] = (current[i - 1] + 1.0)
+                    .min(previous[i] + 1.0)
+                    .min(previous[i - 1] + edit_cost);
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+        1.0 - (previous[sl] / tl.max(sl) as f32)
+    }
+}
+
+/// Jaro-Winkler name similarity, Lucene's `JaroWinklerDistance`.
+///
+/// The Jaro similarity, boosted by a bonus proportional to the length of the
+/// shared prefix once the score clears a threshold. The default threshold is
+/// `0.7`; any threshold above `1.0` disables the bonus and yields plain Jaro.
+#[derive(Clone, Copy, Debug)]
+pub struct JaroWinklerDistance {
+    threshold: f32,
+}
+
+impl Default for JaroWinklerDistance {
+    fn default() -> Self {
+        JaroWinklerDistance::new()
+    }
+}
+
+impl JaroWinklerDistance {
+    /// Creates a Jaro-Winkler similarity with Lucene's default threshold `0.7`.
+    pub const fn new() -> Self {
+        JaroWinklerDistance { threshold: 0.7 }
+    }
+
+    /// The similarity below which the Winkler prefix bonus is not applied.
+    pub const fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    /// Sets the prefix-bonus threshold.
+    ///
+    /// The bonus applies only when the plain Jaro score is at least the
+    /// threshold, so a value above `1.0` disables it and returns plain Jaro.
+    /// (Lucene's javadoc suggests a negative value for the same purpose, but its
+    /// comparison runs the other way and always boosts.)
+    pub fn with_threshold(mut self, threshold: f32) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    /// The Jaro match window: half the longer string, minus one.
+    ///
+    /// Returns `(matches, transpositions, prefix, max_len)` where
+    /// `transpositions` is already halved, matching Lucene's `matches`.
+    fn matches(s1: &[u16], s2: &[u16]) -> (usize, usize, usize, usize) {
+        let (max, min) = if s1.len() > s2.len() {
+            (s1, s2)
+        } else {
+            (s2, s1)
+        };
+        let range = (max.len() / 2).saturating_sub(1);
+
+        let mut matched_in_min = vec![false; min.len()];
+        let mut matched_in_max = vec![false; max.len()];
+        let mut matches = 0usize;
+        for mi in 0..min.len() {
+            let candidate = min[mi];
+            let start = mi.saturating_sub(range);
+            let end = (mi + range + 1).min(max.len());
+            for xi in start..end {
+                if !matched_in_max[xi] && candidate == max[xi] {
+                    matched_in_min[mi] = true;
+                    matched_in_max[xi] = true;
+                    matches += 1;
+                    break;
+                }
+            }
+        }
+
+        let min_matches: Vec<u16> = (0..min.len())
+            .filter(|&i| matched_in_min[i])
+            .map(|i| min[i])
+            .collect();
+        let max_matches: Vec<u16> = (0..max.len())
+            .filter(|&i| matched_in_max[i])
+            .map(|i| max[i])
+            .collect();
+        let transpositions = min_matches
+            .iter()
+            .zip(&max_matches)
+            .filter(|(left, right)| left != right)
+            .count();
+
+        let mut prefix = 0usize;
+        for mi in 0..min.len() {
+            if s1[mi] == s2[mi] {
+                prefix += 1;
+            } else {
+                break;
+            }
+        }
+        (matches, transpositions / 2, prefix, max.len())
+    }
+}
+
+impl StringDistance for JaroWinklerDistance {
+    fn distance(&self, s1: &str, s2: &str) -> f32 {
+        let s1 = utf16(s1);
+        let s2 = utf16(s2);
+        let (matches, transpositions, prefix, max_len) = Self::matches(&s1, &s2);
+        if matches == 0 {
+            return 0.0;
+        }
+        let m = matches as f32;
+        let jaro =
+            (m / s1.len() as f32 + m / s2.len() as f32 + (m - transpositions as f32) / m) / 3.0;
+        if jaro < self.threshold {
+            jaro
+        } else {
+            let bonus = 0.1f32.min(1.0 / max_len as f32) * prefix as f32;
+            jaro + bonus * (1.0 - jaro)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::document::{Document, Field};
@@ -131,5 +460,124 @@ mod tests {
             .suggest_similar(&searcher, "body", "quic", 5)
             .unwrap();
         assert_eq!(popular, vec!["quick".to_string()]);
+    }
+
+    /// Compares with Lucene's own tolerance of `0.001`.
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn levenshtein_distance_matches_lucene() {
+        let distance = LevenshteinDistance::new();
+        assert_close(distance.distance("al", "al"), 1.0);
+        assert_close(distance.distance("martha", "marhta"), 0.6666);
+        assert_close(distance.distance("jones", "johnson"), 0.4285);
+        assert_close(distance.distance("abcvwxyz", "cabvwxyz"), 0.75);
+        assert_close(distance.distance("dwayne", "duane"), 0.666);
+        assert_close(distance.distance("dixon", "dicksonx"), 0.5);
+        assert_close(distance.distance("six", "ten"), 0.0);
+        // Empty strings: equal is a perfect score, otherwise no similarity.
+        assert_close(distance.distance("", ""), 1.0);
+        assert_close(distance.distance("", "al"), 0.0);
+    }
+
+    #[test]
+    fn lucene_levenshtein_distance_counts_transpositions() {
+        let distance = LuceneLevenshteinDistance::new();
+        assert_close(distance.distance("al", "al"), 1.0);
+        // A single adjacent transposition, scaled by the shorter length.
+        assert_close(distance.distance("ab", "ba"), 0.5);
+        // "ab" and "bca" are distance 3, per Lucene's own documentation; with
+        // the shorter length as the divisor this drops below zero.
+        assert_close(distance.distance("ab", "bca"), -0.5);
+        // Lucene returns a raw distance in the empty case, not a similarity.
+        assert_close(distance.distance("", ""), 0.0);
+        assert_close(distance.distance("", "ab"), 2.0);
+    }
+
+    #[test]
+    fn ngram_distance_matches_lucene() {
+        let bigram = NGramDistance::new(2);
+        assert_eq!(bigram.size(), 2);
+        assert_close(bigram.distance("al", "al"), 1.0);
+        assert_close(bigram.distance("a", "a"), 1.0);
+        assert_close(bigram.distance("b", "a"), 0.0);
+        // Shorter than one n-gram on the left: a positional character match.
+        assert_close(bigram.distance("a", "aa"), 0.5);
+        assert_close(bigram.distance("martha", "marhta"), 0.6666);
+        assert_close(bigram.distance("jones", "johnson"), 0.4285);
+        assert_close(bigram.distance("natural", "contrary"), 0.25);
+        assert_close(bigram.distance("abcvwxyz", "cabvwxyz"), 0.625);
+        assert_close(bigram.distance("dwayne", "duane"), 0.5833);
+        assert_close(bigram.distance("dixon", "dicksonx"), 0.5);
+        assert_close(bigram.distance("six", "ten"), 0.0);
+        assert_close(bigram.distance("", "al"), 0.0);
+
+        let trigram = NGramDistance::new(3);
+        assert_close(trigram.distance("martha", "marhta"), 0.7222);
+        assert_close(trigram.distance("jones", "johnson"), 0.4762);
+        assert_close(trigram.distance("abcvwxyz", "cabvwxyz"), 0.5625);
+        assert_close(trigram.distance("dwayne", "duane"), 0.5277);
+    }
+
+    #[test]
+    fn jaro_winkler_distance_matches_lucene() {
+        let distance = JaroWinklerDistance::new();
+        assert_eq!(distance.threshold(), 0.7);
+        assert_eq!(distance.distance("al", "al"), 1.0);
+        assert!(distance.distance("martha", "marhta") > 0.961);
+        assert!(distance.distance("martha", "marhta") < 0.962);
+        assert!(distance.distance("jones", "johnson") > 0.832);
+        assert!(distance.distance("jones", "johnson") < 0.833);
+        assert!(distance.distance("abcvwxyz", "cabvwxyz") > 0.958);
+        assert!(distance.distance("abcvwxyz", "cabvwxyz") < 0.959);
+        assert!(distance.distance("dwayne", "duane") > 0.84);
+        assert!(distance.distance("dwayne", "duane") < 0.841);
+        assert!(distance.distance("dixon", "dicksonx") > 0.813);
+        assert!(distance.distance("dixon", "dicksonx") < 0.814);
+        assert_eq!(distance.distance("fvie", "ten"), 0.0);
+
+        // Ranking by the metric: a closer misspelling scores higher.
+        let near = distance.distance("zac ephron", "zac efron");
+        let far = distance.distance("zac ephron", "kai ephron");
+        assert!(near > far);
+    }
+
+    #[test]
+    fn jaro_winkler_threshold_disables_the_prefix_bonus() {
+        let default = JaroWinklerDistance::new();
+        // The bonus is applied only when `jaro >= threshold`; a threshold above
+        // one therefore yields the plain Jaro score.
+        let plain_jaro = JaroWinklerDistance::new().with_threshold(1.0);
+        // "martha"/"marhta" share a three-character prefix, so the default
+        // boosts the plain Jaro score while a raised threshold does not.
+        let boosted = default.distance("martha", "marhta");
+        let plain = plain_jaro.distance("martha", "marhta");
+        assert!(boosted > plain);
+        // The plain Jaro value for this pair is 0.9444…
+        assert!((plain - 0.9444).abs() < 0.001);
+    }
+
+    #[test]
+    fn string_distances_are_usable_as_trait_objects() {
+        let distances: Vec<Box<dyn StringDistance>> = vec![
+            Box::new(LevenshteinDistance::new()),
+            Box::new(LuceneLevenshteinDistance::new()),
+            Box::new(NGramDistance::bigram()),
+            Box::new(JaroWinklerDistance::new()),
+        ];
+        for distance in &distances {
+            // Every metric scores identical strings highest and symmetric pairs
+            // equally.
+            assert_close(distance.distance("abc", "abc"), 1.0);
+            assert_close(
+                distance.distance("abc", "abd"),
+                distance.distance("abd", "abc"),
+            );
+        }
     }
 }
