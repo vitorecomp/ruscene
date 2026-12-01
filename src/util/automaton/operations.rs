@@ -844,12 +844,40 @@ pub fn get_finite_strings(automaton: &Automaton, limit: usize) -> Result<Vec<Vec
             "automaton accepts infinitely many strings",
         ));
     }
+    // The walk stops one string past the cap, so a language far larger than the
+    // caller asked for is not enumerated in full just to be rejected.
+    let strings = walk_finite_strings(automaton, limit.saturating_add(1))?;
+    if strings.len() > limit {
+        return Err(too_many_strings(limit));
+    }
+    Ok(strings)
+}
+
+/// The first `limit` strings the automaton accepts, Lucene's
+/// `LimitedFiniteStringsIterator`.
+///
+/// Unlike [`get_finite_strings`] this never fails on a large language: it stops
+/// once it has `limit` strings, exactly as Lucene's iterator aborts on its cap,
+/// which is what the analyzing suggesters need to bound how many graph paths a
+/// single surface form may expand to. An infinite language therefore yields its
+/// first `limit` strings rather than an error.
+///
+/// # Errors
+///
+/// Returns [`Error::IllegalArgument`] when determinizing exceeds the state cap.
+pub fn get_finite_strings_limited(automaton: &Automaton, limit: usize) -> Result<Vec<Vec<i32>>> {
+    walk_finite_strings(automaton, limit)
+}
+
+/// Determinizes `automaton` and enumerates its accepted strings depth first,
+/// stopping once `limit` have been collected.
+fn walk_finite_strings(automaton: &Automaton, limit: usize) -> Result<Vec<Vec<i32>>> {
     let automaton = remove_dead_states(&determinize(automaton, MAX_DETERMINIZED_STATES)?);
 
     let mut strings: Vec<Vec<i32>> = Vec::new();
     if automaton.is_accept(0) {
         if strings.len() >= limit {
-            return Err(too_many_strings(limit));
+            return Ok(strings);
         }
         strings.push(Vec::new());
     }
@@ -890,7 +918,7 @@ pub fn get_finite_strings(automaton: &Automaton, limit: usize) -> Result<Vec<Vec
         path.push(label);
         if automaton.is_accept(current.dest) {
             if strings.len() >= limit {
-                return Err(too_many_strings(limit));
+                return Ok(strings);
             }
             strings.push(path.clone());
         }
@@ -1391,6 +1419,40 @@ mod tests {
         wide.finish_state(0);
         assert!(get_finite_strings(&wide, 10).is_err());
         assert_eq!(get_finite_strings(&wide, 2000).unwrap().len(), 1001);
+    }
+
+    #[test]
+    fn get_finite_strings_limited_truncates_instead_of_failing() {
+        // A wide range over the alphabet, far larger than the cap.
+        let mut wide = Automaton::new();
+        let end = wide.create_state();
+        wide.add_transition(0, end, 0, 1000);
+        wide.set_accept(end, true);
+        wide.finish_state(0);
+
+        // The unbounded reader refuses it...
+        assert!(get_finite_strings(&wide, 10).is_err());
+        // ...but the limited one hands back the first ten strings.
+        let first = get_finite_strings_limited(&wide, 10).unwrap();
+        assert_eq!(first, (0..10).map(|label| vec![label]).collect::<Vec<_>>());
+        // Asking for more than the language holds returns the whole language.
+        assert_eq!(get_finite_strings_limited(&wide, 5000).unwrap().len(), 1001);
+    }
+
+    #[test]
+    fn get_finite_strings_limited_counts_the_empty_string() {
+        // A language of one empty string: the cap of one is exactly enough.
+        let mut accepting_start = Automaton::new();
+        accepting_start.set_accept(0, true);
+        assert_eq!(
+            get_finite_strings_limited(&accepting_start, 1).unwrap(),
+            vec![Vec::<i32>::new()]
+        );
+        assert!(
+            get_finite_strings_limited(&accepting_start, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

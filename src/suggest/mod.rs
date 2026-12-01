@@ -15,7 +15,9 @@ pub mod file_dictionary;
 pub mod input;
 pub mod tst;
 
-pub use analyzing::{Path, SuggestStopFilter, intersect_prefix_paths};
+pub use analyzing::{
+    AnalyzingSuggester, EXACT_FIRST, PRESERVE_SEP, Path, SuggestStopFilter, intersect_prefix_paths,
+};
 pub use document_dictionary::DocumentDictionary;
 pub use file_dictionary::{DEFAULT_FIELD_DELIMITER, Dictionary, FileDictionary};
 pub use input::{

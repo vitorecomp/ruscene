@@ -6,10 +6,12 @@
 //! analyzed form while the suggestions come back as the original surface form.
 //!
 //! [`fst_util`] holds the automaton/FST intersection the lookup side is built
-//! on.
+//! on, and [`analyzing_suggester`] the first of the suggesters that uses it.
 
+pub mod analyzing_suggester;
 pub mod fst_util;
 pub mod suggest_stop_filter;
 
+pub use analyzing_suggester::{AnalyzingSuggester, EXACT_FIRST, PRESERVE_SEP};
 pub use fst_util::{Path, intersect_prefix_paths};
 pub use suggest_stop_filter::SuggestStopFilter;

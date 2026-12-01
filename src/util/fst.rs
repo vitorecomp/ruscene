@@ -16,5 +16,5 @@ pub mod util;
 
 pub use core::{Fst, FstCompiler};
 pub use enumerate::FstEnum;
-pub use outputs::{ByteSequenceOutputs, Outputs, PositiveIntOutputs};
+pub use outputs::{ByteSequenceOutputs, Outputs, Pair, PairOutputs, PositiveIntOutputs};
 pub use util::{TopResults, get_by_output, shortest_paths};
