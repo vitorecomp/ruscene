@@ -564,6 +564,267 @@ pub fn minus(first: &Automaton, second: &Automaton) -> Result<Automaton> {
     intersection(first, &complement(second)?)
 }
 
+/// Removes states from which no accepting state is reachable, and states not
+/// reachable from the start. The result accepts the same language.
+///
+/// Transitions into a removed state are dropped: from a kept state they could
+/// only lead to strings that are never accepted. The start state is always kept,
+/// so an empty language stays representable as a single non-accepting state.
+pub fn remove_dead_states(automaton: &Automaton) -> Automaton {
+    let num_states = automaton.num_states();
+
+    // Co-accessible states: those that can reach an accepting state.
+    let mut reverse: Vec<Vec<i32>> = vec![Vec::new(); num_states];
+    for state in 0..num_states as i32 {
+        for transition in automaton.transitions(state) {
+            reverse[transition.dest as usize].push(state);
+        }
+    }
+    let mut live = vec![false; num_states];
+    let mut stack: Vec<i32> = Vec::new();
+    for state in 0..num_states as i32 {
+        if automaton.is_accept(state) {
+            live[state as usize] = true;
+            stack.push(state);
+        }
+    }
+    while let Some(state) = stack.pop() {
+        for &predecessor in &reverse[state as usize] {
+            if !live[predecessor as usize] {
+                live[predecessor as usize] = true;
+                stack.push(predecessor);
+            }
+        }
+    }
+
+    // States reachable from the start.
+    let mut reachable = vec![false; num_states];
+    reachable[0] = true;
+    let mut stack = vec![0i32];
+    while let Some(state) = stack.pop() {
+        for transition in automaton.transitions(state) {
+            if !reachable[transition.dest as usize] {
+                reachable[transition.dest as usize] = true;
+                stack.push(transition.dest);
+            }
+        }
+    }
+
+    let kept = |state: i32| reachable[state as usize] && live[state as usize];
+
+    // Renumber the kept states, pinning the start to index 0.
+    let mut remap = vec![usize::MAX; num_states];
+    let mut result = Automaton::new();
+    remap[0] = 0;
+    let mut next = 1usize;
+    for (state, slot) in remap.iter_mut().enumerate().skip(1) {
+        if kept(state as i32) {
+            result.create_state();
+            *slot = next;
+            next += 1;
+        }
+    }
+
+    for state in 0..num_states {
+        if remap[state] == usize::MAX {
+            continue;
+        }
+        let source = remap[state] as i32;
+        result.set_accept(source, automaton.is_accept(state as i32));
+        for transition in automaton.transitions(state as i32) {
+            let dest = transition.dest as usize;
+            if remap[dest] == usize::MAX {
+                continue;
+            }
+            result.add_transition(source, remap[dest] as i32, transition.min, transition.max);
+        }
+        result.finish_state(source);
+    }
+    result
+}
+
+/// Whether the automaton accepts the empty string.
+///
+/// Lucene's `Operations.isEmptyString`: the start state is accepting, so the
+/// empty label sequence is accepted.
+pub fn is_empty_string(automaton: &Automaton) -> bool {
+    automaton.is_accept(0)
+}
+
+/// Reduces `automaton` to a minimal deterministic automaton for its language.
+///
+/// Dead states are removed and equivalent states are merged, so the result has
+/// no unreachable or indistinguishable states. The input is determinized first,
+/// so a nondeterministic automaton is accepted; the result is always
+/// deterministic and accepts exactly the same language.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] state-cap error.
+pub fn minimize(automaton: &Automaton) -> Result<Automaton> {
+    let automaton = remove_dead_states(&determinize(automaton, MAX_DETERMINIZED_STATES)?);
+    let num_states = automaton.num_states();
+
+    // The label boundaries partition the alphabet into intervals on which every
+    // state's successor is constant.
+    let mut boundaries: Vec<i32> = Vec::new();
+    for state in 0..num_states as i32 {
+        for transition in automaton.transitions(state) {
+            boundaries.push(transition.min);
+            boundaries.push(transition.max.saturating_add(1));
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let intervals: Vec<(i32, i32)> = (0..boundaries.len().saturating_sub(1))
+        .map(|window| (boundaries[window], boundaries[window + 1] - 1))
+        .collect();
+
+    // Moore's refinement: start from the accept / non-accept split and split any
+    // block whose states disagree on a successor's block.
+    let mut class: Vec<usize> = (0..num_states)
+        .map(|state| usize::from(automaton.is_accept(state as i32)))
+        .collect();
+    let mut class_count = if class.contains(&1) { 2 } else { 1 };
+
+    loop {
+        let mut ids: HashMap<Vec<usize>, usize> = HashMap::new();
+        let mut next_class = vec![0usize; num_states];
+        for state in 0..num_states {
+            let mut signature = Vec::with_capacity(intervals.len() + 1);
+            signature.push(class[state]);
+            for &(label, _) in &intervals {
+                // `0` stands for the implicit dead sink (no transition).
+                signature.push(
+                    automaton
+                        .step(state as i32, label)
+                        .map_or(0, |dest| class[dest as usize] + 1),
+                );
+            }
+            let index = ids.len();
+            next_class[state] = *ids.entry(signature).or_insert(index);
+        }
+        let new_count = ids.len();
+        class = next_class;
+        if new_count == class_count {
+            break;
+        }
+        class_count = new_count;
+    }
+
+    let mut representative = vec![usize::MAX; class_count];
+    for state in 0..num_states {
+        if representative[class[state]] == usize::MAX {
+            representative[class[state]] = state;
+        }
+    }
+
+    let mut result = Automaton::new();
+    for _ in 1..class_count {
+        result.create_state();
+    }
+    for (id, &source) in representative.iter().enumerate() {
+        let source = source as i32;
+        result.set_accept(id as i32, automaton.is_accept(source));
+        for &(min, max) in &intervals {
+            if let Some(dest) = automaton.step(source, min) {
+                result.add_transition(id as i32, class[dest as usize] as i32, min, max);
+            }
+        }
+        result.finish_state(id as i32);
+    }
+    Ok(result)
+}
+
+/// Whether the language accepted is finite.
+///
+/// A language is infinite exactly when some cycle is reachable from the start
+/// state and can still reach an accepting state: such a cycle lets a string be
+/// pumped arbitrarily many times.
+pub fn is_finite(automaton: &Automaton) -> bool {
+    let num_states = automaton.num_states();
+
+    let mut reverse: Vec<Vec<i32>> = vec![Vec::new(); num_states];
+    for state in 0..num_states as i32 {
+        for transition in automaton.transitions(state) {
+            reverse[transition.dest as usize].push(state);
+        }
+    }
+    let mut live = vec![false; num_states];
+    let mut stack: Vec<i32> = Vec::new();
+    for state in 0..num_states as i32 {
+        if automaton.is_accept(state) {
+            live[state as usize] = true;
+            stack.push(state);
+        }
+    }
+    while let Some(state) = stack.pop() {
+        for &predecessor in &reverse[state as usize] {
+            if !live[predecessor as usize] {
+                live[predecessor as usize] = true;
+                stack.push(predecessor);
+            }
+        }
+    }
+    if !live[0] {
+        // No accepted string is reachable at all, so the language is finite.
+        return true;
+    }
+
+    // Iterative depth-first search over live states, looking for a back edge.
+    // 0 = unseen, 1 = on the current path, 2 = fully explored.
+    let mut color = vec![0u8; num_states];
+    color[0] = 1;
+    let mut work: Vec<(i32, usize)> = vec![(0, 0)];
+    while let Some((state, index)) = work.pop() {
+        let transitions = automaton.transitions(state);
+        if index < transitions.len() {
+            work.push((state, index + 1));
+            let dest = transitions[index].dest;
+            if !live[dest as usize] {
+                continue;
+            }
+            match color[dest as usize] {
+                1 => return false,
+                0 => {
+                    color[dest as usize] = 1;
+                    work.push((dest, 0));
+                }
+                _ => {}
+            }
+        } else {
+            color[state as usize] = 2;
+        }
+    }
+    true
+}
+
+/// Whether two automata accept exactly the same language.
+///
+/// Computed as an emptiness test on their symmetric difference, so it holds for
+/// nondeterministic inputs too.
+///
+/// # Errors
+///
+/// Propagates the [`determinize`] / [`complement`] state-cap errors.
+pub fn same_language(first: &Automaton, second: &Automaton) -> Result<bool> {
+    let only_first = minus(first, second)?;
+    let only_second = minus(second, first)?;
+    Ok(is_empty(&union(&only_first, &only_second)?))
+}
+
+/// The language accepting `automaton`'s language one or more times.
+///
+/// Built as `L · L*`.
+///
+/// # Errors
+///
+/// Propagates the [`concatenate`] / [`repeat`] state-cap errors.
+pub fn plus(automaton: &Automaton) -> Result<Automaton> {
+    let star = repeat(automaton)?;
+    concatenate(automaton, &star)
+}
+
 /// Runs an [`Automaton`] over a sequence of code point labels.
 #[derive(Clone, Debug)]
 pub struct RunAutomaton {
@@ -799,5 +1060,125 @@ mod tests {
     fn add_transition_rejects_unknown_dest() {
         let mut automaton = Automaton::new();
         automaton.add_transition(0, 7, 0, 0);
+    }
+
+    /// An automaton accepting exactly the single label `a`.
+    fn single(a: i32) -> Automaton {
+        let mut automaton = Automaton::new();
+        let end = automaton.create_state();
+        automaton.add_transition(0, end, a, a);
+        automaton.set_accept(end, true);
+        automaton.finish_state(0);
+        automaton
+    }
+
+    #[test]
+    fn remove_dead_states_drops_unreachable_and_dead() {
+        let mut automaton = literal(b'a' as i32, b'c' as i32);
+        // A branch into a state that can never accept, plus a state nobody
+        // reaches.
+        let dead = automaton.create_state();
+        let island = automaton.create_state();
+        automaton.add_transition(0, dead, b'z' as i32, b'z' as i32);
+        automaton.add_transition(island, dead, b'q' as i32, b'q' as i32);
+        for state in 0..automaton.num_states() as i32 {
+            automaton.finish_state(state);
+        }
+
+        let pruned = remove_dead_states(&automaton);
+        assert_eq!(pruned.num_states(), 3);
+        assert!(accepts(&pruned, &[97, 99]));
+        assert!(!accepts(&pruned, &[122]));
+        assert!(same_language(&automaton, &pruned).unwrap());
+    }
+
+    #[test]
+    fn minimize_merges_indistinguishable_states() {
+        // (a|b)c: the two middle states have the same behaviour and merge.
+        let mut automaton = Automaton::new();
+        let left = automaton.create_state();
+        let right = automaton.create_state();
+        let end = automaton.create_state();
+        automaton.add_transition(0, left, b'a' as i32, b'a' as i32);
+        automaton.add_transition(0, right, b'b' as i32, b'b' as i32);
+        automaton.add_transition(left, end, b'c' as i32, b'c' as i32);
+        automaton.add_transition(right, end, b'c' as i32, b'c' as i32);
+        automaton.set_accept(end, true);
+        for state in 0..automaton.num_states() as i32 {
+            automaton.finish_state(state);
+        }
+
+        let minimal = minimize(&automaton).unwrap();
+        assert_eq!(minimal.num_states(), 3);
+        assert!(minimal.is_deterministic());
+        assert!(same_language(&automaton, &minimal).unwrap());
+        assert!(accepts(&minimal, &[97, 99]));
+        assert!(accepts(&minimal, &[98, 99]));
+        assert!(!accepts(&minimal, &[97]));
+        assert!(!accepts(&minimal, &[99, 99]));
+
+        // Minimizing an already-minimal automaton is a no-op on state count.
+        let again = minimize(&minimal).unwrap();
+        assert_eq!(again.num_states(), 3);
+    }
+
+    #[test]
+    fn minimize_keeps_the_language_of_a_union() {
+        let b = literal(b'b' as i32, b'b' as i32);
+        let c = literal(b'c' as i32, b'c' as i32);
+        let uni = union(&b, &c).unwrap();
+        let minimal = minimize(&uni).unwrap();
+        assert!(same_language(&uni, &minimal).unwrap());
+        assert!(accepts(&minimal, &[98, 98]));
+        assert!(accepts(&minimal, &[99, 99]));
+        assert!(!accepts(&minimal, &[98, 99]));
+    }
+
+    #[test]
+    fn is_finite_detects_cycles() {
+        let finite = literal(b'a' as i32, b'a' as i32);
+        assert!(is_finite(&finite));
+        assert!(is_finite(&optional(&finite).unwrap()));
+
+        // Any Kleene star over a non-empty language is infinite.
+        assert!(!is_finite(&repeat(&single(b'a' as i32)).unwrap()));
+        assert!(!is_finite(&plus(&single(b'a' as i32)).unwrap()));
+
+        // An empty language, and a cycle that cannot reach an accept state, are
+        // both finite.
+        let empty = Automaton::new();
+        assert!(is_finite(&empty));
+        let mut looping = Automaton::new();
+        looping.add_transition(0, 0, b'x' as i32, b'x' as i32);
+        looping.finish_state(0);
+        assert!(is_finite(&looping));
+    }
+
+    #[test]
+    fn is_empty_string_reads_the_start_state() {
+        let mut automaton = Automaton::new();
+        assert!(!is_empty_string(&automaton));
+        automaton.set_accept(0, true);
+        assert!(is_empty_string(&automaton));
+    }
+
+    #[test]
+    fn same_language_compares_differently_built_automata() {
+        let a = literal(b'a' as i32, b'a' as i32);
+        let b = literal(b'b' as i32, b'b' as i32);
+        let uni = union(&a, &b).unwrap();
+        let reversed = union(&b, &a).unwrap();
+        assert!(same_language(&uni, &reversed).unwrap());
+        assert!(!same_language(&a, &b).unwrap());
+    }
+
+    #[test]
+    fn plus_is_one_or_more_repetitions() {
+        let base = single(b'a' as i32);
+        let one_or_more = plus(&base).unwrap();
+        assert!(!accepts(&one_or_more, &[]));
+        assert!(accepts(&one_or_more, &[97]));
+        assert!(accepts(&one_or_more, &[97, 97, 97]));
+        assert!(!accepts(&one_or_more, &[98]));
     }
 }

@@ -17,7 +17,10 @@ use crate::error::{Error, Result};
 
 pub mod operations;
 
-pub use operations::{Automaton, MAX_CODE_POINT, RunAutomaton, Transition};
+pub use operations::{
+    Automaton, MAX_CODE_POINT, RunAutomaton, Transition, is_empty_string, is_finite, minimize,
+    plus, remove_dead_states, same_language,
+};
 
 /// Largest supported edit budget; Lucene supports the same upper bound.
 pub const MAX_SUPPORTED_EDITS: u8 = 2;
