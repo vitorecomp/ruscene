@@ -4,6 +4,7 @@
 
 pub mod analyzer;
 pub mod char_filter;
+pub mod pattern;
 pub mod porter_stemmer;
 pub mod standard_analyzer;
 pub mod token_filter;
@@ -17,6 +18,7 @@ pub use char_filter::{
     CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter,
     PatternReplaceCharFilter,
 };
+pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
