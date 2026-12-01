@@ -14,6 +14,7 @@ use crate::codecs::{
 };
 use crate::document::{Document, Field, FieldType};
 use crate::error::{Error, Result};
+use crate::util::BytesRef;
 use crate::util::bkd::BKDConfig;
 use crate::util::numeric::{
     double_to_sortable_bytes, float_to_sortable_bytes, int_to_sortable_bytes,
@@ -173,6 +174,9 @@ impl SegmentWriter {
             if field_type.stores_term_vectors() {
                 info.set_store_term_vectors()?;
             }
+            if field_type.stores_payloads() {
+                info.set_store_payloads()?;
+            }
         }
         if field_type.has_points() {
             info.put_attribute("points_dims", field_type.point_num_dims().to_string());
@@ -198,24 +202,28 @@ impl SegmentWriter {
             .index_options()
             .subsumes(IndexOptions::DocsAndFreqsAndPositions);
 
-        let mut terms: Vec<(String, i32)> = Vec::new();
+        let mut terms: Vec<(String, i32, Option<BytesRef>)> = Vec::new();
         if field_type.is_tokenized() {
             for token in self.analyzer.analyze(field.name(), field.value()) {
-                terms.push((token.term, token.position));
+                terms.push((token.term, token.position, token.payload));
             }
         } else if !field.value().is_empty() {
-            terms.push((field.value().to_string(), 0));
+            terms.push((field.value().to_string(), 0, None));
         }
 
+        let store_payloads = has_positions && field_type.stores_payloads();
         let doc = self.doc_count;
         let postings = self.postings.entry(number).or_default();
-        for (term, position) in &terms {
+        for (term, position, payload) in &terms {
             let list = postings.entry(term.clone()).or_default();
             match list.last_mut() {
                 Some(posting) if posting.doc == doc => {
                     posting.freq += 1;
                     if has_positions {
                         posting.positions.push(*position);
+                        if store_payloads {
+                            posting.payloads.push(payload.clone());
+                        }
                     }
                 }
                 _ => {
@@ -224,10 +232,16 @@ impl SegmentWriter {
                     } else {
                         Vec::new()
                     };
+                    let payloads = if store_payloads {
+                        vec![payload.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     list.push(Posting {
                         doc,
                         freq: 1,
                         positions,
+                        payloads,
                     });
                 }
             }
@@ -244,7 +258,7 @@ impl SegmentWriter {
             let per_field = self.term_vectors.entry(number).or_default();
             per_field.resize((doc + 1) as usize, BTreeMap::new());
             let entry = &mut per_field[doc as usize];
-            for (term, position) in &terms {
+            for (term, position, _) in &terms {
                 let vector = entry.entry(term.clone()).or_insert_with(|| (0, Vec::new()));
                 vector.0 += 1;
                 if has_positions {
@@ -394,6 +408,12 @@ impl SegmentWriter {
                         .subsumes(IndexOptions::DocsAndFreqsAndPositions)
                 })
         };
+        let has_payloads_for = |number: i32| {
+            self.infos
+                .iter()
+                .find(|info| info.number() == number)
+                .is_some_and(|info| info.has_payloads())
+        };
 
         let mut norms = std::mem::take(&mut self.norms);
         for bytes in norms.values_mut() {
@@ -405,6 +425,7 @@ impl SegmentWriter {
             .map(|(field_number, terms)| FieldPostings {
                 field_number,
                 has_positions: has_positions_for(field_number),
+                has_payloads: has_payloads_for(field_number),
                 terms,
             })
             .collect();

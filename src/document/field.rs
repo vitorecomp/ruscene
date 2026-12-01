@@ -36,6 +36,17 @@ impl Field {
         Field::with_type(name, value, FieldType::text().set_store_term_vectors(true))
     }
 
+    /// Creates a tokenized, indexed text field that also stores per-position
+    /// payloads, Lucene's `TextField` with `setStorePayloads(true)`.
+    ///
+    /// Payloads come from a token filter such as
+    /// [`DelimitedPayloadTokenFilter`](crate::analysis::token_filter::DelimitedPayloadTokenFilter)
+    /// and are read back through
+    /// [`IndexReader::postings_with_payloads`](crate::index::IndexReader::postings_with_payloads).
+    pub fn text_with_payloads(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Field::with_type(name, value, FieldType::text().set_store_payloads(true))
+    }
+
     /// Creates an exact-value field indexed as a single term.
     pub fn string(name: impl Into<String>, value: impl Into<String>) -> Self {
         Field::with_type(name, value, FieldType::string())

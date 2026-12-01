@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
     CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
-    POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, PostingsEnum,
-    PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
-    VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
-    VectorValuesReader, check_footer, check_index_header, compound_entries_file_name, doc_values,
-    live_docs, norms, stored_fields, term_vectors,
+    POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, Posting,
+    PostingsEnum, PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader,
+    VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION,
+    VectorIndexReader, VectorValuesReader, check_footer, check_index_header,
+    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -907,6 +907,33 @@ impl IndexReader {
             }
         }
         entries.sort_unstable_by_key(|&(doc, _, _)| doc);
+        Ok(entries)
+    }
+
+    /// Global postings for `term`, including per-position payloads, ascending
+    /// by document id.
+    ///
+    /// Unlike [`postings_detailed`](IndexReader::postings_detailed), which
+    /// drops payloads, this returns the whole [`Posting`] record with the
+    /// document id rebased to the global doc space.
+    pub fn postings_with_payloads(&self, field: &str, term: &str) -> Result<Vec<Posting>> {
+        let mut entries = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let number = info.number();
+            let Some(term_info) = segment.terms.term_info(number, term) else {
+                continue;
+            };
+            for mut posting in segment.postings.postings(number, term_info)? {
+                if segment.is_live(posting.doc as usize) {
+                    posting.doc += segment.doc_base;
+                    entries.push(posting);
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|posting| posting.doc);
         Ok(entries)
     }
 

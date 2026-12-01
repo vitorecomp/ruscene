@@ -16,6 +16,7 @@ pub struct FieldType {
     stored: bool,
     omit_norms: bool,
     store_term_vectors: bool,
+    store_payloads: bool,
     index_options: IndexOptions,
     doc_values_type: DocValuesType,
     point_num_dims: usize,
@@ -41,6 +42,7 @@ impl FieldType {
             stored: false,
             omit_norms: false,
             store_term_vectors: false,
+            store_payloads: false,
             index_options: IndexOptions::None,
             doc_values_type: DocValuesType::None,
             point_num_dims: 0,
@@ -208,6 +210,11 @@ impl FieldType {
         self.store_term_vectors
     }
 
+    /// Whether per-position payloads are stored, Lucene's `storePayloads`.
+    pub const fn stores_payloads(&self) -> bool {
+        self.store_payloads
+    }
+
     /// How much term-level information is indexed.
     pub const fn index_options(&self) -> IndexOptions {
         self.index_options
@@ -245,6 +252,15 @@ impl FieldType {
     /// Sets whether term vectors are stored.
     pub const fn set_store_term_vectors(mut self, store_term_vectors: bool) -> Self {
         self.store_term_vectors = store_term_vectors;
+        self
+    }
+
+    /// Sets whether per-position payloads are stored, Lucene's `setStorePayloads`.
+    ///
+    /// Payloads require positions, so the field must use at least
+    /// [`IndexOptions::DocsAndFreqsAndPositions`].
+    pub const fn set_store_payloads(mut self, store_payloads: bool) -> Self {
+        self.store_payloads = store_payloads;
         self
     }
 

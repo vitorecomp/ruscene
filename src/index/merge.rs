@@ -66,14 +66,13 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
             let mut terms = BTreeMap::new();
             for term in reader.terms(name) {
                 let list = reader
-                    .postings_detailed(name, &term)?
+                    .postings_with_payloads(name, &term)?
                     .into_iter()
-                    .filter_map(|(doc, freq, positions)| {
-                        let merged = doc_map[doc as usize];
+                    .filter_map(|posting| {
+                        let merged = doc_map[posting.doc as usize];
                         (merged >= 0).then_some(Posting {
                             doc: merged,
-                            freq,
-                            positions,
+                            ..posting
                         })
                     })
                     .collect();
@@ -82,6 +81,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
             postings.push(FieldPostings {
                 field_number: number,
                 has_positions,
+                has_payloads: info.has_payloads(),
                 terms,
             });
         }

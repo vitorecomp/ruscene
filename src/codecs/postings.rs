@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::store::{ByteArrayDataOutput, DataOutput, IndexInput};
+use crate::util::BytesRef;
 
 use super::terms_dict::{FieldTerms, TermsFiles, TermsWriter};
 
@@ -27,7 +28,7 @@ use super::terms_dict::{FieldTerms, TermsFiles, TermsWriter};
 pub const POSTINGS_CODEC: &str = "RuscenePostings";
 
 /// On-disk version of the postings layout.
-pub const POSTINGS_VERSION: i32 = 3;
+pub const POSTINGS_VERSION: i32 = 4;
 
 /// One document's entry for a term.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub struct Posting {
     pub freq: i32,
     /// Term positions within the document, ascending (empty without positions).
     pub positions: Vec<i32>,
+    /// Per-position payloads, parallel to `positions` (empty without payloads).
+    pub payloads: Vec<Option<BytesRef>>,
 }
 
 /// All postings for one field, ready to be written.
@@ -47,6 +50,8 @@ pub struct FieldPostings {
     pub field_number: i32,
     /// Whether positions are encoded for this field.
     pub has_positions: bool,
+    /// Whether per-position payloads are encoded for this field.
+    pub has_payloads: bool,
     /// Terms mapped to their per-document postings, in ascending doc order.
     pub terms: BTreeMap<String, Vec<Posting>>,
 }
@@ -83,12 +88,13 @@ pub fn write_all(fields: &[FieldPostings]) -> Result<PostingsFiles> {
     for field in fields {
         headers.write_vint(field.field_number)?;
         headers.write_byte(field.has_positions as u8)?;
+        headers.write_byte(field.has_payloads as u8)?;
 
         let mut terms = BTreeMap::new();
         for (term, postings) in &field.terms {
-            validate_postings(term, postings, field.has_positions)?;
+            validate_postings(term, postings, field.has_positions, field.has_payloads)?;
             let offset = section.len() as u64;
-            let encoded = encode_term(postings, field.has_positions);
+            let encoded = encode_term(postings, field.has_positions, field.has_payloads);
             section.write_bytes(&encoded)?;
             terms.insert(
                 term.clone(),
@@ -124,7 +130,12 @@ pub fn write_all(fields: &[FieldPostings]) -> Result<PostingsFiles> {
 /// Validates a term's postings before encoding, so a hand-built `Posting`
 /// cannot silently desync the decoder (which trusts `freq`, doc order and the
 /// delta-encoded positions).
-fn validate_postings(term: &str, postings: &[Posting], has_positions: bool) -> Result<()> {
+fn validate_postings(
+    term: &str,
+    postings: &[Posting],
+    has_positions: bool,
+    has_payloads: bool,
+) -> Result<()> {
     let mut previous_doc = -1i32;
     for posting in postings {
         if posting.doc <= previous_doc {
@@ -147,12 +158,30 @@ fn validate_postings(term: &str, postings: &[Posting], has_positions: bool) -> R
                 posting.freq
             )));
         }
+        if has_payloads {
+            if !has_positions {
+                return Err(Error::illegal_argument(format!(
+                    "postings for {term:?} store payloads without positions"
+                )));
+            }
+            if posting.payloads.len() != posting.positions.len() {
+                return Err(Error::illegal_argument(format!(
+                    "postings for {term:?} have {} payloads but {} positions",
+                    posting.payloads.len(),
+                    posting.positions.len()
+                )));
+            }
+        } else if !posting.payloads.is_empty() {
+            return Err(Error::illegal_argument(format!(
+                "postings for {term:?} carry payloads for a field that does not store them"
+            )));
+        }
     }
     Ok(())
 }
 
 /// Encodes one term's postings.
-fn encode_term(postings: &[Posting], has_positions: bool) -> Vec<u8> {
+fn encode_term(postings: &[Posting], has_positions: bool, has_payloads: bool) -> Vec<u8> {
     let mut out = ByteArrayDataOutput::new();
     // The caller supplies a `Vec`, but the encoding must never fail; unwrap is
     // safe because writing to a `Vec` cannot produce IO errors.
@@ -166,9 +195,20 @@ fn encode_term(postings: &[Posting], has_positions: bool) -> Vec<u8> {
         out.write_vint(posting.freq).unwrap();
         if has_positions {
             let mut previous_position = 0i32;
-            for &position in &posting.positions {
+            for (index, &position) in posting.positions.iter().enumerate() {
                 out.write_vint(position - previous_position).unwrap();
                 previous_position = position;
+                if has_payloads {
+                    // Lucene writes `payloadLength + 1`, where `1` means "no
+                    // payload", immediately after the position delta.
+                    match &posting.payloads[index] {
+                        Some(bytes) => {
+                            out.write_vint(bytes.len() as i32 + 1).unwrap();
+                            out.write_bytes(bytes.as_slice()).unwrap();
+                        }
+                        None => out.write_vint(1).unwrap(),
+                    }
+                }
             }
         }
     }
@@ -182,6 +222,7 @@ pub struct PostingsReader {
     input: Box<dyn IndexInput>,
     postings_start: u64,
     position_fields: BTreeSet<i32>,
+    payload_fields: BTreeSet<i32>,
 }
 
 impl PostingsReader {
@@ -196,10 +237,14 @@ impl PostingsReader {
         }
 
         let mut position_fields = BTreeSet::new();
+        let mut payload_fields = BTreeSet::new();
         for _ in 0..field_count {
             let field_number = input.read_vint()?;
             if input.read_byte()? != 0 {
                 position_fields.insert(field_number);
+            }
+            if input.read_byte()? != 0 {
+                payload_fields.insert(field_number);
             }
         }
 
@@ -208,12 +253,18 @@ impl PostingsReader {
             input,
             postings_start,
             position_fields,
+            payload_fields,
         })
     }
 
     /// Whether positions are stored for `field_number`.
     pub fn has_positions(&self, field_number: i32) -> bool {
         self.position_fields.contains(&field_number)
+    }
+
+    /// Whether per-position payloads are stored for `field_number`.
+    pub fn has_payloads(&self, field_number: i32) -> bool {
+        self.payload_fields.contains(&field_number)
     }
 
     /// Opens a streaming cursor over the postings that `info` points at.
@@ -243,12 +294,14 @@ impl PostingsReader {
         Ok(PostingsEnum {
             input,
             has_positions: self.position_fields.contains(&field_number),
+            has_payloads: self.payload_fields.contains(&field_number),
             remaining: doc_freq,
             doc: None,
             freq: 0,
             positions_remaining: 0,
             previous_doc: 0,
             previous_position: 0,
+            current_payload: None,
         })
     }
 
@@ -259,13 +312,18 @@ impl PostingsReader {
         while let Some(doc) = cursor.next_doc()? {
             let freq = cursor.freq();
             let mut positions = Vec::new();
+            let mut payloads = Vec::new();
             while let Some(position) = cursor.next_position()? {
                 positions.push(position);
+                if cursor.has_payloads() {
+                    payloads.push(cursor.next_payload().cloned());
+                }
             }
             postings.push(Posting {
                 doc,
                 freq,
                 positions,
+                payloads,
             });
         }
         Ok(postings)
@@ -276,6 +334,7 @@ impl PostingsReader {
 pub struct PostingsEnum {
     input: Box<dyn IndexInput>,
     has_positions: bool,
+    has_payloads: bool,
     /// How many documents are still unread.
     remaining: i32,
     doc: Option<i32>,
@@ -284,6 +343,10 @@ pub struct PostingsEnum {
     positions_remaining: i32,
     previous_doc: i32,
     previous_position: i32,
+    /// The payload of the position [`next_position`] just returned.
+    ///
+    /// [`next_position`]: PostingsEnum::next_position
+    current_payload: Option<BytesRef>,
 }
 
 impl PostingsEnum {
@@ -307,6 +370,7 @@ impl PostingsEnum {
         while self.positions_remaining > 0 {
             self.positions_remaining -= 1;
             let _ = self.input.read_vint()?;
+            self.skip_payload()?;
         }
         if self.remaining == 0 {
             self.doc = None;
@@ -325,18 +389,68 @@ impl PostingsEnum {
         self.freq = freq;
         self.positions_remaining = if self.has_positions { freq } else { 0 };
         self.previous_position = 0;
+        self.current_payload = None;
         Ok(self.doc)
+    }
+
+    /// Whether this cursor reads per-position payloads for its field.
+    pub fn has_payloads(&self) -> bool {
+        self.has_payloads
     }
 
     /// The next position of the current document, or `None` when its positions
     /// are exhausted (or the field has none).
+    ///
+    /// When the field stores payloads, the position's payload is read too and
+    /// is available from [`next_payload`](PostingsEnum::next_payload).
     pub fn next_position(&mut self) -> Result<Option<i32>> {
         if self.positions_remaining == 0 {
             return Ok(None);
         }
         self.positions_remaining -= 1;
         self.previous_position += self.input.read_vint()?;
+        self.read_payload()?;
         Ok(Some(self.previous_position))
+    }
+
+    /// The payload of the position that
+    /// [`next_position`](PostingsEnum::next_position) just returned.
+    ///
+    /// Always `None` for a field without payloads, and `None` for a position
+    /// whose payload is empty, matching Lucene's `PostingsEnum.nextPayload`.
+    pub fn next_payload(&self) -> Option<&BytesRef> {
+        self.current_payload.as_ref()
+    }
+
+    /// Reads the current position's payload into `current_payload`.
+    fn read_payload(&mut self) -> Result<()> {
+        self.current_payload = None;
+        if !self.has_payloads {
+            return Ok(());
+        }
+        let length = self.input.read_vint()?;
+        if length < 1 {
+            return Err(Error::corrupt(format!("invalid payload length: {length}")));
+        }
+        let length = (length - 1) as usize;
+        if length > 0 {
+            let mut bytes = vec![0u8; length];
+            self.input.read_bytes(&mut bytes)?;
+            self.current_payload = Some(BytesRef::from_slice(&bytes));
+        }
+        Ok(())
+    }
+
+    /// Skips the current position's payload.
+    fn skip_payload(&mut self) -> Result<()> {
+        if !self.has_payloads {
+            return Ok(());
+        }
+        let length = self.input.read_vint()?;
+        if length < 1 {
+            return Err(Error::corrupt(format!("invalid payload length: {length}")));
+        }
+        self.input.skip_bytes((length - 1) as u64)
     }
 }
 
@@ -356,11 +470,13 @@ mod tests {
                     doc: 0,
                     freq: 1,
                     positions: vec![3],
+                    payloads: Vec::new(),
                 },
                 Posting {
                     doc: 2,
                     freq: 2,
                     positions: vec![1, 4],
+                    payloads: Vec::new(),
                 },
             ],
         );
@@ -370,6 +486,7 @@ mod tests {
                 doc: 0,
                 freq: 1,
                 positions: vec![1],
+                payloads: Vec::new(),
             }],
         );
 
@@ -380,6 +497,7 @@ mod tests {
                 doc: 1,
                 freq: 1,
                 positions: vec![],
+                payloads: Vec::new(),
             }],
         );
 
@@ -387,11 +505,13 @@ mod tests {
             FieldPostings {
                 field_number: 0,
                 has_positions: true,
+                has_payloads: false,
                 terms: body,
             },
             FieldPostings {
                 field_number: 1,
                 has_positions: false,
+                has_payloads: false,
                 terms: tag,
             },
         ]
@@ -499,6 +619,7 @@ mod tests {
         let mut field = FieldPostings {
             field_number: 0,
             has_positions: true,
+            has_payloads: false,
             terms: BTreeMap::new(),
         };
         field.terms.insert(
@@ -507,6 +628,7 @@ mod tests {
                 doc: 0,
                 freq: 2,
                 positions: vec![1],
+                payloads: Vec::new(),
             }],
         );
         assert!(write_all(&[field]).is_err());
@@ -515,6 +637,7 @@ mod tests {
         let mut field = FieldPostings {
             field_number: 0,
             has_positions: false,
+            has_payloads: false,
             terms: BTreeMap::new(),
         };
         field.terms.insert(
@@ -524,14 +647,124 @@ mod tests {
                     doc: 2,
                     freq: 1,
                     positions: Vec::new(),
+                    payloads: Vec::new(),
                 },
                 Posting {
                     doc: 1,
                     freq: 1,
                     positions: Vec::new(),
+                    payloads: Vec::new(),
                 },
             ],
         );
         assert!(write_all(&[field]).is_err());
+
+        // Payloads must line up with the positions.
+        let mut field = FieldPostings {
+            field_number: 0,
+            has_positions: true,
+            has_payloads: true,
+            terms: BTreeMap::new(),
+        };
+        field.terms.insert(
+            "t".to_string(),
+            vec![Posting {
+                doc: 0,
+                freq: 1,
+                positions: vec![1, 2],
+                payloads: vec![Some(BytesRef::from_slice(b"p"))],
+            }],
+        );
+        assert!(write_all(&[field]).is_err());
+
+        // A field that does not store payloads rejects them.
+        let mut field = FieldPostings {
+            field_number: 0,
+            has_positions: true,
+            has_payloads: false,
+            terms: BTreeMap::new(),
+        };
+        field.terms.insert(
+            "t".to_string(),
+            vec![Posting {
+                doc: 0,
+                freq: 1,
+                positions: vec![1],
+                payloads: vec![Some(BytesRef::from_slice(b"p"))],
+            }],
+        );
+        assert!(write_all(&[field]).is_err());
+    }
+
+    #[test]
+    fn roundtrip_preserves_payloads() {
+        let mut terms = BTreeMap::new();
+        terms.insert(
+            "fox".to_string(),
+            vec![
+                Posting {
+                    doc: 0,
+                    freq: 2,
+                    positions: vec![1, 4],
+                    payloads: vec![Some(BytesRef::from_slice(&[0x01, 0x02])), None],
+                },
+                Posting {
+                    doc: 3,
+                    freq: 1,
+                    positions: vec![2],
+                    payloads: vec![Some(BytesRef::from_slice(b"payload"))],
+                },
+            ],
+        );
+        let fields = vec![FieldPostings {
+            field_number: 0,
+            has_positions: true,
+            has_payloads: true,
+            terms,
+        }];
+
+        let written = write_all(&fields).unwrap();
+        let reader = PostingsReader::open(Box::new(ByteArrayDataInput::new(written.pst))).unwrap();
+        let dictionary =
+            TermsDictReader::open(written.terms.tim, &written.terms.tmd, &written.terms.tip)
+                .unwrap();
+
+        assert!(reader.has_payloads(0));
+        let postings = reader
+            .postings(0, dictionary.term_info(0, "fox").unwrap())
+            .unwrap();
+        assert_eq!(postings[0].payloads.len(), 2);
+        assert_eq!(
+            postings[0].payloads[0].as_ref().unwrap().as_slice(),
+            &[0x01, 0x02]
+        );
+        assert!(postings[0].payloads[1].is_none());
+        assert_eq!(
+            postings[1].payloads[0].as_ref().unwrap().as_slice(),
+            b"payload"
+        );
+
+        // The streaming cursor exposes each position's payload in turn.
+        let mut cursor = reader
+            .postings_enum(0, dictionary.term_info(0, "fox").unwrap())
+            .unwrap();
+        assert!(cursor.has_payloads());
+        assert_eq!(cursor.next_doc().unwrap(), Some(0));
+        assert_eq!(cursor.next_position().unwrap(), Some(1));
+        assert_eq!(cursor.next_payload().unwrap().as_slice(), &[0x01, 0x02]);
+        assert_eq!(cursor.next_position().unwrap(), Some(4));
+        assert!(cursor.next_payload().is_none());
+        assert_eq!(cursor.next_doc().unwrap(), Some(3));
+        assert_eq!(cursor.next_position().unwrap(), Some(2));
+        assert_eq!(cursor.next_payload().unwrap().as_slice(), b"payload");
+
+        // `next_doc` skips the unread payloads of the current document too.
+        let mut cursor = reader
+            .postings_enum(0, dictionary.term_info(0, "fox").unwrap())
+            .unwrap();
+        assert_eq!(cursor.next_doc().unwrap(), Some(0));
+        assert_eq!(cursor.next_doc().unwrap(), Some(3));
+        assert_eq!(cursor.next_position().unwrap(), Some(2));
+        assert_eq!(cursor.next_payload().unwrap().as_slice(), b"payload");
     }
 }
