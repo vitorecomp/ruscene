@@ -1878,6 +1878,92 @@ impl Query for DoublePointRangeQuery {
     }
 }
 
+/// Matches documents whose points field holds a value inside a packed box.
+///
+/// Lucene's `PointRangeQuery`, the query behind every numeric point field's
+/// `newExactQuery`/`newRangeQuery`, `LatLonPoint.newBoxQuery`, and
+/// `InetAddressPoint.newRangeQuery`. A document matches when any of its points
+/// lies inside the inclusive `[min, max]` box, each bound being a packed
+/// `num_dims * bytes_per_dim` value; the bounds are compared dimension by
+/// dimension, bytewise. Every match scores a constant `1.0`.
+///
+/// The box is answered through the BKD tree, so a field whose width does not
+/// match the bounds matches nothing.
+#[derive(Clone, Debug)]
+pub struct PointRangeQuery {
+    field: String,
+    min: Vec<u8>,
+    max: Vec<u8>,
+}
+
+impl PointRangeQuery {
+    /// Creates a query from already packed bounds, Lucene's
+    /// `PointRangeQuery(String, byte[], byte[], int)`.
+    ///
+    /// Both bounds must be the field's full `num_dims * bytes_per_dim` packed
+    /// value; a bound of any other length never matches.
+    pub fn new(field: impl Into<String>, min: Vec<u8>, max: Vec<u8>) -> Self {
+        PointRangeQuery {
+            field: field.into(),
+            min,
+            max,
+        }
+    }
+
+    /// The field being matched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The inclusive lower bound.
+    pub fn min(&self) -> &[u8] {
+        &self.min
+    }
+
+    /// The inclusive upper bound.
+    pub fn max(&self) -> &[u8] {
+        &self.max
+    }
+}
+
+impl Query for PointRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let reader = searcher.reader();
+        let Some(config) = reader.points_config(&self.field) else {
+            return Ok(Vec::new());
+        };
+        let width = config.bytes_per_point();
+        if width == 0 || self.min.len() != width || self.max.len() != width {
+            return Ok(Vec::new());
+        }
+        if self.min > self.max {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        reader.points_intersect(&self.field, &self.min, &self.max, &mut |doc, _| {
+            results.push((doc, 1.0));
+            true
+        });
+        results.sort_unstable_by_key(|&(doc, _)| doc);
+        results.dedup_by_key(|(doc, _)| *doc);
+        Ok(results)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{}:[{} TO {}]",
+            self.field,
+            to_hex(&self.min),
+            to_hex(&self.max)
+        )
+    }
+}
+
+/// Lowercase hex of a packed value, for a query description.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Matches documents whose points field holds one of a set of values.
 ///
 /// Lucene's `PointInSetQuery`, the query behind `IntPoint.newSetQuery`,

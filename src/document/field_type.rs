@@ -117,9 +117,17 @@ impl FieldType {
         FieldType::new().set_point_dimensions(2, 4)
     }
 
+    /// The default for an indexed internet address, Lucene's
+    /// `InetAddressPoint`.
+    ///
+    /// One 16-byte dimension holding the address's 128-bit encoding (see
+    /// [`crate::document::Field::inet_address_point`]).
+    pub const fn inet_address_point() -> Self {
+        FieldType::new().set_point_dimensions(1, 16)
+    }
+
     /// The default for an indexed tessellated shape triangle, Lucene's
     /// `ShapeField.Triangle`.
-    ///
     /// Seven four-byte dimensions: the triangle's bounding box (min y, min x,
     /// max y, max x), one extra vertex, and a bit field describing how to
     /// reconstruct the triangle (see [`crate::document::shape_field`]).

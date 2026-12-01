@@ -9,6 +9,7 @@
 pub mod document;
 pub mod field;
 pub mod field_type;
+pub mod inet_address_point;
 pub mod lat_lon_point;
 pub mod lat_lon_shape;
 pub mod shape_field;
