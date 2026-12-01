@@ -50,6 +50,23 @@ pub trait Query: fmt::Debug + Send + Sync {
     }
 }
 
+/// A query that matches terms by expansion rather than by a single term,
+/// Lucene's `MultiTermQuery`.
+///
+/// The implementing queries ([`PrefixQuery`], [`WildcardQuery`],
+/// [`FuzzyQuery`], [`RegexpQuery`], [`AutomatonQuery`] and
+/// [`TermRangeQuery`]) each enumerate the terms they accept, which is what
+/// [`SpanMultiTermQueryWrapper`](super::SpanMultiTermQueryWrapper) needs to turn
+/// them into positional spans.
+pub trait MultiTermQuery: Query {
+    /// The field whose terms are expanded.
+    fn field(&self) -> &str;
+
+    /// Every indexed term of [`field`](MultiTermQuery::field) this query
+    /// accepts.
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String>;
+}
+
 /// Matches documents containing a single term.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermQuery {
@@ -1141,12 +1158,21 @@ impl PrefixQuery {
     }
 }
 
+impl MultiTermQuery for PrefixQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String> {
+        searcher
+            .reader()
+            .terms_with_prefix(&self.field, &self.prefix)
+    }
+}
+
 impl Query for PrefixQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        let terms = searcher
-            .reader()
-            .terms_with_prefix(&self.field, &self.prefix);
-        union_term_scores(searcher, &self.field, &terms)
+        union_term_scores(searcher, self.field(), &self.terms(searcher))
     }
 
     fn describe(&self) -> String {
@@ -1172,16 +1198,25 @@ impl WildcardQuery {
     }
 }
 
-impl Query for WildcardQuery {
-    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+impl MultiTermQuery for WildcardQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String> {
         let pattern: Vec<char> = self.pattern.chars().collect();
-        let terms: Vec<String> = searcher
+        searcher
             .reader()
             .terms(&self.field)
             .into_iter()
             .filter(|term| wildcard_match(&pattern, &term.chars().collect::<Vec<_>>()))
-            .collect();
-        union_term_scores(searcher, &self.field, &terms)
+            .collect()
+    }
+}
+
+impl Query for WildcardQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        union_term_scores(searcher, self.field(), &self.terms(searcher))
     }
 
     fn describe(&self) -> String {
@@ -1208,10 +1243,14 @@ impl FuzzyQuery {
     }
 }
 
-impl Query for FuzzyQuery {
-    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+impl MultiTermQuery for FuzzyQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String> {
         let needle: Vec<char> = self.term.chars().collect();
-        let terms: Vec<String> = searcher
+        searcher
             .reader()
             .terms(&self.field)
             .into_iter()
@@ -1219,8 +1258,13 @@ impl Query for FuzzyQuery {
                 let candidate: Vec<char> = term.chars().collect();
                 within_edits(&needle, &candidate, self.max_edits)
             })
-            .collect();
-        union_term_scores(searcher, &self.field, &terms)
+            .collect()
+    }
+}
+
+impl Query for FuzzyQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        union_term_scores(searcher, self.field(), &self.terms(searcher))
     }
 
     fn describe(&self) -> String {
@@ -1251,15 +1295,24 @@ impl RegexpQuery {
     }
 }
 
-impl Query for RegexpQuery {
-    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        let terms: Vec<String> = searcher
+impl MultiTermQuery for RegexpQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String> {
+        searcher
             .reader()
             .terms(&self.field)
             .into_iter()
             .filter(|term| self.regex.is_match(term))
-            .collect();
-        union_term_scores(searcher, &self.field, &terms)
+            .collect()
+    }
+}
+
+impl Query for RegexpQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        union_term_scores(searcher, self.field(), &self.terms(searcher))
     }
 
     fn describe(&self) -> String {
@@ -1333,15 +1386,24 @@ impl AutomatonQuery {
     }
 }
 
-impl Query for AutomatonQuery {
-    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        let terms: Vec<String> = searcher
+impl MultiTermQuery for AutomatonQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String> {
+        searcher
             .reader()
             .terms(&self.field)
             .into_iter()
             .filter(|term| self.accepts(term))
-            .collect();
-        union_term_scores(searcher, &self.field, &terms)
+            .collect()
+    }
+}
+
+impl Query for AutomatonQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        union_term_scores(searcher, self.field(), &self.terms(searcher))
     }
 
     fn describe(&self) -> String {
@@ -1378,9 +1440,13 @@ impl TermRangeQuery {
     }
 }
 
-impl Query for TermRangeQuery {
-    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        let terms: Vec<String> = searcher
+impl MultiTermQuery for TermRangeQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn terms(&self, searcher: &IndexSearcher) -> Vec<String> {
+        searcher
             .reader()
             .terms(&self.field)
             .into_iter()
@@ -1397,8 +1463,13 @@ impl Query for TermRangeQuery {
                 };
                 above && below
             })
-            .collect();
-        union_term_scores(searcher, &self.field, &terms)
+            .collect()
+    }
+}
+
+impl Query for TermRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        union_term_scores(searcher, self.field(), &self.terms(searcher))
     }
 
     fn describe(&self) -> String {

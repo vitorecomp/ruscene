@@ -13,7 +13,7 @@ use ruscene::search::{
     KnnByteVectorQuery, KnnFloat16VectorQuery, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
     MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery,
     PrefixQuery, Query, QueryParser, QueryRescorer, RegexpQuery, SimpleFragmenter,
-    SimpleHTMLFormatter, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery,
+    SimpleHTMLFormatter, Sort, SortField, Span, SpanContainingQuery, SpanFirstQuery, SpanNearQuery,
     SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery,
     TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery,
     TopScoreCollector, TotalHitCountCollector, WildcardQuery, html_encode,
@@ -3392,4 +3392,61 @@ fn highlighter_pipeline_is_configurable() {
     // The Lucene default formatter tags are uppercase.
     assert_eq!(SimpleHTMLFormatter::new().pre_tag(), "<B>");
     assert_eq!(html_encode("a<b & c"), "a&lt;b &amp; c");
+}
+
+#[test]
+fn span_multi_term_wrapper_matches_the_expanded_terms() {
+    use ruscene::search::SpanMultiTermQueryWrapper;
+
+    let searcher = build_searcher();
+    let query = SpanMultiTermQueryWrapper::new(Box::new(PrefixQuery::new("body", "qui")));
+
+    // `quick` occurs once in Doc A and three times in Doc C; the wrapper grades
+    // Doc C's repeated positions higher, just as the term expansion does.
+    let top = searcher.search(&query, 10).unwrap();
+    let mut docs = top.doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+    assert_eq!(top.score_docs[0].doc, 2);
+
+    // The span set is one span per occurrence.
+    assert_eq!(
+        query.spans(&searcher, 2).unwrap(),
+        vec![Span::new(0, 1), Span::new(1, 2), Span::new(2, 3)]
+    );
+    assert_eq!(query.spans(&searcher, 1).unwrap(), Vec::new());
+
+    // It exposes the wrapped query's field and terms.
+    assert_eq!(ruscene::search::SpanQuery::field(&query), "body");
+    let wildcard = SpanMultiTermQueryWrapper::new(Box::new(WildcardQuery::new("body", "b*n")));
+    assert_eq!(
+        searcher.search(&wildcard, 10).unwrap().total_hits,
+        2,
+        "brown matches in Doc A and Doc D"
+    );
+    assert_eq!(wildcard.describe(), "SpanMultiTermQueryWrapper(body:b*n)");
+}
+
+#[test]
+fn span_multi_term_wrapper_composes_with_other_span_queries() {
+    use ruscene::search::SpanMultiTermQueryWrapper;
+
+    let searcher = build_searcher();
+    let quick_prefix = || {
+        Box::new(SpanMultiTermQueryWrapper::new(Box::new(PrefixQuery::new(
+            "body", "qui",
+        )))) as Box<dyn SpanQuery>
+    };
+
+    // Adjacent "quick fox" only happens in Doc C (`quick` at 2, `fox` at 3).
+    let near = SpanNearQuery::new(vec![
+        quick_prefix(),
+        Box::new(SpanTermQuery::new("body", "fox")),
+    ]);
+    assert_eq!(searcher.search(&near, 10).unwrap().doc_ids(), vec![2]);
+
+    // `SpanFirst` keeps only a span ending at or before position 1, which only
+    // Doc C's leading `quick` satisfies.
+    let first = SpanFirstQuery::new(quick_prefix(), 1);
+    assert_eq!(searcher.search(&first, 10).unwrap().doc_ids(), vec![2]);
 }

@@ -55,9 +55,9 @@ pub use query::{
     CombinedFieldQueryBuilder, ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery,
     DoublePointRangeQuery, FieldExistsQuery, Float16VectorSimilarityQuery, FloatPointRangeQuery,
     FloatVectorSimilarityQuery, FuzzyQuery, KnnByteVectorQuery, KnnFloat16VectorQuery,
-    KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery,
-    Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery,
-    TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, MultiTermQuery,
+    NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query, RegexpQuery,
+    SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
@@ -68,8 +68,8 @@ pub use similarity::{
 };
 pub use sort::{Sort, SortField};
 pub use spans::{
-    FieldMaskingSpanQuery, Span, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
-    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
+    FieldMaskingSpanQuery, Span, SpanContainingQuery, SpanFirstQuery, SpanMultiTermQueryWrapper,
+    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
 };
 pub use spell::{
     DirectSpellChecker, JaroWinklerDistance, LevenshteinDistance, LuceneLevenshteinDistance,

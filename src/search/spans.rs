@@ -12,7 +12,7 @@
 
 use crate::error::Result;
 
-use super::{IndexSearcher, Query, TermStats};
+use super::{IndexSearcher, MultiTermQuery, Query, TermStats};
 
 /// A positional match: a half-open `[start, end)` range of term positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -622,5 +622,67 @@ impl SpanQuery for FieldMaskingSpanQuery {
 
     fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
         self.masked.spans(searcher, doc)
+    }
+}
+
+/// Wraps a term-expanding query as a span query.
+///
+/// Lucene's `SpanMultiTermQueryWrapper`. Lucene rewrites the wrapper into a
+/// [`SpanOrQuery`] of one [`SpanTermQuery`] per expanded term; this port
+/// evaluates that rewrite directly, producing one one-position span for every
+/// occurrence in `doc` of any term the wrapped [`MultiTermQuery`] accepts.
+///
+/// ```no_run
+/// # use ruscene::search::{PrefixQuery, SpanMultiTermQueryWrapper};
+/// let span_prefix = SpanMultiTermQueryWrapper::new(Box::new(PrefixQuery::new("body", "ru")));
+/// ```
+#[derive(Debug)]
+pub struct SpanMultiTermQueryWrapper {
+    query: Box<dyn MultiTermQuery>,
+}
+
+impl SpanMultiTermQueryWrapper {
+    /// Creates a span query over `query`'s expanded terms.
+    pub fn new(query: Box<dyn MultiTermQuery>) -> Self {
+        SpanMultiTermQueryWrapper { query }
+    }
+
+    /// The wrapped term-expanding query.
+    pub fn wrapped(&self) -> &dyn MultiTermQuery {
+        self.query.as_ref()
+    }
+}
+
+impl Query for SpanMultiTermQueryWrapper {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        score_span_query(searcher, self)
+    }
+
+    fn describe(&self) -> String {
+        format!("SpanMultiTermQueryWrapper({})", self.query.describe())
+    }
+}
+
+impl SpanQuery for SpanMultiTermQueryWrapper {
+    fn field(&self) -> &str {
+        self.query.field()
+    }
+
+    fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
+        let field = self.query.field();
+        let reader = searcher.reader();
+        let mut spans = Vec::new();
+        for term in self.query.terms(searcher) {
+            for posting in reader.postings_detailed(field, &term)? {
+                if posting.0 == doc {
+                    spans.extend(posting.2.into_iter().map(Span::term));
+                }
+            }
+        }
+        // Several expanded terms can share a position; the rewrite's
+        // `SpanOrQuery` would report the position once.
+        spans.sort_unstable();
+        spans.dedup();
+        Ok(spans)
     }
 }
