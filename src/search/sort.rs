@@ -16,6 +16,9 @@ use crate::index::IndexReader;
 
 use super::{IndexSearcher, ScoreDoc};
 
+/// Precomputed numeric sort column: field name plus its per-document sort values.
+pub type NumericSortColumn = (String, Vec<Option<i64>>);
+
 /// One key in a [`Sort`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SortField {
@@ -105,7 +108,7 @@ impl SortField {
     fn compare(
         &self,
         searcher: &IndexSearcher,
-        keys: Option<&[(String, Vec<Option<i64>>)]>,
+        keys: Option<&[NumericSortColumn]>,
         a: &ScoreDoc,
         b: &ScoreDoc,
     ) -> Ordering {
@@ -243,7 +246,7 @@ impl Sort {
     /// pass the result to
     /// [`compare_precomputed`](Sort::compare_precomputed) so a comparison avoids
     /// a per-document reader lookup.
-    pub fn precompute_numeric(&self, reader: &IndexReader) -> Vec<(String, Vec<Option<i64>>)> {
+    pub fn precompute_numeric(&self, reader: &IndexReader) -> Vec<NumericSortColumn> {
         self.fields
             .iter()
             .filter_map(|field| match field {
@@ -263,7 +266,7 @@ impl Sort {
     pub fn compare_precomputed(
         &self,
         searcher: &IndexSearcher,
-        keys: &[(String, Vec<Option<i64>>)],
+        keys: &[NumericSortColumn],
         a: &ScoreDoc,
         b: &ScoreDoc,
     ) -> Ordering {
@@ -278,7 +281,7 @@ impl Sort {
     fn compare_inner(
         &self,
         searcher: &IndexSearcher,
-        keys: Option<&[(String, Vec<Option<i64>>)]>,
+        keys: Option<&[NumericSortColumn]>,
         a: &ScoreDoc,
         b: &ScoreDoc,
     ) -> Ordering {
