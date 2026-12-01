@@ -41,6 +41,7 @@ pub struct IndexWriter {
     pub directory: Box<dyn Directory>,
     buffer: SegmentWriter,
     pending_deletes: Vec<(String, String)>,
+    pending_indices: Vec<SegmentData>,
     commit_data: BTreeMap<String, String>,
     merge_policy: Box<dyn MergePolicy>,
     merging: bool,
@@ -60,6 +61,7 @@ impl IndexWriter {
             directory,
             buffer,
             pending_deletes: Vec::new(),
+            pending_indices: Vec::new(),
             commit_data: BTreeMap::new(),
             merge_policy,
             merging: false,
@@ -171,7 +173,11 @@ impl IndexWriter {
         let pending_deletes = std::mem::take(&mut self.pending_deletes);
         let delete_all = std::mem::take(&mut self.delete_all);
 
-        if self.buffer.is_empty() && pending_deletes.is_empty() && !delete_all {
+        if self.buffer.is_empty()
+            && pending_deletes.is_empty()
+            && !delete_all
+            && self.pending_indices.is_empty()
+        {
             if read_latest(&*self.directory)?.is_none() {
                 let mut infos = SegmentInfos::new();
                 infos.set_id(random_id());
@@ -227,29 +233,37 @@ impl IndexWriter {
             committed_segments.extend(infos.segments().iter().cloned());
         }
 
-        // Flush buffered documents as a new segment, applying deletes to it too.
-        let mut new_segment = None;
+        // Flush buffered documents as a new segment, applying deletes to it too,
+        // then append any indexes added with `add_indexes`.
+        let mut next_name = counter;
+        let mut new_segments = Vec::new();
         if !self.buffer.is_empty() {
-            let name = format!("_{counter}");
+            let name = format!("_{next_name}");
+            next_name += 1;
             let data = self.buffer.take()?;
             let live = if pending_deletes.is_empty() {
                 None
             } else {
                 live_docs_for_data(&data, &pending_deletes)
             };
-            new_segment = Some(self.write_segment(&name, &data, live.as_deref())?);
+            new_segments.push(self.write_segment(&name, &data, live.as_deref())?);
+        }
+        for data in std::mem::take(&mut self.pending_indices) {
+            let name = format!("_{next_name}");
+            next_name += 1;
+            new_segments.push(self.write_segment(&name, &data, None)?);
         }
 
         let mut new_infos = SegmentInfos::new();
         new_infos.set_version(infos.version() + 1);
-        new_infos.set_counter(counter + 1);
+        new_infos.set_counter(next_name);
         new_infos.set_generation(infos.generation() + 1);
         new_infos.set_id(random_id());
         carry_over_user_data(&mut new_infos, &infos, &self.commit_data);
         for segment in committed_segments {
             new_infos.add(segment)?;
         }
-        if let Some(segment) = new_segment {
+        for segment in new_segments {
             new_infos.add(segment)?;
         }
         new_infos.write_commit(&*self.directory)?;
@@ -260,6 +274,31 @@ impl IndexWriter {
         // Let the merge policy decide whether to rewrite the segments now.
         if !self.merging {
             self.maybe_merge()?;
+        }
+        Ok(())
+    }
+
+    /// Adds every live document of another index to this one.
+    ///
+    /// Mirrors Lucene's `IndexWriter.addIndexes`: the other index's segments are
+    /// merged into a single segment that is appended at the next commit, so the
+    /// documents become searchable only once this writer commits. Deleted
+    /// documents in the source are dropped. An empty source contributes nothing.
+    pub fn add_index(&mut self, directory: &dyn Directory) -> Result<()> {
+        let reader = IndexReader::open(directory.clone_box())?;
+        if reader.max_doc() == 0 {
+            return Ok(());
+        }
+        self.pending_indices.push(merge_segments(&reader)?);
+        Ok(())
+    }
+
+    /// Adds every live document of each index in `directories`, in order.
+    ///
+    /// See [`add_index`](IndexWriter::add_index).
+    pub fn add_indexes(&mut self, directories: &[&dyn Directory]) -> Result<()> {
+        for directory in directories {
+            self.add_index(*directory)?;
         }
         Ok(())
     }
@@ -351,10 +390,13 @@ impl IndexWriter {
         self.directory.close()
     }
 
-    /// Whether there are buffered documents, pending deletions or a pending
-    /// delete-all.
+    /// Whether there are buffered documents, pending deletions, added indexes or
+    /// a pending delete-all.
     pub fn has_pending_changes(&self) -> bool {
-        !self.buffer.is_empty() || !self.pending_deletes.is_empty() || self.delete_all
+        !self.buffer.is_empty()
+            || !self.pending_deletes.is_empty()
+            || !self.pending_indices.is_empty()
+            || self.delete_all
     }
 
     /// Discards buffered documents and pending deletions without committing.
@@ -363,6 +405,7 @@ impl IndexWriter {
     pub fn rollback(&mut self) {
         self.buffer = SegmentWriter::with_analyzer(self.config.analyzer.clone());
         self.pending_deletes.clear();
+        self.pending_indices.clear();
         self.delete_all = false;
         let _ = self.release_lock();
     }

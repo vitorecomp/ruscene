@@ -1313,3 +1313,138 @@ fn hnsw_graph_is_written_and_survives_a_merge() {
     assert_eq!(graph.node_count(field_number), Some(2));
     assert_eq!(graph.docs(field_number), Some(vec![0, 2]));
 }
+
+#[test]
+fn add_index_merges_another_index() {
+    // Two independent source indexes.
+    let source_a = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(source_a.clone()));
+    add_document(&mut writer, "Alpha", "the quick brown fox", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let source_b = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(source_b.clone()));
+    add_document(&mut writer, "Beta", "the lazy dog", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    // Merge both sources into a fresh index, alongside a local document.
+    let target = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(target.clone()));
+    writer.add_index(&source_a).unwrap();
+    writer.add_index(&source_b).unwrap();
+    assert!(writer.has_pending_changes());
+    add_document(&mut writer, "Gamma", "quick fox", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(target)).unwrap());
+    assert_eq!(searcher.reader().num_docs(), 3);
+
+    // Stored fields survive, and a term query reaches the merged documents.
+    let mut titles: Vec<String> = (0..3)
+        .map(|doc| {
+            searcher
+                .reader()
+                .stored_field(doc, "title")
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    titles.sort();
+    assert_eq!(titles, vec!["Alpha", "Beta", "Gamma"]);
+
+    let mut hits: Vec<String> = searcher
+        .search(&TermQuery::new("body", "fox"), 10)
+        .unwrap()
+        .score_docs
+        .iter()
+        .map(|hit| {
+            searcher
+                .reader()
+                .stored_field(hit.doc, "title")
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    hits.sort();
+    assert_eq!(hits, vec!["Alpha", "Gamma"]);
+}
+
+#[test]
+fn add_index_drops_deleted_source_documents() {
+    let source = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(source.clone()));
+    add_document(&mut writer, "Keep", "keep me", Some("keep"));
+    add_document(&mut writer, "Drop", "drop me", Some("drop"));
+    writer.delete_documents("tag", "drop");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let target = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(target.clone()));
+    writer.add_index(&source).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(target)).unwrap();
+    assert_eq!(reader.num_docs(), 1);
+    assert_eq!(reader.stored_field(0, "title"), Some("Keep"));
+}
+
+#[test]
+fn add_indexes_merges_a_slice_in_order() {
+    let source_a = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(source_a.clone()));
+    add_document(&mut writer, "One", "first document", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let source_b = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(source_b.clone()));
+    add_document(&mut writer, "Two", "second document", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let target = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(target.clone()));
+    let sources: [&dyn Directory; 2] = [&source_a, &source_b];
+    writer.add_indexes(&sources).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(target)).unwrap());
+    let mut titles: Vec<String> = searcher
+        .search(&MatchAllDocsQuery, 10)
+        .unwrap()
+        .score_docs
+        .iter()
+        .map(|hit| {
+            searcher
+                .reader()
+                .stored_field(hit.doc, "title")
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    titles.sort();
+    assert_eq!(titles, vec!["One", "Two"]);
+}
+
+#[test]
+fn add_empty_index_is_a_no_op() {
+    let empty = RamDirectory::new();
+    let target = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(target.clone()));
+    writer.add_index(&empty).unwrap();
+    assert!(!writer.has_pending_changes());
+
+    add_document(&mut writer, "Only", "the only document", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(target)).unwrap();
+    assert_eq!(reader.num_docs(), 1);
+    assert_eq!(reader.stored_field(0, "title"), Some("Only"));
+}
