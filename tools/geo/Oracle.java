@@ -110,6 +110,30 @@ public class Oracle {
     return join(parts);
   }
 
+  /** Renders a tessellation as a canonical string. */
+  static String triangleDump(java.util.List<org.apache.lucene.geo.Tessellator.Triangle> triangles) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < triangles.size(); i++) {
+      if (i > 0) sb.append('|');
+      sb.append(triangleRow(triangles.get(i)));
+    }
+    return sb.toString();
+  }
+
+  /** Renders one triangle as its three encoded vertices and edge flags. */
+  static String triangleRow(org.apache.lucene.geo.Tessellator.Triangle t) {
+    StringBuilder sb = new StringBuilder();
+    for (int v = 0; v < 3; v++) {
+      if (v > 0) sb.append(';');
+      sb.append(t.getEncodedX(v))
+          .append(',')
+          .append(t.getEncodedY(v))
+          .append(',')
+          .append(t.isEdgefromPolygon(v) ? 1 : 0);
+    }
+    return sb.toString();
+  }
+
   /** Renders a parsed WKT shape in a form both sides can compare. */
   static String wktDump(Object shape) {
     if (shape == null) {
@@ -270,6 +294,30 @@ public class Oracle {
       case "geojsonParse": {
         try {
           return wktDump(org.apache.lucene.geo.Shapes.parseGeoJson(p[1]));
+        } catch (Exception e) {
+          return "<error>";
+        }
+      }
+      case "tessellate": {
+        try {
+          return triangleDump(
+              org.apache.lucene.geo.Shapes.tessellateWkt(p[1], Boolean.parseBoolean(p[2])));
+        } catch (Exception e) {
+          return "<error>";
+        }
+      }
+      case "tessellateMulti": {
+        try {
+          return triangleDump(
+              org.apache.lucene.geo.Shapes.tessellateMultiWkt(p[1], Boolean.parseBoolean(p[2])));
+        } catch (Exception e) {
+          return "<error>";
+        }
+      }
+      case "tessellateXy": {
+        try {
+          return triangleDump(
+              org.apache.lucene.geo.Shapes.tessellateXyWkt(p[1], Boolean.parseBoolean(p[2])));
         } catch (Exception e) {
           return "<error>";
         }

@@ -157,7 +157,55 @@ public final class Shapes {
   }
 
   /** Parses a GeoJSON object into polygons, for the oracle. */
-  public static Polygon[] parseGeoJson(String input) throws ParseException {
+  public static Polygon[] parseGeoJson(String input) throws java.io.IOException, ParseException {
     return new SimpleGeoJSONPolygonParser(input).parse();
+  }
+
+  /** Parses a WKT polygon and tessellates it, for the oracle. */
+  public static java.util.List<Tessellator.Triangle> tessellateWkt(String wkt, boolean check)
+      throws java.io.IOException, ParseException {
+    Polygon polygon = (Polygon) SimpleWKTShapeParser.parseExpectedType(wkt, SimpleWKTShapeParser.ShapeType.POLYGON);
+    return Tessellator.tessellate(polygon, check);
+  }
+
+  /** Parses a WKT multipolygon and tessellates each part, for the oracle. */
+  public static java.util.List<Tessellator.Triangle> tessellateMultiWkt(String wkt, boolean check)
+      throws java.io.IOException, ParseException {
+    Polygon[] polygons =
+        (Polygon[]) SimpleWKTShapeParser.parseExpectedType(wkt, SimpleWKTShapeParser.ShapeType.MULTIPOLYGON);
+    java.util.List<Tessellator.Triangle> result = new java.util.ArrayList<>();
+    for (Polygon polygon : polygons) {
+      result.addAll(Tessellator.tessellate(polygon, check));
+    }
+    return result;
+  }
+
+  /** Parses a WKT polygon and tessellates it as cartesian, for the oracle. */
+  public static java.util.List<Tessellator.Triangle> tessellateXyWkt(String wkt, boolean check)
+      throws java.io.IOException, ParseException {
+    XYPolygon polygon = xyFromLonLat(wkt);
+    return Tessellator.tessellate(polygon, check);
+  }
+
+  /** Reinterprets a WKT polygon's `(lon, lat)` pairs as cartesian `(x, y)`. */
+  private static XYPolygon xyFromLonLat(String wkt) throws java.io.IOException, ParseException {
+    Polygon polygon = (Polygon) SimpleWKTShapeParser.parseExpectedType(wkt, SimpleWKTShapeParser.ShapeType.POLYGON);
+    XYPolygon[] holes = new XYPolygon[polygon.numHoles()];
+    for (int i = 0; i < holes.length; i++) {
+      holes[i] = xyRingAsRing(polygon.getHole(i));
+    }
+    return xyRingAsRing(polygon, holes);
+  }
+
+  private static XYPolygon xyRingAsRing(Polygon polygon, XYPolygon... holes) {
+    double[] lons = polygon.getPolyLons();
+    double[] lats = polygon.getPolyLats();
+    float[] xs = new float[lons.length];
+    float[] ys = new float[lats.length];
+    for (int i = 0; i < lons.length; i++) {
+      xs[i] = (float) lons[i];
+      ys[i] = (float) lats[i];
+    }
+    return new XYPolygon(xs, ys, holes);
   }
 }

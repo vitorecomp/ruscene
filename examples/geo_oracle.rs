@@ -10,11 +10,11 @@ use ruscene::error::Result;
 use ruscene::geo::component_tree;
 use ruscene::geo::{
     Circle, Component2D, Geometry, Line, MAX_LON_ENCODED, MIN_LON_ENCODED, Point, Polygon,
-    Rectangle, WithinRelation, WktShape, XYCircle, XYLine, XYPoint, XYPolygon, XYRectangle,
-    create_component_predicate, create_distance_predicate, decode_latitude, decode_longitude,
-    distance_query_sort_key, encode_latitude, encode_latitude_ceil, encode_longitude,
-    encode_longitude_ceil, line_crosses_line, line_crosses_line_with_boundary, line_overlap_line,
-    parse_wkt, relate,
+    Rectangle, ShapeType, Triangle, WithinRelation, WktShape, XYCircle, XYLine, XYPoint, XYPolygon,
+    XYRectangle, create_component_predicate, create_distance_predicate, decode_latitude,
+    decode_longitude, distance_query_sort_key, encode_latitude, encode_latitude_ceil,
+    encode_longitude, encode_longitude_ceil, line_crosses_line, line_crosses_line_with_boundary,
+    line_overlap_line, parse_wkt, parse_wkt_expected, relate, tessellate, tessellate_xy,
 };
 use ruscene::index::Relation;
 use ruscene::util::sloppy_math::{
@@ -603,6 +603,55 @@ fn script() -> Vec<Vec<String>> {
         push!(["geojsonParse", geojson]);
     }
 
+    // Tessellation: simple polygons, holes, shared-vertex holes, an illegal
+    // hole, and rings large enough to switch to z-order sorting.
+    let wkt_polygons = [
+        "POLYGON ((30 10, 40 40, 20 40, 10 20, 30 10))",
+        "POLYGON ((35 10, 45 45, 15 40, 10 20, 35 10), (20 30, 35 35, 30 20, 20 30))",
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (1 1, 8 1, 8 8, 1 8, 1 1))",
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (0 0, 5 0, 5 5, 0 5, 0 0))",
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (20 20, 25 20, 25 25, 20 25, 20 20))",
+        "POLYGON ((-170 0, 170 0, 170 5, -170 5, -170 0))",
+        "POLYGON ((30 10, 40 40, 20 40, 10 20, 30 10), \
+         (20 30, 35 35, 30 20, 20 30), (25 15, 28 15, 28 18, 25 18, 25 15))",
+        "POLYGON ((0 0, 30 0, 30 30, 20 30, 20 10, 10 10, 10 30, 0 30, 0 0))",
+    ];
+    for wkt in wkt_polygons {
+        for check in ["false", "true"] {
+            push!(["tessellate", wkt, check]);
+        }
+    }
+
+    // Ring sizes straddling the z-order threshold.
+    for points in [40usize, 90usize, 200usize] {
+        let mut ring = String::new();
+        let mut first = String::new();
+        for i in 0..points {
+            if i > 0 {
+                ring.push_str(", ");
+            }
+            let theta = std::f64::consts::TAU * i as f64 / points as f64;
+            let point = format!("{} {}", d(20.0 * theta.cos()), d(10.0 * theta.sin()));
+            if i == 0 {
+                first.clone_from(&point);
+            }
+            ring.push_str(&point);
+        }
+        ring.push_str(", ");
+        ring.push_str(&first);
+        let wkt = format!("POLYGON (({ring}))");
+        for check in ["false", "true"] {
+            push!(["tessellate", &wkt, check]);
+        }
+        push!(["tessellateXy", &wkt, "true"]);
+    }
+
+    push!([
+        "tessellateMulti",
+        "MULTIPOLYGON (((30 20, 45 40, 10 40, 30 20)), ((15 5, 40 10, 10 20, 5 10, 15 5)))",
+        "true"
+    ]);
+
     cases
 }
 
@@ -849,6 +898,70 @@ fn wkt_dump(shape: &Option<WktShape>) -> String {
     }
 }
 
+/// Parses a boolean oracle argument.
+fn parse_bool(text: &str) -> bool {
+    text == "true"
+}
+
+/// The single polygon a WKT `POLYGON` describes.
+fn wkt_polygon(wkt: &str) -> std::result::Result<Polygon, String> {
+    match parse_wkt_expected(wkt, Some(ShapeType::Polygon)) {
+        Ok(Some(WktShape::Polygon(polygon))) => Ok(polygon),
+        _ => Err("not a polygon".to_string()),
+    }
+}
+
+/// The polygons a WKT `MULTIPOLYGON` describes.
+fn wkt_multi_polygon(wkt: &str) -> std::result::Result<Vec<Polygon>, String> {
+    match parse_wkt_expected(wkt, Some(ShapeType::MultiPolygon)) {
+        Ok(Some(WktShape::MultiPolygon(polygons))) => Ok(polygons),
+        _ => Err("not a multipolygon".to_string()),
+    }
+}
+
+/// Reinterprets a WKT polygon's `(lon, lat)` pairs as cartesian `(x, y)`.
+fn wkt_xy_polygon(wkt: &str) -> std::result::Result<XYPolygon, String> {
+    let polygon = wkt_polygon(wkt)?;
+    let mut holes = Vec::with_capacity(polygon.num_holes());
+    for hole in polygon.holes() {
+        holes.push(
+            XYPolygon::new(
+                hole.poly_lons().into_iter().map(|v| v as f32).collect(),
+                hole.poly_lats().into_iter().map(|v| v as f32).collect(),
+                Vec::new(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+    }
+    XYPolygon::new(
+        polygon.poly_lons().into_iter().map(|v| v as f32).collect(),
+        polygon.poly_lats().into_iter().map(|v| v as f32).collect(),
+        holes,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Renders a tessellation the way the Java oracle does.
+fn triangle_dump(triangles: &[Triangle]) -> String {
+    let mut parts = Vec::with_capacity(triangles.len());
+    for triangle in triangles {
+        let mut row = String::new();
+        for vertex in 0..3 {
+            if vertex > 0 {
+                row.push(';');
+            }
+            row.push_str(&format!(
+                "{},{},{}",
+                triangle.encoded_x(vertex),
+                triangle.encoded_y(vertex),
+                i32::from(triangle.is_edge_from_polygon(vertex))
+            ));
+        }
+        parts.push(row);
+    }
+    parts.join("|")
+}
+
 /// Computes one case, mirroring the Java oracle.
 fn run(parts: &[&str]) -> Result<String> {
     let command = parts[0];
@@ -975,6 +1088,41 @@ fn run(parts: &[&str]) -> Result<String> {
         },
         "geojsonParse" => match ruscene::geo::simple_geo_json_polygon_parser::parse(parts[1]) {
             Ok(polygons) => wkt_dump(&Some(WktShape::MultiPolygon(polygons))),
+            Err(_) => "<error>".to_string(),
+        },
+        "tessellate" => match wkt_polygon(parts[1]) {
+            Ok(polygon) => match tessellate(&polygon, parse_bool(parts[2])) {
+                Ok(triangles) => triangle_dump(&triangles),
+                Err(_) => "<error>".to_string(),
+            },
+            Err(_) => "<error>".to_string(),
+        },
+        "tessellateMulti" => match wkt_multi_polygon(parts[1]) {
+            Ok(polygons) => {
+                let mut triangles = Vec::new();
+                let mut failed = false;
+                for polygon in &polygons {
+                    match tessellate(polygon, parse_bool(parts[2])) {
+                        Ok(mut part) => triangles.append(&mut part),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    "<error>".to_string()
+                } else {
+                    triangle_dump(&triangles)
+                }
+            }
+            Err(_) => "<error>".to_string(),
+        },
+        "tessellateXy" => match wkt_xy_polygon(parts[1]) {
+            Ok(polygon) => match tessellate_xy(&polygon, parse_bool(parts[2])) {
+                Ok(triangles) => triangle_dump(&triangles),
+                Err(_) => "<error>".to_string(),
+            },
             Err(_) => "<error>".to_string(),
         },
         "c2dPredTest" => match build_shape(parts[1]) {
