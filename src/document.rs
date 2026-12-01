@@ -5,6 +5,7 @@
 // The `document` package in Lucene holds a `Document` class, so the obvious
 // Rust layout nests `document::document`. Keep the Lucene-parallel name and
 // silence clippy's module-inception lint.
+pub mod binary_point;
 #[allow(clippy::module_inception)]
 pub mod document;
 pub mod double_point;

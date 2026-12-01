@@ -22,6 +22,7 @@ pub struct FieldType {
     point_num_dims: usize,
     point_bytes_per_dim: usize,
     point_float: bool,
+    point_binary: bool,
     vector_dims: usize,
     vector_encoding: VectorEncoding,
     vector_similarity: VectorSimilarityFunction,
@@ -48,6 +49,7 @@ impl FieldType {
             point_num_dims: 0,
             point_bytes_per_dim: 0,
             point_float: false,
+            point_binary: false,
             vector_dims: 0,
             vector_encoding: VectorEncoding::Float32,
             vector_similarity: VectorSimilarityFunction::Euclidean,
@@ -135,6 +137,16 @@ impl FieldType {
         FieldType::new().set_point_dimensions(7, 4)
     }
 
+    /// The default for an indexed binary point, Lucene's `BinaryPoint`.
+    ///
+    /// Each of the `num_dims` dimensions is `bytes_per_dim` raw bytes (see
+    /// [`crate::document::binary_point`]).
+    pub const fn binary_point(num_dims: usize, bytes_per_dim: usize) -> Self {
+        FieldType::new()
+            .set_point_dimensions(num_dims, bytes_per_dim)
+            .set_point_binary(true)
+    }
+
     /// Whether the field is indexed as points.
     pub const fn has_points(&self) -> bool {
         self.point_num_dims > 0
@@ -170,6 +182,22 @@ impl FieldType {
     /// Sets whether the point values are floating point.
     pub const fn set_point_float(mut self, point_float: bool) -> Self {
         self.point_float = point_float;
+        self
+    }
+
+    /// Whether the field's point values are raw binary bytes rather than a
+    /// number, Lucene's `BinaryPoint`.
+    ///
+    /// A binary points field packs each dimension as the bytes it was given;
+    /// the field value carries them as lowercase hex, one comma-separated run
+    /// per dimension. Numeric and address point fields leave this `false`.
+    pub const fn points_are_binary(&self) -> bool {
+        self.point_binary
+    }
+
+    /// Sets whether the point values are raw binary bytes.
+    pub const fn set_point_binary(mut self, point_binary: bool) -> Self {
+        self.point_binary = point_binary;
         self
     }
 
