@@ -39,9 +39,10 @@ pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJ
 pub use more_like_this::MoreLikeThis;
 pub use query::{
     AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
-    DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, KnnFloatVectorQuery, MatchAllDocsQuery,
-    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
+    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery,
+    KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery,
+    Occur, PhraseQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery,
+    TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};

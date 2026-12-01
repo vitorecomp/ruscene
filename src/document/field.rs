@@ -72,6 +72,23 @@ impl Field {
         Field::with_type(name, value.to_string(), FieldType::long_point())
     }
 
+    /// Creates a 32-bit floating-point points field.
+    ///
+    /// Lucene's `FloatPoint`: the value is indexed into a BKD tree through the
+    /// order-preserving [`float_to_sortable_bytes`](crate::util::numeric::float_to_sortable_bytes)
+    /// encoding, so [`FloatPointRangeQuery`](crate::search::FloatPointRangeQuery)
+    /// can answer ranges off the points index.
+    pub fn float_point(name: impl Into<String>, value: f32) -> Self {
+        Field::with_type(name, value.to_string(), FieldType::float_point())
+    }
+
+    /// Creates a 64-bit floating-point points field.
+    ///
+    /// Lucene's `DoublePoint`; see [`Field::float_point`].
+    pub fn double_point(name: impl Into<String>, value: f64) -> Self {
+        Field::with_type(name, value.to_string(), FieldType::double_point())
+    }
+
     /// Creates a sorted doc values field.
     pub fn sorted(name: impl Into<String>, value: impl Into<String>) -> Self {
         Field::with_type(

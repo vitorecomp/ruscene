@@ -15,7 +15,10 @@ use crate::codecs::{
 use crate::document::{Document, Field, FieldType};
 use crate::error::{Error, Result};
 use crate::util::bkd::BKDConfig;
-use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
+use crate::util::numeric::{
+    double_to_sortable_bytes, float_to_sortable_bytes, int_to_sortable_bytes,
+    long_to_sortable_bytes,
+};
 
 use super::{
     DocValuesType, FieldInfo, FieldInfos, FieldNumbers, IndexOptions, VectorSimilarityFunction,
@@ -314,7 +317,7 @@ impl SegmentWriter {
     fn add_point(&mut self, number: i32, field: &Field, field_type: FieldType) -> Result<()> {
         let dims = field_type.point_num_dims();
         let bytes_per_dim = field_type.point_bytes_per_dim();
-        let value = pack_point(field, dims, bytes_per_dim)?;
+        let value = pack_point(field, dims, bytes_per_dim, field_type.points_are_floats())?;
         let doc = self.doc_count;
         let entry = self
             .points
@@ -473,7 +476,12 @@ impl SegmentWriter {
 }
 
 /// Packs a points field's value into the sortable bytes the BKD tree stores.
-fn pack_point(field: &Field, num_dims: usize, bytes_per_dim: usize) -> Result<Vec<u8>> {
+fn pack_point(
+    field: &Field,
+    num_dims: usize,
+    bytes_per_dim: usize,
+    point_float: bool,
+) -> Result<Vec<u8>> {
     if num_dims != 1 {
         return Err(Error::illegal_argument(format!(
             "field \"{}\" must have exactly one point dimension, got {num_dims}",
@@ -482,6 +490,16 @@ fn pack_point(field: &Field, num_dims: usize, bytes_per_dim: usize) -> Result<Ve
     }
     match bytes_per_dim {
         4 => {
+            if point_float {
+                let value = field.value().parse::<f32>().map_err(|_| {
+                    Error::illegal_argument(format!(
+                        "float points field \"{}\" has a non-float value \"{}\"",
+                        field.name(),
+                        field.value()
+                    ))
+                })?;
+                return Ok(float_to_sortable_bytes(value).to_vec());
+            }
             let value = field.value().parse::<i32>().map_err(|_| {
                 Error::illegal_argument(format!(
                     "int points field \"{}\" has a non-integer value \"{}\"",
@@ -492,6 +510,16 @@ fn pack_point(field: &Field, num_dims: usize, bytes_per_dim: usize) -> Result<Ve
             Ok(int_to_sortable_bytes(value).to_vec())
         }
         8 => {
+            if point_float {
+                let value = field.value().parse::<f64>().map_err(|_| {
+                    Error::illegal_argument(format!(
+                        "double points field \"{}\" has a non-float value \"{}\"",
+                        field.name(),
+                        field.value()
+                    ))
+                })?;
+                return Ok(double_to_sortable_bytes(value).to_vec());
+            }
             let value = field.value().parse::<i64>().map_err(|_| {
                 Error::illegal_argument(format!(
                     "long points field \"{}\" has a non-integer value \"{}\"",

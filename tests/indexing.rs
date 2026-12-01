@@ -10,7 +10,10 @@ use ruscene::index::{
 };
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
 use ruscene::store::{Directory, IOContext, RamDirectory};
-use ruscene::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
+use ruscene::util::numeric::{
+    int_to_sortable_bytes, long_to_sortable_bytes, sortable_bytes_to_double,
+    sortable_bytes_to_float,
+};
 
 fn add_document(writer: &mut IndexWriter, title: &str, body: &str, tag: Option<&str>) {
     let mut document = Document::new();
@@ -1127,6 +1130,39 @@ fn points_round_trip_through_the_index() {
     // A field with no points index yields nothing.
     assert!(reader.points("missing").is_empty());
     assert!(reader.points_config("missing").is_none());
+}
+
+#[test]
+fn float_points_round_trip_through_the_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let values = [-2.5f32, 0.0, 1.5, 3.5];
+    for value in values {
+        let mut document = Document::new();
+        document.add(Field::float_point("score", value));
+        writer.add_document(document).unwrap();
+    }
+    // A double points field alongside, to exercise the 8-byte float path.
+    let mut double_document = Document::new();
+    double_document.add(Field::double_point("ratio", 0.125));
+    writer.add_document(double_document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let config = reader.points_config("score").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (1, 4));
+
+    // The packed bytes decode back to the exact float, in document order.
+    let points = reader.points("score");
+    assert_eq!(points.len(), 4);
+    for (doc, packed) in &points {
+        assert_eq!(sortable_bytes_to_float(packed), values[*doc as usize]);
+    }
+
+    let ratio = reader.points("ratio");
+    assert_eq!(ratio.len(), 1);
+    assert_eq!(sortable_bytes_to_double(&ratio[0].1), 0.125);
 }
 
 #[test]

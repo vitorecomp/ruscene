@@ -20,6 +20,7 @@ pub struct FieldType {
     doc_values_type: DocValuesType,
     point_num_dims: usize,
     point_bytes_per_dim: usize,
+    point_float: bool,
     vector_dims: usize,
     vector_similarity: VectorSimilarityFunction,
 }
@@ -43,6 +44,7 @@ impl FieldType {
             doc_values_type: DocValuesType::None,
             point_num_dims: 0,
             point_bytes_per_dim: 0,
+            point_float: false,
             vector_dims: 0,
             vector_similarity: VectorSimilarityFunction::Euclidean,
         }
@@ -80,6 +82,20 @@ impl FieldType {
         FieldType::new().set_point_dimensions(1, 8)
     }
 
+    /// The default for a 32-bit floating-point points field.
+    pub const fn float_point() -> Self {
+        FieldType::new()
+            .set_point_dimensions(1, 4)
+            .set_point_float(true)
+    }
+
+    /// The default for a 64-bit floating-point points field.
+    pub const fn double_point() -> Self {
+        FieldType::new()
+            .set_point_dimensions(1, 8)
+            .set_point_float(true)
+    }
+
     /// Whether the field is indexed as points.
     pub const fn has_points(&self) -> bool {
         self.point_num_dims > 0
@@ -95,10 +111,26 @@ impl FieldType {
         self.point_bytes_per_dim
     }
 
+    /// Whether the field's point values are floating point.
+    ///
+    /// A 4-byte floating-point field packs `f32` values and an 8-byte one packs
+    /// `f64` values, each through [`crate::util::numeric::float_to_sortable_bytes`]
+    /// / [`crate::util::numeric::double_to_sortable_bytes`]. Integer point
+    /// fields leave this `false`.
+    pub const fn points_are_floats(&self) -> bool {
+        self.point_float
+    }
+
     /// Sets the point dimensions, Lucene's `setDimensions`.
     pub const fn set_point_dimensions(mut self, num_dims: usize, bytes_per_dim: usize) -> Self {
         self.point_num_dims = num_dims;
         self.point_bytes_per_dim = bytes_per_dim;
+        self
+    }
+
+    /// Sets whether the point values are floating point.
+    pub const fn set_point_float(mut self, point_float: bool) -> Self {
+        self.point_float = point_float;
         self
     }
 

@@ -11,7 +11,9 @@ use std::fmt;
 use crate::error::Result;
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
-use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
+use crate::util::numeric::{
+    double_to_sortable_long, float_to_sortable_int, int_to_sortable_bytes, long_to_sortable_bytes,
+};
 
 use super::{Explanation, IndexSearcher};
 
@@ -1387,6 +1389,30 @@ fn packed_range(
     }
 }
 
+/// The `(doc, 1.0)` matches of a single-dimension points field inside a packed
+/// range, sorted ascending and deduplicated by document.
+///
+/// Range queries all score matches `1.0`, Lucene's constant score for a
+/// `PointRangeQuery`.
+fn points_range_matches(
+    reader: &crate::index::IndexReader,
+    field: &str,
+    range: PackedRange,
+) -> Vec<(i32, f32)> {
+    let (min, max) = match range {
+        PackedRange::Empty => return Vec::new(),
+        PackedRange::Range(min, max) => (min, max),
+    };
+    let mut results = Vec::new();
+    reader.points_intersect(field, &min, &max, &mut |doc, _| {
+        results.push((doc, 1.0));
+        true
+    });
+    results.sort_unstable_by_key(|&(doc, _)| doc);
+    results.dedup_by_key(|(doc, _)| *doc);
+    results
+}
+
 impl Query for NumericRangeQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
         let reader = searcher.reader();
@@ -1402,18 +1428,7 @@ impl Query for NumericRangeQuery {
                 self.include_max,
             )
         {
-            let (min, max) = match range {
-                PackedRange::Empty => return Ok(Vec::new()),
-                PackedRange::Range(min, max) => (min, max),
-            };
-            let mut results = Vec::new();
-            reader.points_intersect(&self.field, &min, &max, &mut |doc, _| {
-                results.push((doc, 1.0));
-                true
-            });
-            results.sort_unstable_by_key(|&(doc, _)| doc);
-            results.dedup_by_key(|(doc, _)| *doc);
-            return Ok(results);
+            return Ok(points_range_matches(reader, &self.field, range));
         }
 
         // Fallback: scan every live document's numeric doc value.
@@ -1441,6 +1456,150 @@ impl Query for NumericRangeQuery {
             }
         }
         Ok(results)
+    }
+
+    fn describe(&self) -> String {
+        let min = self.min.map_or("*".to_string(), |min| min.to_string());
+        let max = self.max.map_or("*".to_string(), |max| max.to_string());
+        format!(
+            "{}:{} TO {}{}",
+            self.field,
+            if self.include_min {
+                min
+            } else {
+                format!("({min}")
+            },
+            max,
+            if self.include_max { "]" } else { ")" }
+        )
+    }
+}
+
+/// A range query over a single-dimension `f32` points field.
+///
+/// Lucene's `FloatPoint.newRangeQuery`. The float bounds are encoded through
+/// [`float_to_sortable_int`](crate::util::numeric::float_to_sortable_int), so a
+/// range answers off the BKD points index written by
+/// [`Field::float_point`](crate::document::Field::float_point). An exclusive
+/// bound steps one sortable unit — one ULP — away from the float bound.
+#[derive(Clone, Debug)]
+pub struct FloatPointRangeQuery {
+    field: String,
+    min: Option<f32>,
+    max: Option<f32>,
+    include_min: bool,
+    include_max: bool,
+}
+
+impl FloatPointRangeQuery {
+    /// Creates a range query; `None` bounds are unbounded.
+    pub fn new(
+        field: impl Into<String>,
+        min: Option<f32>,
+        max: Option<f32>,
+        include_min: bool,
+        include_max: bool,
+    ) -> Self {
+        FloatPointRangeQuery {
+            field: field.into(),
+            min,
+            max,
+            include_min,
+            include_max,
+        }
+    }
+}
+
+impl Query for FloatPointRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let reader = searcher.reader();
+        let Some(config) = reader.points_config(&self.field) else {
+            return Ok(Vec::new());
+        };
+        if config.num_dims != 1 || config.bytes_per_dim != 4 {
+            return Ok(Vec::new());
+        }
+        // A 4-byte float point packs through the sortable-int transform, so the
+        // integer packed-range path builds exactly the right bytes.
+        let min = self
+            .min
+            .map(|value| i64::from(float_to_sortable_int(value)));
+        let max = self
+            .max
+            .map(|value| i64::from(float_to_sortable_int(value)));
+        let Some(range) = packed_range(4, min, max, self.include_min, self.include_max) else {
+            return Ok(Vec::new());
+        };
+        Ok(points_range_matches(reader, &self.field, range))
+    }
+
+    fn describe(&self) -> String {
+        let min = self.min.map_or("*".to_string(), |min| min.to_string());
+        let max = self.max.map_or("*".to_string(), |max| max.to_string());
+        format!(
+            "{}:{} TO {}{}",
+            self.field,
+            if self.include_min {
+                min
+            } else {
+                format!("({min}")
+            },
+            max,
+            if self.include_max { "]" } else { ")" }
+        )
+    }
+}
+
+/// A range query over a single-dimension `f64` points field.
+///
+/// Lucene's `DoublePoint.newRangeQuery`. The float bounds are encoded through
+/// [`double_to_sortable_long`](crate::util::numeric::double_to_sortable_long),
+/// so a range answers off the BKD points index written by
+/// [`Field::double_point`](crate::document::Field::double_point). An exclusive
+/// bound steps one sortable unit — one ULP — away from the float bound.
+#[derive(Clone, Debug)]
+pub struct DoublePointRangeQuery {
+    field: String,
+    min: Option<f64>,
+    max: Option<f64>,
+    include_min: bool,
+    include_max: bool,
+}
+
+impl DoublePointRangeQuery {
+    /// Creates a range query; `None` bounds are unbounded.
+    pub fn new(
+        field: impl Into<String>,
+        min: Option<f64>,
+        max: Option<f64>,
+        include_min: bool,
+        include_max: bool,
+    ) -> Self {
+        DoublePointRangeQuery {
+            field: field.into(),
+            min,
+            max,
+            include_min,
+            include_max,
+        }
+    }
+}
+
+impl Query for DoublePointRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let reader = searcher.reader();
+        let Some(config) = reader.points_config(&self.field) else {
+            return Ok(Vec::new());
+        };
+        if config.num_dims != 1 || config.bytes_per_dim != 8 {
+            return Ok(Vec::new());
+        }
+        let min = self.min.map(double_to_sortable_long);
+        let max = self.max.map(double_to_sortable_long);
+        let Some(range) = packed_range(8, min, max, self.include_min, self.include_max) else {
+            return Ok(Vec::new());
+        };
+        Ok(points_range_matches(reader, &self.field, range))
     }
 
     fn describe(&self) -> String {

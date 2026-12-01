@@ -5,12 +5,13 @@ use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
-    DisjunctionMaxQuery, FieldExistsQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
-    IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
-    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
-    QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanTermQuery,
-    SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery,
-    ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery,
+    GroupingSearch, IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery,
+    LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur,
+    PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanTermQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
+    ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector,
+    WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -1501,6 +1502,140 @@ fn numeric_range_query_uses_the_points_index() {
         ))
         .is_empty()
     );
+}
+
+#[test]
+fn float_point_range_query_uses_the_points_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc ids are positional: -2.5, -0.0, 0.0, 1.5, 3.5, +inf.
+    for value in [-2.5f32, -0.0, 0.0, 1.5, 3.5, f32::INFINITY] {
+        let mut document = Document::new();
+        document.add(Field::float_point("score", value));
+        writer.add_document(document).unwrap();
+    }
+    // A long points field the 4-byte float query must never match.
+    let mut long_document = Document::new();
+    long_document.add(Field::long_point("big", 5));
+    writer.add_document(long_document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let config = searcher.reader().points_config("score").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (1, 4));
+
+    let docs = |query: &FloatPointRangeQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // Inclusive both ends.
+    assert_eq!(
+        docs(&FloatPointRangeQuery::new(
+            "score",
+            Some(-2.5),
+            Some(3.5),
+            true,
+            true
+        )),
+        vec![0, 1, 2, 3, 4]
+    );
+    // Exclusive both ends drops the endpoints; -0.0 sorts just above -2.5 and
+    // so survives.
+    assert_eq!(
+        docs(&FloatPointRangeQuery::new(
+            "score",
+            Some(-2.5),
+            Some(3.5),
+            false,
+            false
+        )),
+        vec![1, 2, 3]
+    );
+    // Unbounded min reaches -infinity to 0.0 inclusive.
+    assert_eq!(
+        docs(&FloatPointRangeQuery::new(
+            "score",
+            None,
+            Some(0.0),
+            true,
+            true
+        )),
+        vec![0, 1, 2]
+    );
+    // The positive infinity point is reachable.
+    assert_eq!(
+        docs(&FloatPointRangeQuery::new(
+            "score",
+            Some(f32::INFINITY),
+            Some(f32::INFINITY),
+            true,
+            true
+        )),
+        vec![5]
+    );
+    // A 4-byte float query answers only 4-byte fields: a missing field and an
+    // 8-byte long points field both match nothing.
+    assert!(
+        docs(&FloatPointRangeQuery::new(
+            "missing", None, None, true, true
+        ))
+        .is_empty()
+    );
+    assert!(docs(&FloatPointRangeQuery::new("big", None, None, true, true)).is_empty());
+}
+
+#[test]
+fn double_point_range_query_uses_the_points_index() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [-1.25f64, 0.0, 2.5, 2.5, f64::INFINITY] {
+        let mut document = Document::new();
+        document.add(Field::double_point("value", value));
+        writer.add_document(document).unwrap();
+    }
+    // A 4-byte int points field must not answer a double (8-byte) query.
+    let mut int_document = Document::new();
+    int_document.add(Field::int_point("small", 7));
+    writer.add_document(int_document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let config = searcher.reader().points_config("value").unwrap();
+    assert_eq!((config.num_dims, config.bytes_per_dim), (1, 8));
+
+    let docs = |query: &DoublePointRangeQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    assert_eq!(
+        docs(&DoublePointRangeQuery::new(
+            "value",
+            Some(-1.25),
+            Some(2.5),
+            true,
+            true
+        )),
+        vec![0, 1, 2, 3]
+    );
+    // Exclusive max drops both 2.5s.
+    assert_eq!(
+        docs(&DoublePointRangeQuery::new(
+            "value",
+            None,
+            Some(2.5),
+            true,
+            false
+        )),
+        vec![0, 1]
+    );
+    // An 8-byte double query answers only 8-byte fields.
+    assert!(docs(&DoublePointRangeQuery::new("small", None, None, true, true)).is_empty());
 }
 
 #[test]

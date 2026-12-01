@@ -91,6 +91,36 @@ pub fn sortable_long_to_double(value: i64) -> f64 {
     f64::from_bits(bits)
 }
 
+/// Encodes `value` as 4 order-preserving big-endian bytes, the width of an
+/// [`int_to_sortable_bytes`] field.
+pub fn float_to_sortable_bytes(value: f32) -> [u8; 4] {
+    int_to_sortable_bytes(float_to_sortable_int(value))
+}
+
+/// Reverses [`float_to_sortable_bytes`] over the first four bytes of `bytes`.
+///
+/// # Panics
+///
+/// Panics when `bytes` is shorter than four bytes.
+pub fn sortable_bytes_to_float(bytes: &[u8]) -> f32 {
+    sortable_int_to_float(sortable_bytes_to_int(bytes))
+}
+
+/// Encodes `value` as 8 order-preserving big-endian bytes, the width of a
+/// [`long_to_sortable_bytes`] field.
+pub fn double_to_sortable_bytes(value: f64) -> [u8; 8] {
+    long_to_sortable_bytes(double_to_sortable_long(value))
+}
+
+/// Reverses [`double_to_sortable_bytes`] over the first eight bytes of `bytes`.
+///
+/// # Panics
+///
+/// Panics when `bytes` is shorter than eight bytes.
+pub fn sortable_bytes_to_double(bytes: &[u8]) -> f64 {
+    sortable_long_to_double(sortable_bytes_to_long(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +219,33 @@ mod tests {
         let value = f64::from_bits(0x7FF8_0000_0000_0000);
         let round_tripped = sortable_long_to_double(double_to_sortable_long(value));
         assert_eq!(round_tripped.to_bits(), value.to_bits());
+    }
+
+    #[test]
+    fn float_sortable_bytes_round_trip_and_order() {
+        for value in [0.0f32, -0.0, 1.5, -1.5, f32::MIN, f32::MAX] {
+            assert_eq!(
+                sortable_bytes_to_float(&float_to_sortable_bytes(value)).to_bits(),
+                value.to_bits()
+            );
+        }
+        let values = [f32::NEG_INFINITY, -3.0, 0.0, 3.0, f32::INFINITY];
+        for pair in values.windows(2) {
+            assert!(float_to_sortable_bytes(pair[0]) < float_to_sortable_bytes(pair[1]));
+        }
+    }
+
+    #[test]
+    fn double_sortable_bytes_round_trip_and_order() {
+        for value in [0.0f64, -0.0, 3.25, -3.25, f64::MIN, f64::MAX] {
+            assert_eq!(
+                sortable_bytes_to_double(&double_to_sortable_bytes(value)).to_bits(),
+                value.to_bits()
+            );
+        }
+        let values = [f64::NEG_INFINITY, -3.0, 0.0, 3.0, f64::INFINITY];
+        for pair in values.windows(2) {
+            assert!(double_to_sortable_bytes(pair[0]) < double_to_sortable_bytes(pair[1]));
+        }
     }
 }
