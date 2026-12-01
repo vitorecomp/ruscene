@@ -3,11 +3,16 @@
 //! Doc values are a columnar, per-document store of a field's value — the
 //! complement of the inverted index, and what Lucene uses for sorting,
 //! faceting and aggregation. This ruscene-native layout stores one column per
-//! field that has doc values. Three encodings are supported:
+//! field that has doc values, in one of five encodings:
 //!
-//! * numeric — one `i64` per document, block-packed
+//! * numeric — one `i64` per document
 //! * binary — one byte string per document
 //! * sorted — a term dictionary plus one ordinal per document (`-1` = missing)
+//! * sorted numeric — one ascending `i64` list per document
+//! * sorted set — a term dictionary plus one ordinal list per document
+//!
+//! Both numeric encodings block-pack their values; the string encodings store a
+//! dictionary and ordinals.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -114,10 +119,18 @@ impl DocValuesColumn {
                 out.write_vint(values.len() as i32)?;
                 for doc in values {
                     out.write_vint(doc.len() as i32)?;
+                }
+                let total: usize = values.iter().map(Vec::len).sum();
+                out.write_vint(total as i32)?;
+                let mut writer = BlockPackedWriter::new(NUMERIC_BLOCK_SIZE)?;
+                for doc in values {
                     for value in doc {
-                        out.write_long(*value)?;
+                        writer.add(*value)?;
                     }
                 }
+                let packed = writer.finish()?;
+                out.write_vint(packed.len() as i32)?;
+                out.write_bytes(&packed)?;
             }
             DocValuesColumn::SortedSet {
                 dictionary,
@@ -183,12 +196,22 @@ impl DocValuesColumn {
             }
             4 => {
                 let count = read_count(input, "sorted numeric doc values")?;
-                let mut values = Vec::with_capacity(count as usize);
+                let mut lengths = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    let inner = read_count(input, "sorted numeric doc values per doc")?;
-                    let mut doc = Vec::with_capacity(inner as usize);
-                    for _ in 0..inner {
-                        doc.push(input.read_long()?);
+                    lengths.push(read_count(input, "sorted numeric doc values per doc")?);
+                }
+                let total = read_count(input, "sorted numeric doc values total")?;
+                let length = read_count(input, "sorted numeric doc values payload length")?;
+                let mut bytes = vec![0u8; length as usize];
+                input.read_bytes(&mut bytes)?;
+                let reader = BlockPackedReader::new(&bytes, NUMERIC_BLOCK_SIZE, total as u64)?;
+                let mut values = Vec::with_capacity(count as usize);
+                let mut index = 0u64;
+                for length in lengths {
+                    let mut doc = Vec::with_capacity(length as usize);
+                    for _ in 0..length {
+                        doc.push(reader.get(index)?);
+                        index += 1;
                     }
                     values.push(doc);
                 }
@@ -365,6 +388,23 @@ mod tests {
         // small-range column into well under one byte per value.
         assert!(
             out.as_slice().len() < values.len(),
+            "packed size was {}",
+            out.as_slice().len()
+        );
+        roundtrip(&columns);
+    }
+
+    #[test]
+    fn sorted_numeric_column_is_block_packed() {
+        let values: Vec<Vec<i64>> = (0..1000).map(|i| vec![i % 5]).collect();
+        let mut columns = BTreeMap::new();
+        columns.insert(0, DocValuesColumn::SortedNumeric(values.clone()));
+        let mut out = ByteArrayDataOutput::new();
+        write(&mut out, &columns).unwrap();
+        // Eight bytes per value would be 8000 bytes; packed also has to hold one
+        // length per document, so allow a byte of overhead per document.
+        assert!(
+            out.as_slice().len() < values.len() * 2,
             "packed size was {}",
             out.as_slice().len()
         );
