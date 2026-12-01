@@ -20,11 +20,12 @@ pub use char_filter::{
 pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
-    ASCIIFoldingFilter, CJKWidthFilter, CommonGramsFilter, EdgeNGramTokenFilter, ElisionFilter,
-    FingerprintFilter, HyphenatedWordsFilter, KeepWordFilter, LengthFilter, LimitTokenCountFilter,
-    LowerCaseFilter, NGramTokenFilter, PatternReplaceFilter, PorterStemFilter, ReverseStringFilter,
-    ShingleFilter, StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter,
-    UpperCaseFilter,
+    ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, ClassicFilter, CommonGramsFilter,
+    DecimalDigitFilter, EdgeNGramTokenFilter, ElisionFilter, FingerprintFilter,
+    HyphenatedWordsFilter, KeepWordFilter, KeywordRepeatFilter, LengthFilter,
+    LimitTokenCountFilter, LowerCaseFilter, NGramTokenFilter, PatternReplaceFilter,
+    PorterStemFilter, ReverseStringFilter, ShingleFilter, StopFilter, SynonymFilter, TokenFilter,
+    TrimFilter, TruncateTokenFilter, TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,

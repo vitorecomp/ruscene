@@ -1099,6 +1099,328 @@ impl TokenFilter for CJKWidthFilter {
     }
 }
 
+/// Strips English possessives and acronym dots.
+///
+/// Lucene's `ClassicFilter`: `"dog's"` and `"dogs'"` become `"dog"` and
+/// `"dogs"`, and `"U.S.A."` becomes `"USA"`. A trailing `'s` is only removed
+/// when at least one more character precedes it, matching Lucene.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClassicFilter;
+
+impl ClassicFilter {
+    /// Creates a classic filter.
+    pub const fn new() -> Self {
+        ClassicFilter
+    }
+
+    /// Rewrites one term.
+    pub fn rewrite(term: &str) -> String {
+        let bytes = term.as_bytes();
+        let length = bytes.len();
+        if length > 2 {
+            if bytes[length - 1] == b's' && bytes[length - 2] == b'\'' {
+                return term[..length - 2].to_string();
+            }
+        } else if length > 0 && bytes[length - 1] == b'\'' {
+            return term[..length - 1].to_string();
+        }
+        term.replace('.', "")
+    }
+}
+
+impl TokenFilter for ClassicFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = ClassicFilter::rewrite(&token.term);
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Truncates each term at the first apostrophe.
+///
+/// Lucene's `ApostropheFilter`: `"O'Brien"` becomes `"O"`. Terms without an
+/// apostrophe are unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApostropheFilter;
+
+impl ApostropheFilter {
+    /// Creates an apostrophe filter.
+    pub const fn new() -> Self {
+        ApostropheFilter
+    }
+
+    /// Truncates one term at its first apostrophe.
+    pub fn rewrite(term: &str) -> &str {
+        match term.find('\'') {
+            Some(index) => &term[..index],
+            None => term,
+        }
+    }
+}
+
+impl TokenFilter for ApostropheFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = ApostropheFilter::rewrite(&token.term).to_string();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// The first code point of each Unicode decimal-digit (`Nd`) block.
+///
+/// A block is ten consecutive code points, `zero..zero + 10`. This mirrors
+/// `Character.digit(codePoint, 10)`, which Lucene's `DecimalDigitFilter` relies
+/// on; Rust's `char::to_digit` only knows ASCII.
+const DECIMAL_DIGIT_ZEROS: &[u32] = &[
+    0x0030,  // DIGIT ZERO
+    0x0660,  // ARABIC-INDIC
+    0x06F0,  // EXTENDED ARABIC-INDIC
+    0x07C0,  // NKO
+    0x0966,  // DEVANAGARI
+    0x09E6,  // BENGALI
+    0x0A66,  // GURMUKHI
+    0x0AE6,  // GUJARATI
+    0x0B66,  // ORIYA
+    0x0BE6,  // TAMIL
+    0x0C66,  // TELUGU
+    0x0CE6,  // KANNADA
+    0x0D66,  // MALAYALAM
+    0x0DE6,  // SINHALA LITH
+    0x0E50,  // THAI
+    0x0ED0,  // LAO
+    0x0F20,  // TIBETAN
+    0x1040,  // MYANMAR
+    0x1090,  // MYANMAR SHAN
+    0x17E0,  // KHMER
+    0x1810,  // MONGOLIAN
+    0x1946,  // LIMBU
+    0x19D0,  // NEW TAI LUE
+    0x1A80,  // TAI THAM HORA
+    0x1A90,  // TAI THAM THAM
+    0x1B50,  // BALINESE
+    0x1BB0,  // SUNDANESE
+    0x1C40,  // LEPCHA
+    0x1C50,  // OL CHIKI
+    0xA620,  // VAI
+    0xA8D0,  // SAURASHTRA
+    0xA900,  // KAYAH LI
+    0xA9D0,  // JAVANESE
+    0xA9F0,  // MYANMAR TAI LAING
+    0xAA50,  // CHAM
+    0xABF0,  // MEETEI MAYEK
+    0xFF10,  // FULLWIDTH
+    0x104A0, // OSMANYA
+    0x10D30, // HANIFI ROHINGYA
+    0x11066, // BRAHMI
+    0x110F0, // SORA SOMPENG
+    0x11136, // CHAKMA
+    0x111D0, // SHARADA
+    0x112F0, // KHUDAWADI
+    0x11450, // NEWA
+    0x114D0, // TIRHUTA
+    0x11650, // MODI
+    0x116C0, // TAKRI
+    0x11730, // AHOM
+    0x118E0, // WARANG CITI
+    0x11950, // DIVES AKURU
+    0x11C50, // BHAIKSUKI
+    0x11D50, // MASARAM GONDI
+    0x11DA0, // GUNJALA GONDI
+    0x16A60, // MRO
+    0x16B50, // PAHAWH HMONG
+    0x1D7CE, // MATHEMATICAL BOLD
+    0x1D7D8, // MATHEMATICAL DOUBLE-STRUCK
+    0x1D7E2, // MATHEMATICAL SANS-SERIF
+    0x1D7EC, // MATHEMATICAL SANS-SERIF BOLD
+    0x1D7F6, // MATHEMATICAL MONOSPACE
+    0x1E140, // NYIAKENG PUACHUE HMONG
+    0x1E2F0, // WANCHO
+    0x1E950, // ADLAM
+    0x1FBF0, // SEGMENTED DIGITS
+];
+
+/// The decimal value (`0..=9`) of a Unicode decimal digit, if any.
+fn decimal_digit_value(character: char) -> Option<u32> {
+    let code = character as u32;
+    DECIMAL_DIGIT_ZEROS
+        .iter()
+        .find(|&&zero| code >= zero && code < zero + 10)
+        .map(|&zero| code - zero)
+}
+
+/// Maps every Unicode decimal digit to its ASCII digit.
+///
+/// Lucene's `DecimalDigitFilter`: Arabic-Indic `"٣"`, Devanagari `"३"` and the
+/// like become `"3"`, so numeric terms match whatever script they were written
+/// in. Characters with no decimal digit value are left alone.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecimalDigitFilter;
+
+impl DecimalDigitFilter {
+    /// Creates a decimal digit filter.
+    pub const fn new() -> Self {
+        DecimalDigitFilter
+    }
+
+    /// Maps the decimal digits in `text` to ASCII digits.
+    pub fn rewrite(text: &str) -> String {
+        text.chars()
+            .map(|character| match decimal_digit_value(character) {
+                Some(digit) => char::from(b'0' + digit as u8),
+                None => character,
+            })
+            .collect()
+    }
+}
+
+impl TokenFilter for DecimalDigitFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = DecimalDigitFilter::rewrite(&token.term);
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Drops a token whose term repeats the previous kept token's term.
+///
+/// Lucene's `UniqueTokenFilter`. With `on_same_position`, only tokens that also
+/// share the previous token's position are dropped, which pairs with synonym or
+/// keyword-repeat filters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UniqueTokenFilter {
+    only_on_same_position: bool,
+}
+
+impl UniqueTokenFilter {
+    /// Creates a unique filter that deduplicates by term alone.
+    pub const fn new() -> Self {
+        UniqueTokenFilter {
+            only_on_same_position: false,
+        }
+    }
+
+    /// Restricts deduplication to tokens at the same position.
+    pub const fn on_same_position(mut self, only_on_same_position: bool) -> Self {
+        self.only_on_same_position = only_on_same_position;
+        self
+    }
+}
+
+impl TokenFilter for UniqueTokenFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut kept: Vec<Token> = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let duplicate = kept.last().is_some_and(|previous| {
+                previous.term == token.term
+                    && (!self.only_on_same_position || previous.position == token.position)
+            });
+            if !duplicate {
+                kept.push(token);
+            }
+        }
+        kept
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Emits each token twice: once unchanged and once typed `keyword`.
+///
+/// Lucene's `KeywordRepeatFilter`. Pairing it with a stemming filter and
+/// [`UniqueTokenFilter::on_same_position`] indexes both the original and the
+/// stemmed form at the same position.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeywordRepeatFilter;
+
+impl KeywordRepeatFilter {
+    /// Creates a keyword repeat filter.
+    pub const fn new() -> Self {
+        KeywordRepeatFilter
+    }
+}
+
+impl TokenFilter for KeywordRepeatFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut repeated = Vec::with_capacity(tokens.len() * 2);
+        for token in tokens {
+            let mut keyword = token.clone();
+            keyword.token_type = "keyword".to_string();
+            repeated.push(token);
+            repeated.push(keyword);
+        }
+        repeated
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Keeps or removes tokens by their `token_type`.
+///
+/// Lucene's `TypeTokenFilter` in whitelist or blacklist mode.
+#[derive(Clone, Debug)]
+pub struct TypeTokenFilter {
+    types: BTreeSet<String>,
+    whitelist: bool,
+}
+
+impl TypeTokenFilter {
+    /// Keeps only tokens whose type is in `types`.
+    pub fn keep<I, S>(types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        TypeTokenFilter {
+            types: types.into_iter().map(Into::into).collect(),
+            whitelist: true,
+        }
+    }
+
+    /// Removes tokens whose type is in `types`.
+    pub fn remove<I, S>(types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        TypeTokenFilter {
+            types: types.into_iter().map(Into::into).collect(),
+            whitelist: false,
+        }
+    }
+}
+
+impl TokenFilter for TypeTokenFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        tokens
+            .into_iter()
+            .filter(|token| self.types.contains(&token.token_type) == self.whitelist)
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,5 +1750,104 @@ mod tests {
         assert_eq!(tokens[0].position, 2);
         assert_eq!(tokens[0].start_offset, 10);
         assert_eq!(tokens[0].end_offset, 12);
+    }
+
+    #[test]
+    fn classic_filter_strips_possessives_and_dots() {
+        assert_eq!(ClassicFilter::rewrite("dog's"), "dog");
+        assert_eq!(ClassicFilter::rewrite("U.S.A."), "USA");
+        // Lucene only strips `'s` after at least one more character; a lone
+        // trailing apostrophe on a longer term is kept, and the special
+        // else-branch only fires for terms of length one or two.
+        assert_eq!(ClassicFilter::rewrite("dogs'"), "dogs'");
+        assert_eq!(ClassicFilter::rewrite("'s"), "'s");
+        assert_eq!(ClassicFilter::rewrite("'"), "");
+
+        let tokens = ClassicFilter::new().filter(vec![token("dog's", 0), token("U.S.A.", 1)]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["dog", "USA"]);
+    }
+
+    #[test]
+    fn apostrophe_filter_truncates_at_the_apostrophe() {
+        assert_eq!(ApostropheFilter::rewrite("O'Brien"), "O");
+        assert_eq!(ApostropheFilter::rewrite("d'artagnan"), "d");
+        assert_eq!(ApostropheFilter::rewrite("plain"), "plain");
+
+        let tokens = ApostropheFilter::new().filter(vec![token("O'Brien", 0)]);
+        assert_eq!(tokens[0].term, "O");
+    }
+
+    #[test]
+    fn decimal_digit_filter_maps_unicode_digits() {
+        // Arabic-Indic and Devanagari digits fold to ASCII.
+        assert_eq!(DecimalDigitFilter::rewrite("٣٤"), "34");
+        assert_eq!(DecimalDigitFilter::rewrite("१२"), "12");
+        assert_eq!(DecimalDigitFilter::rewrite("a5"), "a5");
+
+        let tokens = DecimalDigitFilter::new().filter(vec![token("٣", 0)]);
+        assert_eq!(tokens[0].term, "3");
+    }
+
+    #[test]
+    fn unique_filter_drops_repeats() {
+        let tokens = UniqueTokenFilter::new().filter(vec![
+            token("a", 0),
+            token("a", 0),
+            token("b", 1),
+            token("a", 2),
+        ]);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        // Only a run of the same term is collapsed; the later "a" survives.
+        assert_eq!(terms, ["a", "b", "a"]);
+    }
+
+    #[test]
+    fn unique_filter_can_require_the_same_position() {
+        let repeated = vec![token("a", 0), token("a", 0), token("a", 3)];
+        let terms = |filter: UniqueTokenFilter| -> Vec<String> {
+            filter
+                .filter(repeated.clone())
+                .into_iter()
+                .map(|token| token.term)
+                .collect()
+        };
+        // By term alone the run collapses to one.
+        assert_eq!(terms(UniqueTokenFilter::new()), vec!["a".to_string()]);
+        // By position, the token at position 3 is kept.
+        assert_eq!(
+            terms(UniqueTokenFilter::new().on_same_position(true)),
+            vec!["a".to_string(), "a".to_string()]
+        );
+    }
+
+    #[test]
+    fn keyword_repeat_filter_emits_original_and_keyword() {
+        let tokens = KeywordRepeatFilter::new().filter(vec![token("running", 0), token("fast", 1)]);
+        assert_eq!(tokens.len(), 4);
+        let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["running", "running", "fast", "fast"]);
+        // The first copy of each pair keeps the source type, the second is
+        // typed `keyword`, both at the same position.
+        assert_ne!(tokens[0].token_type, "keyword");
+        assert_eq!(tokens[1].token_type, "keyword");
+        assert_eq!(tokens[0].position, tokens[1].position);
+    }
+
+    #[test]
+    fn type_token_filter_keeps_or_removes_by_type() {
+        let mut word = token("fox", 0);
+        word.token_type = "word".to_string();
+        let mut number = token("42", 1);
+        number.token_type = "num".to_string();
+        let source = vec![word, number];
+
+        let kept = TypeTokenFilter::keep(["word"]).filter(source.clone());
+        let terms: Vec<&str> = kept.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["fox"]);
+
+        let removed = TypeTokenFilter::remove(["word"]).filter(source);
+        let terms: Vec<&str> = removed.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["42"]);
     }
 }
