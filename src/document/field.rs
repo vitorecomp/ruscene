@@ -18,6 +18,12 @@ pub struct Field {
     name: String,
     value: String,
     field_type: FieldType,
+    /// A term frequency to index the field's single term with instead of the
+    /// counted one, Lucene's `TermFrequencyAttribute`.
+    ///
+    /// Only [`FeatureField`](super::feature_field) uses this: a feature's value
+    /// is carried in the term frequency.
+    term_frequency: Option<i32>,
 }
 
 impl Field {
@@ -442,7 +448,23 @@ impl Field {
             name: name.into(),
             value: value.into(),
             field_type,
+            term_frequency: None,
         }
+    }
+
+    /// Sets a term frequency to index the field's single term with, Lucene's
+    /// `TermFrequencyAttribute`.
+    ///
+    /// The writer otherwise counts the field's tokens; a feature field packs
+    /// its value into this frequency instead.
+    pub fn with_term_frequency(mut self, term_frequency: i32) -> Self {
+        self.term_frequency = Some(term_frequency);
+        self
+    }
+
+    /// The term frequency to index the field's term with, if one was set.
+    pub fn term_frequency(&self) -> Option<i32> {
+        self.term_frequency
     }
 
     /// The field name.

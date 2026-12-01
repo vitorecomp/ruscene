@@ -213,6 +213,9 @@ impl SegmentWriter {
 
         let store_payloads = has_positions && field_type.stores_payloads();
         let doc = self.doc_count;
+        // A feature field packs its value into the term frequency, Lucene's
+        // `TermFrequencyAttribute`; every other field counts its tokens.
+        let initial_freq = field.term_frequency().unwrap_or(1);
         let postings = self.postings.entry(number).or_default();
         for (term, position, payload) in &terms {
             let list = postings.entry(term.clone()).or_default();
@@ -239,7 +242,7 @@ impl SegmentWriter {
                     };
                     list.push(Posting {
                         doc,
-                        freq: 1,
+                        freq: initial_freq,
                         positions,
                         payloads,
                     });
