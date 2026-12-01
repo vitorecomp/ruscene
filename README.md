@@ -107,12 +107,26 @@ The analysis, phonetics, suggesters, geo and document areas all have oracles in
 
 The codec *framing* follows Lucene: every file is wrapped in a versioned header
 and a CRC32 footer by `codecs::codec_util`, and the compound-file container is
-Lucene-shaped. The per-segment formats (postings, terms dictionary, stored
-fields, norms, doc values, term vectors, live docs and points) are currently
-ruscene-native layouts — they read back what ruscene wrote, and are covered by
-round-trip tests, but they are not yet byte-compatible with Lucene's own
-files. A byte-compatible codec can be layered on later; the `codecs::Codec`
-abstraction is the extension point for that.
+Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
+per-segment formats, and the first concrete codec, `codecs::Lucene90Codec`, is
+registered under Lucene's own name.
+
+Two formats are ported to Lucene's exact byte layout and covered by
+byte-for-byte tests that compare a real commit's files against the documented
+layout:
+
+- live docs (`.liv`, `Lucene90LiveDocs`): the live/deleted bitmap with its
+  base-36 generation suffix;
+- norms (`.nvd`/`.nvm`, `Lucene90NormsData`/`Lucene90NormsMetadata`): the
+  dense/sparse metadata entries, the `IndexedDISI` doc-set encoding in
+  `codecs::indexed_disi`, and the minimal-width value blocks.
+
+The remaining per-segment formats (postings, terms dictionary, stored fields,
+doc values, term vectors and points) are still ruscene-native layouts — they
+read back what ruscene wrote, and are covered by round-trip tests, but they are
+not yet byte-compatible with Lucene's own files. Each follows the pattern
+established by the two above: port it to Lucene's layout, register its codec
+names on `Lucene90Codec`, and add a byte-for-byte test.
 
 ## Testing
 

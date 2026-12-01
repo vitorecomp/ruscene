@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 
-use super::{DataInput, DataOutput, IndexInput};
+use super::{DataInput, DataOutput, IndexInput, IndexOutput};
 
 /// A [`DataInput`] reading from an owned byte buffer.
 #[derive(Clone, Debug)]
@@ -162,6 +162,16 @@ impl DataOutput for ByteArrayDataOutput {
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.bytes.extend_from_slice(bytes);
         Ok(())
+    }
+}
+
+impl IndexOutput for ByteArrayDataOutput {
+    fn file_pointer(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn name(&self) -> &str {
+        "ByteArrayDataOutput"
     }
 }
 

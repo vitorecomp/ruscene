@@ -24,6 +24,12 @@ pub trait Codec: fmt::Debug + Send + Sync {
 
     /// The codec name written into a live docs (`.liv`) header.
     fn live_docs_codec(&self) -> &str;
+
+    /// The codec name written into a norms data (`.nvd`) header.
+    fn norms_data_codec(&self) -> &str;
+
+    /// The codec name written into a norms metadata (`.nvm`) header.
+    fn norms_metadata_codec(&self) -> &str;
 }
 
 /// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
@@ -52,6 +58,14 @@ impl Codec for Lucene90Codec {
     fn live_docs_codec(&self) -> &str {
         super::live_docs::LIVE_DOCS_CODEC
     }
+
+    fn norms_data_codec(&self) -> &str {
+        super::norms::NORMS_DATA_CODEC
+    }
+
+    fn norms_metadata_codec(&self) -> &str {
+        super::norms::NORMS_METADATA_CODEC
+    }
 }
 
 /// Looks up a codec by its [`name`](Codec::name), Lucene's `Codec.forName`.
@@ -73,8 +87,10 @@ mod tests {
     fn lucene90_codec_names_match_lucene() {
         let codec = Lucene90Codec;
         assert_eq!(codec.name(), "Lucene90");
-        // The live docs header name is the one Lucene90LiveDocsFormat writes.
+        // The per-format header names are the ones Lucene's formats write.
         assert_eq!(codec.live_docs_codec(), "Lucene90LiveDocs");
+        assert_eq!(codec.norms_data_codec(), "Lucene90NormsData");
+        assert_eq!(codec.norms_metadata_codec(), "Lucene90NormsMetadata");
     }
 
     #[test]

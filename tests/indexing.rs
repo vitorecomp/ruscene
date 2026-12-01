@@ -9,7 +9,7 @@ use ruscene::index::{
     IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorSimilarityFunction,
 };
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
-use ruscene::store::{Directory, IOContext, RamDirectory};
+use ruscene::store::{ByteArrayDataInput, Directory, IOContext, RamDirectory};
 use ruscene::util::numeric::{
     int_to_sortable_bytes, long_to_sortable_bytes, sortable_bytes_to_double,
     sortable_bytes_to_float,
@@ -1859,4 +1859,88 @@ fn live_docs_file_is_byte_for_byte_lucene90() {
         read_footer(&mut *footer_input).unwrap().len() as u64,
         FOOTER_LENGTH
     );
+}
+
+/// The norms files written by a real commit are Lucene's `.nvd` / `.nvm`
+/// layout byte-for-byte: the `Lucene90NormsData` / `Lucene90NormsMetadata`
+/// index headers, the dense metadata entry, the one-byte-per-value data and the
+/// checksummed footers.
+#[test]
+fn norms_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for (title, body) in [("One", "a b c"), ("Two", "d e"), ("Three", "f")] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        document.add(Field::stored("title", title));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> (String, Vec<u8>) {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        (name, bytes)
+    };
+    let (data_name, data) = read_file(".nvd");
+    let (meta_name, meta) = read_file(".nvm");
+    assert_eq!(
+        data_name.trim_end_matches(".nvd"),
+        meta_name.trim_end_matches(".nvm")
+    );
+
+    let data_header = read_index_header(&mut ByteArrayDataInput::new(data.clone())).unwrap();
+    let meta_header = read_index_header(&mut ByteArrayDataInput::new(meta.clone())).unwrap();
+    assert_eq!(data_header.len(), 4 + 1 + 17 + 4 + 16 + 1);
+    assert_eq!(meta_header.len(), 4 + 1 + 21 + 4 + 16 + 1);
+    // Codec names, exactly as `Lucene90NormsFormat` writes them.
+    assert_eq!(&data_header[5..22], b"Lucene90NormsData");
+    assert_eq!(&meta_header[5..26], b"Lucene90NormsMetadata");
+    // Version 0, big-endian, and the same segment id in both files.
+    assert_eq!(&data_header[22..26], &0i32.to_be_bytes());
+    assert_eq!(&meta_header[26..30], &0i32.to_be_bytes());
+    assert_eq!(&data_header[26..42], &meta_header[30..46]);
+    // Both files end with a checksummed footer.
+    let mut data_input = ByteArrayDataInput::new(data.clone());
+    assert_eq!(
+        read_footer(&mut data_input).unwrap().len() as u64,
+        FOOTER_LENGTH
+    );
+    let mut meta_input = ByteArrayDataInput::new(meta.clone());
+    assert_eq!(
+        read_footer(&mut meta_input).unwrap().len() as u64,
+        FOOTER_LENGTH
+    );
+
+    // The data body is one byte per document, in doc order: lengths 3, 2, 1.
+    let data_body = &data[data_header.len()..data.len() - FOOTER_LENGTH as usize];
+    assert_eq!(data_body, &[3, 2, 1]);
+
+    // The metadata body is a single dense entry followed by the -1 end marker.
+    let meta_body = &meta[meta_header.len()..meta.len() - FOOTER_LENGTH as usize];
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&0i32.to_le_bytes()); // field number 0 (body)
+    expected.extend_from_slice(&(-1i64).to_le_bytes()); // docsWithFieldAddress: dense
+    expected.extend_from_slice(&0i64.to_le_bytes()); // docsWithFieldLength
+    expected.extend_from_slice(&(-1i16).to_le_bytes()); // jumpTableEntryCount
+    expected.push(0xFF); // denseRankPower -1
+    expected.extend_from_slice(&3i32.to_le_bytes()); // numDocsWithField
+    expected.push(1); // bytesPerNorm
+    expected.extend_from_slice(&(data_header.len() as i64).to_le_bytes()); // normsOffset
+    expected.extend_from_slice(&(-1i32).to_le_bytes()); // end of metadata
+    assert_eq!(meta_body, expected.as_slice());
+
+    // And the values are visible through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.norms(0, "body"), Some(3));
+    assert_eq!(reader.norms(1, "body"), Some(2));
+    assert_eq!(reader.norms(2, "body"), Some(1));
 }

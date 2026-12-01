@@ -1,9 +1,9 @@
 //! Writing documents into a [`Directory`], Lucene's `IndexWriter`.
 //!
 //! On [`commit`](IndexWriter::commit) the buffered documents are flushed as a
-//! new segment: its field infos (`.fnm`), postings (`.pst`), norms (`.nrm`),
-//! stored fields (`.stf`) and segment info (`.si`) are written, and a fresh
-//! `segments_N` commit point lists every live segment. Deletions buffered with
+//! new segment: its field infos (`.fnm`), postings (`.pst`), norms
+//! (`.nvd`/`.nvm`), stored fields (`.stf`) and segment info (`.si`) are
+//! written, and a fresh `segments_N` commit point lists every live segment. Deletions buffered with
 //! [`delete_documents`](IndexWriter::delete_documents) are applied as a live
 //! docs (`.liv`) bitmap, and [`force_merge`](IndexWriter::force_merge) rewrites
 //! the whole index as a single segment.
@@ -552,16 +552,18 @@ impl IndexWriter {
         )?;
         files.insert(tip_file);
 
-        let norms_file = format!("{name}.nrm");
-        write_index_file(
+        let norms_data_file = format!("{name}.nvd");
+        let norms_meta_file = format!("{name}.nvm");
+        write_norms(
             &*self.directory,
-            &norms_file,
-            norms::NORMS_CODEC,
-            norms::NORMS_VERSION,
+            &norms_data_file,
+            &norms_meta_file,
             &id,
-            |out| norms::write(out, &data.norms),
+            data.max_doc as usize,
+            &data.norms,
         )?;
-        files.insert(norms_file);
+        files.insert(norms_data_file);
+        files.insert(norms_meta_file);
 
         if !data.term_vectors.is_empty() {
             let term_vectors_file = format!("{name}.tvd");
@@ -813,4 +815,43 @@ fn write_index_file(
     body(&mut output)?;
     write_footer(&mut output)?;
     output.close()
+}
+
+/// Writes a segment's norms as Lucene's `.nvd` (data) / `.nvm` (metadata) pair.
+///
+/// The metadata entries hold absolute `.nvd` file pointers, so both files are
+/// opened and written together, exactly as `Lucene90NormsConsumer` does.
+fn write_norms(
+    directory: &dyn Directory,
+    data_name: &str,
+    meta_name: &str,
+    id: &[u8; ID_LENGTH],
+    max_doc: usize,
+    norms: &BTreeMap<i32, Vec<u8>>,
+) -> Result<()> {
+    let mut data =
+        ChecksumIndexOutput::new(directory.create_output(data_name, IOContext::DEFAULT)?);
+    write_index_header(
+        &mut data,
+        norms::NORMS_DATA_CODEC,
+        norms::NORMS_VERSION,
+        id,
+        "",
+    )?;
+
+    let mut meta =
+        ChecksumIndexOutput::new(directory.create_output(meta_name, IOContext::DEFAULT)?);
+    write_index_header(
+        &mut meta,
+        norms::NORMS_METADATA_CODEC,
+        norms::NORMS_VERSION,
+        id,
+        "",
+    )?;
+
+    norms::write(&mut data, &mut meta, max_doc, norms)?;
+    write_footer(&mut meta)?;
+    write_footer(&mut data)?;
+    meta.close()?;
+    data.close()
 }

@@ -12,7 +12,8 @@ use crate::codecs::{
     PostingsEnum, PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader,
     VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION,
     VectorIndexReader, VectorValuesReader, check_footer, check_index_header,
-    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
+    compound_entries_file_name, doc_values, live_docs, norms, retrieve_checksum, stored_fields,
+    term_vectors,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -137,19 +138,37 @@ impl SegmentReader {
         };
 
         let norms = {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.nrm"), IOContext::DEFAULT)?,
+            let mut meta = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.nvm"), IOContext::DEFAULT)?,
             );
             check_index_header(
-                &mut input,
-                norms::NORMS_CODEC,
+                &mut meta,
+                norms::NORMS_METADATA_CODEC,
                 norms::NORMS_VERSION,
                 norms::NORMS_VERSION,
                 id,
                 "",
             )?;
-            let values = norms::read(&mut input)?;
-            check_footer(&mut input)?;
+
+            // The metadata addresses are absolute pointers into the `.nvd`, so
+            // the whole data file is read into memory and indexed by offset.
+            let mut data_input =
+                directory.open_input(&format!("{name}.nvd"), IOContext::DEFAULT)?;
+            check_index_header(
+                &mut *data_input,
+                norms::NORMS_DATA_CODEC,
+                norms::NORMS_VERSION,
+                norms::NORMS_VERSION,
+                id,
+                "",
+            )?;
+            retrieve_checksum(&mut *data_input)?;
+            let mut data = vec![0u8; data_input.length() as usize];
+            data_input.seek(0)?;
+            data_input.read_bytes(&mut data)?;
+
+            let values = norms::read(&data, &mut meta, info.max_doc() as usize)?;
+            check_footer(&mut meta)?;
             values
         };
 

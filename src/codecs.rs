@@ -6,11 +6,16 @@
 //! [`doc_values`], [`terms_dict`]) encode a segment's inverted index, stored
 //! fields, norms, term vectors, columnar doc values and its FST-backed term
 //! dictionary.
+//!
+//! Formats ported to Lucene's exact byte layout advertise their codec through
+//! [`codec::Lucene90Codec`]: [`live_docs`] (`.liv`) and [`norms`]
+//! (`.nvd`/`.nvm`), the latter built on the [`indexed_disi`] doc-set encoding.
 
 pub mod codec;
 pub mod codec_util;
 pub mod compound;
 pub mod doc_values;
+pub mod indexed_disi;
 pub mod live_docs;
 pub mod norms;
 pub mod points;
@@ -34,6 +39,11 @@ pub use compound::{
 pub use doc_values::{
     DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, sorted_column, sorted_set_column,
 };
+pub use indexed_disi::{
+    BLOCK_SIZE, DEFAULT_DENSE_RANK_POWER, decode_docs as decode_indexed_disi,
+    write_bit_set as write_indexed_disi,
+};
+pub use norms::{NORMS_DATA_CODEC, NORMS_METADATA_CODEC, NORMS_VERSION};
 pub use points::{FieldPoints, POINTS_CODEC, POINTS_VERSION, PointsFiles, PointsReader};
 pub use postings::{
     FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsEnum, PostingsFiles,
