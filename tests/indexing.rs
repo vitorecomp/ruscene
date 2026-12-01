@@ -768,6 +768,38 @@ fn english_analyzer_stems_at_index_time() {
 }
 
 #[test]
+fn classic_analyzer_splits_classic_tokens_at_index_time() {
+    use ruscene::analysis::ClassicAnalyzer;
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(
+        IndexWriterConfig::with_boxed_analyzer(Box::new(ClassicAnalyzer::new())),
+        Box::new(directory.clone()),
+    );
+
+    let mut document = Document::new();
+    document.add(Field::text(
+        "body",
+        "The U.S.A. is AT&T's home; v3.14 shipped.",
+    ));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // `U.S.A.` is an acronym: lowercased and stripped of its dots.
+    assert_eq!(reader.postings("body", "usa").unwrap(), vec![0]);
+    // `AT&T` stays one company token; the possessive splits off.
+    assert_eq!(reader.postings("body", "at&t").unwrap(), vec![0]);
+    assert_eq!(reader.postings("body", "home").unwrap(), vec![0]);
+    // `v3.14` is a single number token.
+    assert_eq!(reader.postings("body", "v3.14").unwrap(), vec![0]);
+    // "The" and "is" are English stop words.
+    assert_eq!(reader.postings("body", "the").unwrap(), vec![]);
+    assert_eq!(reader.postings("body", "is").unwrap(), vec![]);
+}
+
+#[test]
 fn synonyms_are_indexed_at_the_same_position() {
     use ruscene::analysis::{FilteringAnalyzer, StandardAnalyzer, SynonymFilter};
 

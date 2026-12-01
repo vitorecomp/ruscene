@@ -4,6 +4,7 @@
 
 pub mod analyzer;
 pub mod char_filter;
+pub mod classic;
 pub mod compound;
 pub mod hyphenation;
 pub mod indic;
@@ -25,6 +26,10 @@ pub use analyzer::{
 pub use char_filter::{
     CharFilter, CharFilteringAnalyzer, HTMLStripCharFilter, MappingCharFilter,
     PatternReplaceCharFilter,
+};
+pub use classic::{
+    ACRONYM, ACRONYM_DEP, ALPHANUM, APOSTROPHE, CJ, COMPANY, ClassicAnalyzer, ClassicTokenizer,
+    DEFAULT_MAX_TOKEN_LENGTH, EMAIL, HOST, NUM, TOKEN_TYPES,
 };
 pub use compound::{
     DEFAULT_MAX_SUBWORD_SIZE, DEFAULT_MIN_SUBWORD_SIZE, DEFAULT_MIN_WORD_SIZE,
