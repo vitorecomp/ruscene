@@ -24,12 +24,12 @@ pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
     ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, ClassicFilter, CommonGramsFilter,
     DecimalDigitFilter, EdgeNGramTokenFilter, ElisionFilter, EnglishPossessiveFilter,
-    FingerprintFilter, GermanNormalizationFilter, HyphenatedWordsFilter, KeepWordFilter,
-    KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter, LowerCaseFilter, NGramTokenFilter,
-    PatternKeywordMarkerFilter, PatternReplaceFilter, PorterStemFilter, ReverseStringFilter,
-    ScandinavianFoldingFilter, SetKeywordMarkerFilter, ShingleFilter, StopFilter, SynonymFilter,
-    TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter, UniqueTokenFilter,
-    UpperCaseFilter,
+    FingerprintFilter, GermanNormalizationFilter, GreekLowerCaseFilter, HyphenatedWordsFilter,
+    IrishLowerCaseFilter, KeepWordFilter, KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter,
+    LowerCaseFilter, NGramTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter,
+    PorterStemFilter, ReverseStringFilter, ScandinavianFoldingFilter, SetKeywordMarkerFilter,
+    ShingleFilter, StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter,
+    TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,

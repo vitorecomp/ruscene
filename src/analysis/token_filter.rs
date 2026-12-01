@@ -1690,6 +1690,115 @@ impl TokenFilter for ScandinavianFoldingFilter {
     }
 }
 
+/// Lowercases Greek token text, Lucene's `GreekLowerCaseFilter`.
+///
+/// Besides lowercasing, it removes the tonos and dialytika accents from the
+/// Greek vowels — mapping both accented forms and final sigma to their base
+/// lowercase letters (`ά`→`α`, `ϊ`→`ι`, `ς`→`σ`) — so that differently accented
+/// spellings index to the same term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GreekLowerCaseFilter;
+
+impl GreekLowerCaseFilter {
+    /// Creates a Greek-lowercasing filter.
+    pub const fn new() -> Self {
+        GreekLowerCaseFilter
+    }
+}
+
+/// Lowercases one Greek code point, folding the accented forms and final sigma.
+fn greek_lower(c: char) -> char {
+    match c {
+        // Both lowercase sigmas standardize to small sigma.
+        '\u{03C2}' => '\u{03C3}',
+        // Alpha.
+        '\u{0386}' | '\u{03AC}' => '\u{03B1}',
+        // Epsilon.
+        '\u{0388}' | '\u{03AD}' => '\u{03B5}',
+        // Eta.
+        '\u{0389}' | '\u{03AE}' => '\u{03B7}',
+        // Iota, with tonos and/or dialytika.
+        '\u{038A}' | '\u{03AA}' | '\u{03AF}' | '\u{03CA}' | '\u{0390}' => '\u{03B9}',
+        // Upsilon, with tonos and/or dialytika.
+        '\u{038E}' | '\u{03AB}' | '\u{03CD}' | '\u{03CB}' | '\u{03B0}' => '\u{03C5}',
+        // Omicron.
+        '\u{038C}' | '\u{03CC}' => '\u{03BF}',
+        // Omega.
+        '\u{038F}' | '\u{03CE}' => '\u{03C9}',
+        // Reserved code point kept as final sigma for old-index compatibility.
+        '\u{03A2}' => '\u{03C2}',
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
+impl TokenFilter for GreekLowerCaseFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            token.term = token.term.chars().map(greek_lower).collect();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Lowercases Irish token text, Lucene's `IrishLowerCaseFilter`.
+///
+/// When a word starts with `n` or `t` before an upper-case vowel, the t-prothesis
+/// or n-eclipsis is marked with a hyphen (`nAthair` → `n-athair`) before the rest
+/// is lowercased.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IrishLowerCaseFilter;
+
+impl IrishLowerCaseFilter {
+    /// Creates an Irish-lowercasing filter.
+    pub const fn new() -> Self {
+        IrishLowerCaseFilter
+    }
+}
+
+/// Whether `c` is an upper-case Irish vowel, including the acute-accented fada.
+fn is_upper_irish_vowel(c: char) -> bool {
+    matches!(
+        c,
+        'A' | 'E'
+            | 'I'
+            | 'O'
+            | 'U'
+            | '\u{00C1}'
+            | '\u{00C9}'
+            | '\u{00CD}'
+            | '\u{00D3}'
+            | '\u{00DA}'
+    )
+}
+
+impl TokenFilter for IrishLowerCaseFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let chars: Vec<char> = token.term.chars().collect();
+            let mut output = String::with_capacity(token.term.len() + 1);
+            let mut start = 0;
+            if chars.len() > 1 && matches!(chars[0], 'n' | 't') && is_upper_irish_vowel(chars[1]) {
+                output.push(chars[0]);
+                output.push('-');
+                start = 1;
+            }
+            for c in &chars[start..] {
+                output.extend(c.to_lowercase());
+            }
+            token.term = output;
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2205,5 +2314,27 @@ mod tests {
         assert_eq!(filtered(&filter, "AA"), "A");
         // Unrelated text is untouched.
         assert_eq!(filtered(&filter, "raksmorgas"), "raksmorgas");
+    }
+
+    #[test]
+    fn greek_lowercase_filter_folds_accents_and_final_sigma() {
+        let filter = GreekLowerCaseFilter::new();
+        assert_eq!(filtered(&filter, "ΑΒΓ"), "αβγ");
+        assert_eq!(filtered(&filter, "άέήίύόώ"), "αεηιυοω");
+        assert_eq!(filtered(&filter, "ϊϋΐΰ"), "ιυιυ");
+        assert_eq!(filtered(&filter, "ς"), "σ");
+        // Non-Greek text is only lowercased.
+        assert_eq!(filtered(&filter, "ABC"), "abc");
+    }
+
+    #[test]
+    fn irish_lowercase_filter_marks_eclipsis() {
+        let filter = IrishLowerCaseFilter::new();
+        assert_eq!(filtered(&filter, "nAthair"), "n-athair");
+        assert_eq!(filtered(&filter, "tÉ"), "t-é");
+        // A consonant after n/t is not an eclipsis, so no hyphen is inserted.
+        assert_eq!(filtered(&filter, "na"), "na");
+        assert_eq!(filtered(&filter, "nÁr"), "n-ár");
+        assert_eq!(filtered(&filter, "CAT"), "cat");
     }
 }
