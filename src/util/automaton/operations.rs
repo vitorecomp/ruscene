@@ -1008,6 +1008,45 @@ pub fn from_strings(strings: &[&str]) -> Result<Automaton> {
     minimize(&automaton)
 }
 
+/// Builds a minimal automaton accepting exactly `labels` (and nothing else).
+///
+/// Lucene's `Automata.makeString(int[], offset, length)`: a linear chain of
+/// states, one per label. An empty slice yields an automaton accepting the empty
+/// string.
+pub fn make_string(labels: &[i32]) -> Automaton {
+    let mut automaton = Automaton::new();
+    let mut state = 0i32;
+    for &label in labels {
+        let next = automaton.create_state();
+        automaton.add_transition(state, next, label, label);
+        automaton.finish_state(state);
+        state = next;
+    }
+    automaton.set_accept(state, true);
+    automaton.finish_state(state);
+    automaton
+}
+
+/// The union of every language in `automatons`.
+///
+/// Lucene's `Operations.union(List)`: an empty list is the empty language.
+/// Each step determinizes, so the result is a deterministic automaton whose
+/// language is the union.
+///
+/// # Errors
+///
+/// Propagates the [`union`] state-cap error.
+pub fn union_all(automatons: &[Automaton]) -> Result<Automaton> {
+    let Some((first, rest)) = automatons.split_first() else {
+        return Ok(Automaton::new());
+    };
+    let mut result = first.clone();
+    for automaton in rest {
+        result = union(&result, automaton)?;
+    }
+    Ok(result)
+}
+
 /// Runs an [`Automaton`] over a sequence of code point labels.
 #[derive(Clone, Debug)]
 pub struct RunAutomaton {

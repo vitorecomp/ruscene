@@ -7,11 +7,13 @@
 // query:
 //
 //     options \t maxSurfaceForms \t maxGraphExpansions \t preservePosInc \t analyzer \t num
+//       \t kind \t maxEdits \t transpositions \t nonFuzzyPrefix \t minFuzzyLength \t unicodeAware
 //     entryCount
 //     term \t weight            (entryCount times)
 //     query
 //
-// `analyzer` is `simple` or `stop`. One output line per case:
+// `analyzer` is `simple` or `stop`, and `kind` is `analyzing` or `fuzzy`: the
+// latter builds a FuzzySuggester with the remaining header fields. One output line per case:
 //
 //     count \t weight:key|weight:key|...
 //
@@ -34,6 +36,7 @@ import org.apache.lucene.analysis.en.EnglishAnalyzer;
 import org.apache.lucene.search.suggest.InputIterator;
 import org.apache.lucene.search.suggest.Lookup;
 import org.apache.lucene.search.suggest.analyzing.AnalyzingSuggester;
+import org.apache.lucene.search.suggest.analyzing.FuzzySuggester;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
@@ -113,6 +116,12 @@ public class Oracle {
       boolean preservePositionIncrements = header[3].equals("1");
       String analyzerName = header[4];
       int num = Integer.parseInt(header[5]);
+      boolean fuzzy = header[6].equals("fuzzy");
+      int maxEdits = Integer.parseInt(header[7]);
+      boolean transpositions = header[8].equals("1");
+      int nonFuzzyPrefix = Integer.parseInt(header[9]);
+      int minFuzzyLength = Integer.parseInt(header[10]);
+      boolean unicodeAware = header[11].equals("1");
 
       int count = Integer.parseInt(in.readLine());
       String[] terms = new String[count];
@@ -131,16 +140,35 @@ public class Oracle {
       String rendered = "ERR";
       StringBuilder dumped = new StringBuilder();
       try (Directory dir = new ByteBuffersDirectory()) {
-        AnalyzingSuggester suggester =
-            new AnalyzingSuggester(
-                dir,
-                "tmp",
-                analyzer(analyzerName),
-                analyzer(analyzerName),
-                options,
-                maxSurfaceForms,
-                maxGraphExpansions,
-                preservePositionIncrements);
+        AnalyzingSuggester suggester;
+        if (fuzzy) {
+          suggester =
+              new FuzzySuggester(
+                  dir,
+                  "tmp",
+                  analyzer(analyzerName),
+                  analyzer(analyzerName),
+                  options,
+                  maxSurfaceForms,
+                  maxGraphExpansions,
+                  preservePositionIncrements,
+                  maxEdits,
+                  transpositions,
+                  nonFuzzyPrefix,
+                  minFuzzyLength,
+                  unicodeAware);
+        } else {
+          suggester =
+              new AnalyzingSuggester(
+                  dir,
+                  "tmp",
+                  analyzer(analyzerName),
+                  analyzer(analyzerName),
+                  options,
+                  maxSurfaceForms,
+                  maxGraphExpansions,
+                  preservePositionIncrements);
+        }
         suggester.build(new Entries(terms, weights));
         total = suggester.getCount();
 

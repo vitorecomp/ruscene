@@ -10,12 +10,15 @@
 //!
 //! ```text
 //! options \t maxSurfaceForms \t maxGraphExpansions \t preservePosInc \t analyzer \t num
+//!   \t kind \t maxEdits \t transpositions \t nonFuzzyPrefix \t minFuzzyLength \t unicodeAware
 //! entryCount
 //! term \t weight            (entryCount times)
 //! query
 //! ```
 //!
 //! `analyzer` is `simple` or `stop`, and an empty query is written `@EMPTY@`.
+//! `kind` is `analyzing` for an `AnalyzingSuggester` or `fuzzy` for a
+//! `FuzzySuggester`, in which case the remaining fields carry its parameters.
 //! The output is one line per case, `count \t weight:key|weight:key|...`, or
 //! `count \t ERR` when the build or lookup failed.
 //! `tools/analyzing/java_oracle.sh` runs this and Lucene's `Oracle` over the
@@ -26,10 +29,15 @@ use std::fs;
 use std::io::{self, Write};
 
 use ruscene::analysis::{Analyzer, SimpleAnalyzer, StopAnalyzer, TokenStreamToAutomaton};
+use ruscene::suggest::analyzing::{
+    DEFAULT_MAX_EDITS, DEFAULT_MIN_FUZZY_LENGTH, DEFAULT_NON_FUZZY_PREFIX, DEFAULT_TRANSPOSITIONS,
+    DEFAULT_UNICODE_AWARE, FuzzySuggester,
+};
 use ruscene::suggest::{
     AnalyzingSuggester, EXACT_FIRST, InputEntry, Lookup, PRESERVE_SEP, replace_sep,
 };
-use ruscene::util::automaton::get_finite_strings_limited;
+use ruscene::util::automaton::operations::determinize;
+use ruscene::util::automaton::{MAX_DETERMINIZED_STATES, Utf32ToUtf8, get_finite_strings_limited};
 
 /// One case: the suggester's options and its dictionary, then a query.
 struct Case {
@@ -41,6 +49,30 @@ struct Case {
     entries: Vec<(String, i64)>,
     query: String,
     num: usize,
+    /// The fuzzy lookup parameters, when the case builds a `FuzzySuggester`.
+    fuzzy: Option<FuzzyParams>,
+}
+
+/// The fuzzy lookup parameters a `FuzzySuggester` case overrides.
+#[derive(Clone, Copy)]
+struct FuzzyParams {
+    max_edits: u8,
+    transpositions: bool,
+    non_fuzzy_prefix: usize,
+    min_fuzzy_length: usize,
+    unicode_aware: bool,
+}
+
+impl Default for FuzzyParams {
+    fn default() -> Self {
+        FuzzyParams {
+            max_edits: DEFAULT_MAX_EDITS,
+            transpositions: DEFAULT_TRANSPOSITIONS,
+            non_fuzzy_prefix: DEFAULT_NON_FUZZY_PREFIX,
+            min_fuzzy_length: DEFAULT_MIN_FUZZY_LENGTH,
+            unicode_aware: DEFAULT_UNICODE_AWARE,
+        }
+    }
 }
 
 /// A tiny linear congruential generator, so a sweep is reproducible without a
@@ -96,6 +128,7 @@ fn fixed_cases() -> Vec<Case> {
             .collect(),
         query: query.to_string(),
         num,
+        fuzzy: None,
     };
 
     vec![
@@ -170,6 +203,7 @@ fn trailing_hole_cases() -> Vec<Case> {
             .collect(),
         query: query.to_string(),
         num: 10,
+        fuzzy: None,
     };
 
     let mut cases = Vec::new();
@@ -199,6 +233,234 @@ fn trailing_hole_cases() -> Vec<Case> {
 
 /// The option combinations a generated case can use.
 const OPTION_SETS: [u32; 4] = [0, EXACT_FIRST, PRESERVE_SEP, EXACT_FIRST | PRESERVE_SEP];
+
+/// The hand-picked fuzzy cases: each edit kind, the transposition, the budget,
+/// the fuzzy thresholds and the Unicode-aware alphabet, in the shapes that tell
+/// them apart.
+fn fuzzy_cases() -> Vec<Case> {
+    let case = |params: FuzzyParams, entries: Vec<(&str, i64)>, query: &str| Case {
+        options: EXACT_FIRST | PRESERVE_SEP,
+        max_surface_forms: 256,
+        max_graph_expansions: -1,
+        preserve_position_increments: true,
+        stop_analyzer: false,
+        entries: entries
+            .into_iter()
+            .map(|(term, weight)| (term.to_string(), weight))
+            .collect(),
+        query: query.to_string(),
+        num: 10,
+        fuzzy: Some(params),
+    };
+
+    let defaults = FuzzyParams::default();
+    let mut cases = vec![
+        // A substitution, an insertion and a deletion each cost one edit.
+        case(defaults, vec![("kitten", 10)], "kitteh"),
+        case(defaults, vec![("kitten", 10)], "kittten"),
+        case(defaults, vec![("kitten", 10)], "kittn"),
+        // A transposition is one edit only when the flag says so: `kitetn`
+        // swaps the two bytes after `kitt`, which classic Levenshtein charges
+        // two edits for.
+        case(defaults, vec![("kitten", 10)], "kitetn"),
+        case(
+            FuzzyParams {
+                transpositions: false,
+                ..defaults
+            },
+            vec![("kitten", 10)],
+            "kitetn",
+        ),
+        // Two edits are one too many for the default budget, and just enough
+        // for a raised one.
+        case(defaults, vec![("kitten", 10)], "kxttxn"),
+        case(
+            FuzzyParams {
+                max_edits: 2,
+                ..defaults
+            },
+            vec![("kitten", 10)],
+            "kxttxn",
+        ),
+        // A typo in the first byte, which the default prefix protects: opening
+        // the prefix up reaches it, but only then.
+        case(defaults, vec![("kitten", 10)], "sitten"),
+        case(
+            FuzzyParams {
+                non_fuzzy_prefix: 0,
+                ..defaults
+            },
+            vec![("kitten", 10)],
+            "sitten",
+        ),
+        // Below the fuzzy threshold the query must match exactly, so a query
+        // shorter than the word misses; lowering the threshold widens it.
+        case(defaults, vec![("kitten", 10)], "ku"),
+        case(
+            FuzzyParams {
+                min_fuzzy_length: 0,
+                ..defaults
+            },
+            vec![("kitten", 10)],
+            "ku",
+        ),
+        // Unicode-aware measures in code points: dropping `日` is one
+        // code-point edit but three byte edits.
+        case(
+            FuzzyParams {
+                max_edits: 2,
+                ..defaults
+            },
+            vec![("日本語", 10)],
+            "日",
+        ),
+        case(
+            FuzzyParams {
+                max_edits: 2,
+                unicode_aware: true,
+                ..defaults
+            },
+            vec![("日本語", 10)],
+            "日",
+        ),
+        // The same drop measured on a query that is not a prefix of the word:
+        // two code points sit below the default floor of three, so the floor
+        // comes off and the alphabet is what tells the two cases apart.
+        case(
+            FuzzyParams {
+                non_fuzzy_prefix: 0,
+                min_fuzzy_length: 0,
+                ..defaults
+            },
+            vec![("日本語", 10)],
+            "本語",
+        ),
+        case(
+            FuzzyParams {
+                non_fuzzy_prefix: 0,
+                min_fuzzy_length: 0,
+                unicode_aware: true,
+                ..defaults
+            },
+            vec![("日本語", 10)],
+            "本語",
+        ),
+        // A Unicode-aware typo on a single code point.
+        case(
+            FuzzyParams {
+                unicode_aware: true,
+                ..defaults
+            },
+            vec![("café", 10)],
+            "cafè",
+        ),
+        // Several completions under one accepted prefix, ranked by weight...
+        case(defaults, vec![("kittea", 5), ("kitteb", 9)], "kitte"),
+        // ...and the query's own surface form leading its longer completion.
+        case(defaults, vec![("kitten", 5), ("kittens", 9)], "kitten"),
+    ];
+    // A stop-word analyzer, where the trailing-hole rule and the fuzzy ball
+    // meet.
+    let mut with_stop = case(
+        defaults,
+        vec![("the kitten", 10), ("the kitchen", 8)],
+        "kittan",
+    );
+    with_stop.stop_analyzer = true;
+    cases.push(with_stop);
+    cases
+}
+
+/// The non-ASCII words the Unicode-aware sweep is built from.
+const UNICODE_WORDS: [&str; 6] = ["café", "naïve", "日本語", "ру́сский", "Ελλάδα", "año"];
+
+/// A reproducible sweep over the fuzzy options, dictionaries and query
+/// mutations.
+fn generated_fuzzy_cases() -> Vec<Case> {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut cases = Vec::new();
+    for _ in 0..1200 {
+        let unicode_aware = rng.below(3) == 0;
+        let words: &[&str] = if unicode_aware {
+            &UNICODE_WORDS
+        } else {
+            &WORDS
+        };
+        let entry_count = rng.below(5);
+        let mut entries = Vec::new();
+        for _ in 0..entry_count {
+            let word_count = 1 + rng.below(2);
+            let mut term = String::new();
+            for index in 0..word_count {
+                if index > 0 {
+                    term.push(' ');
+                }
+                term.push_str(rng.pick(words));
+            }
+            entries.push((term, 1 + rng.below(20) as i64));
+        }
+
+        let query = if entries.is_empty() || rng.below(5) == 0 {
+            rng.pick(words).to_string()
+        } else {
+            let term = &entries[rng.below(entries.len() as u64) as usize].0;
+            let edits = rng.below(4) as usize;
+            mutate(&mut rng, term, edits)
+        };
+
+        cases.push(Case {
+            options: OPTION_SETS[rng.below(4) as usize],
+            max_surface_forms: *[1usize, 2, 256].get(rng.below(3) as usize).unwrap(),
+            max_graph_expansions: *[-1i32, 3].get(rng.below(2) as usize).unwrap(),
+            preserve_position_increments: rng.below(2) == 1,
+            stop_analyzer: false,
+            entries,
+            query,
+            num: 1 + rng.below(8) as usize,
+            fuzzy: Some(FuzzyParams {
+                max_edits: rng.below(3) as u8,
+                transpositions: rng.below(2) == 1,
+                non_fuzzy_prefix: rng.below(3) as usize,
+                min_fuzzy_length: rng.below(4) as usize,
+                unicode_aware,
+            }),
+        });
+    }
+    cases
+}
+
+/// Applies `count` random single-character edits to `text`.
+fn mutate(rng: &mut Rng, text: &str, count: usize) -> String {
+    // Characters rather than bytes, so the result stays valid UTF-8.
+    let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyz -".chars().collect();
+    let mut chars: Vec<char> = text.chars().collect();
+    for _ in 0..count {
+        if chars.is_empty() {
+            break;
+        }
+        match rng.below(4) {
+            0 => {
+                let at = rng.below(chars.len() as u64) as usize;
+                chars[at] = alphabet[rng.below(alphabet.len() as u64) as usize];
+            }
+            1 => {
+                let at = rng.below(chars.len() as u64 + 1) as usize;
+                chars.insert(at, alphabet[rng.below(alphabet.len() as u64) as usize]);
+            }
+            2 => {
+                let at = rng.below(chars.len() as u64) as usize;
+                chars.remove(at);
+            }
+            _ => {
+                if chars.len() >= 2 {
+                    let at = rng.below(chars.len() as u64 - 1) as usize;
+                    chars.swap(at, at + 1);
+                }
+            }
+        }
+    }
+    chars.into_iter().collect()
+}
 
 /// A reproducible sweep over the options, dictionaries and query shapes.
 fn generated_cases() -> Vec<Case> {
@@ -250,6 +512,7 @@ fn generated_cases() -> Vec<Case> {
             entries,
             query,
             num: 1 + rng.below(8) as usize,
+            fuzzy: None,
         });
     }
     cases
@@ -259,15 +522,26 @@ fn print_script(cases: &[Case]) -> io::Result<()> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     for case in cases {
+        let fuzzy = case.fuzzy.unwrap_or_default();
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             case.options,
             case.max_surface_forms,
             case.max_graph_expansions,
             u8::from(case.preserve_position_increments),
             if case.stop_analyzer { "stop" } else { "simple" },
-            case.num
+            case.num,
+            if case.fuzzy.is_some() {
+                "fuzzy"
+            } else {
+                "analyzing"
+            },
+            fuzzy.max_edits,
+            u8::from(fuzzy.transpositions),
+            fuzzy.non_fuzzy_prefix,
+            fuzzy.min_fuzzy_length,
+            u8::from(fuzzy.unicode_aware),
         )?;
         writeln!(out, "{}", case.entries.len())?;
         for (term, weight) in &case.entries {
@@ -293,7 +567,7 @@ fn parse_script(text: &str) -> Result<Vec<Case>, String> {
     let mut cases = Vec::new();
     while let Some(header) = lines.next() {
         let fields: Vec<&str> = header.split('\t').collect();
-        if fields.len() != 6 {
+        if fields.len() != 12 {
             return Err(format!("malformed case header: {header:?}"));
         }
         let num = |index: usize| {
@@ -335,6 +609,13 @@ fn parse_script(text: &str) -> Result<Vec<Case>, String> {
                 query
             },
             num: num(5)?,
+            fuzzy: (fields[6] == "fuzzy").then(|| FuzzyParams {
+                max_edits: fields[7].parse().unwrap_or(DEFAULT_MAX_EDITS),
+                transpositions: fields[8] == "1",
+                non_fuzzy_prefix: fields[9].parse().unwrap_or(DEFAULT_NON_FUZZY_PREFIX),
+                min_fuzzy_length: fields[10].parse().unwrap_or(DEFAULT_MIN_FUZZY_LENGTH),
+                unicode_aware: fields[11] == "1",
+            }),
         });
     }
     Ok(cases)
@@ -350,30 +631,59 @@ fn run_case(case: &Case) -> String {
             Box::new(SimpleAnalyzer::new())
         }
     };
-    let mut suggester = match AnalyzingSuggester::with_options(
-        analyzer(),
-        analyzer(),
-        case.options,
-        case.max_surface_forms,
-        case.max_graph_expansions,
-        case.preserve_position_increments,
-    ) {
+    let built = match case.fuzzy {
+        Some(fuzzy) => FuzzySuggester::with_options(
+            analyzer(),
+            analyzer(),
+            case.options,
+            case.max_surface_forms,
+            case.max_graph_expansions,
+            case.preserve_position_increments,
+            fuzzy.max_edits,
+            fuzzy.transpositions,
+            fuzzy.non_fuzzy_prefix,
+            fuzzy.min_fuzzy_length,
+            fuzzy.unicode_aware,
+        )
+        .map(Built::Fuzzy),
+        None => AnalyzingSuggester::with_options(
+            analyzer(),
+            analyzer(),
+            case.options,
+            case.max_surface_forms,
+            case.max_graph_expansions,
+            case.preserve_position_increments,
+        )
+        .map(Built::Analyzing),
+    };
+    let mut suggester = match built {
         Ok(suggester) => suggester,
         Err(_) => return "ERR".to_string(),
     };
-    if suggester
-        .build(
-            case.entries
-                .iter()
-                .map(|(term, weight)| InputEntry::new(term.clone(), *weight)),
-        )
-        .is_err()
-    {
-        return "ERR".to_string();
-    }
+    let entries = case
+        .entries
+        .iter()
+        .map(|(term, weight)| InputEntry::new(term.clone(), *weight));
+    let count = match &mut suggester {
+        Built::Analyzing(suggester) => {
+            if suggester.build(entries).is_err() {
+                return "ERR".to_string();
+            }
+            suggester.count()
+        }
+        Built::Fuzzy(suggester) => {
+            if suggester.build(entries).is_err() {
+                return "ERR".to_string();
+            }
+            suggester.count()
+        }
+    };
 
-    let count = suggester.count();
-    match suggester.lookup(&case.query, case.num) {
+    let results = match &suggester {
+        Built::Analyzing(suggester) => suggester.lookup(&case.query, case.num),
+        Built::Fuzzy(suggester) => suggester.lookup(&case.query, case.num),
+    };
+    match results {
         Ok(results) => {
             let rendered = results
                 .iter()
@@ -386,9 +696,18 @@ fn run_case(case: &Case) -> String {
     }
 }
 
+/// Either suggester a case can build.
+enum Built {
+    Analyzing(AnalyzingSuggester),
+    Fuzzy(FuzzySuggester),
+}
+
 /// Builds the automaton a case's analyzer makes of `text`, after the separator
 /// rewrite the suggester applies — the internals the lookup compares.
-fn analyzed_forms(case: &Case, text: &str) -> Vec<String> {
+///
+/// `convert` additionally applies the fuzzy suggester's automaton conversion,
+/// which the index side does and the query side does not.
+fn analyzed_forms(case: &Case, text: &str, convert: bool) -> Vec<String> {
     let analyzer: Box<dyn Analyzer> = if case.stop_analyzer {
         Box::new(StopAnalyzer::english())
     } else {
@@ -398,8 +717,21 @@ fn analyzed_forms(case: &Case, text: &str) -> Vec<String> {
     let mut builder = TokenStreamToAutomaton::new();
     builder.set_preserve_position_increments(case.preserve_position_increments);
     builder.set_final_offset_gap_as_hole(true);
+    if case.fuzzy.is_some_and(|fuzzy| fuzzy.unicode_aware) {
+        builder.set_unicode_arcs(true);
+    }
     let automaton = builder.to_automaton_with_end(&tokens, text.len(), end_increment);
     let automaton = replace_sep(&automaton, case.options & PRESERVE_SEP != 0);
+    // A fuzzy suggester converts the analyzed form on the way in, exactly as
+    // its lookup hook does.
+    let automaton = match case.fuzzy {
+        Some(fuzzy) if fuzzy.unicode_aware && convert => determinize(
+            &Utf32ToUtf8::new().convert(&automaton),
+            MAX_DETERMINIZED_STATES,
+        )
+        .unwrap_or(automaton),
+        _ => automaton,
+    };
     let Ok(strings) = get_finite_strings_limited(&automaton, 1000) else {
         return vec!["ERR".to_string()];
     };
@@ -423,14 +755,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--generate") => {
             print_script(&fixed_cases())?;
             print_script(&trailing_hole_cases())?;
+            print_script(&fuzzy_cases())?;
             print_script(&generated_cases())?;
+            print_script(&generated_fuzzy_cases())?;
         }
         Some("--case") => {
             // Prints the case at the given one-based index, in script form.
             let index: usize = args[1].parse()?;
             let mut cases = fixed_cases();
             cases.extend(trailing_hole_cases());
+            cases.extend(fuzzy_cases());
             cases.extend(generated_cases());
+            cases.extend(generated_fuzzy_cases());
             print_script(&cases[index - 1..index])?;
         }
         Some("--dump") => {
@@ -443,9 +779,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for case in &cases {
                 writeln!(out, "{}", run_case(case))?;
                 for (term, _) in &case.entries {
-                    writeln!(out, "E:{term}={}", analyzed_forms(case, term).join(";"))?;
+                    writeln!(
+                        out,
+                        "E:{term}={}",
+                        analyzed_forms(case, term, true).join(";")
+                    )?;
                 }
-                writeln!(out, "Q={}", analyzed_forms(case, &case.query).join(";"))?;
+                writeln!(
+                    out,
+                    "Q={}",
+                    analyzed_forms(case, &case.query, false).join(";")
+                )?;
             }
             out.flush()?;
         }

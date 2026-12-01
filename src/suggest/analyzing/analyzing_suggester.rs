@@ -47,7 +47,7 @@ use crate::util::fst::{
     ByteSequenceOutputs, Fst, FstCompiler, FstEnum, Pair, PairOutputs, PositiveIntOutputs,
 };
 
-use super::fst_util::intersect_prefix_paths;
+use super::fst_util::{Path, intersect_prefix_paths};
 
 /// The flag making an exact match always come first, Lucene's
 /// `AnalyzingSuggester.EXACT_FIRST`.
@@ -62,7 +62,63 @@ pub const PRESERVE_SEP: u32 = 2;
 const END_BYTE: u8 = 0x00;
 
 /// A weight and a surface form, the FST's output.
-type WeightSurface = Pair<i64, BytesRef>;
+pub type WeightSurface = Pair<i64, BytesRef>;
+
+/// The lookup steps a suggester may rewrite, Lucene's `convertAutomaton` and
+/// `getFullPrefixPaths` extension points.
+///
+/// [`AnalyzingSuggester`] makes all three overridable so a suggester can widen
+/// the query before searching — [`FuzzySuggester`](super::FuzzySuggester)
+/// replaces the query with everything within a few edits of it. Rust has no
+/// subclassing, so the overrides travel as one object the suggester owns; the
+/// defaults reproduce [`AnalyzingSuggester`]'s own behaviour exactly.
+///
+/// [`FuzzySuggester`]: super::FuzzySuggester
+pub trait LookupHook: fmt::Debug + Send + Sync {
+    /// Rewrites the analyzed query before it is intersected with the FST,
+    /// Lucene's `convertAutomaton`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any failure of the rewrite.
+    fn convert_automaton(&self, automaton: Automaton) -> Result<Automaton> {
+        Ok(automaton)
+    }
+
+    /// Replaces the prefix paths the completion search starts from, Lucene's
+    /// `getFullPrefixPaths`.
+    ///
+    /// The paths handed in come from the *converted* query automaton; the
+    /// unconverted one is passed alongside because a rewrite may need to start
+    /// over from it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any failure of the rewrite.
+    fn full_prefix_paths(
+        &self,
+        prefix_paths: Vec<Path<WeightSurface>>,
+        _lookup_automaton: &Automaton,
+        _fst: &Fst<WeightSurface>,
+    ) -> Result<Vec<Path<WeightSurface>>> {
+        Ok(prefix_paths)
+    }
+
+    /// Adjusts the token-stream-to-automaton both sides are analyzed with,
+    /// Lucene's `getTokenStreamToAutomaton`.
+    fn token_stream_to_automaton(&self, base: TokenStreamToAutomaton) -> TokenStreamToAutomaton {
+        base
+    }
+
+    /// Duplicates this hook, sharing no mutable state.
+    fn clone_box(&self) -> Box<dyn LookupHook>;
+}
+
+impl Clone for Box<dyn LookupHook> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
 
 /// The FST's output algebra: a cost paired with a surface form.
 fn outputs() -> Arc<dyn crate::util::fst::Outputs<WeightSurface>> {
@@ -107,6 +163,8 @@ pub struct AnalyzingSuggester {
     /// The graph-expansion cap; `-1` means no limit, as in Lucene.
     max_graph_expansions: i32,
     preserve_position_increments: bool,
+    /// The lookup overrides a subclass installer provided, if any.
+    hook: Option<Box<dyn LookupHook>>,
     count: usize,
 }
 
@@ -139,6 +197,7 @@ impl AnalyzingSuggester {
             max_surface_forms_per_analyzed_form: 256,
             max_graph_expansions: -1,
             preserve_position_increments: true,
+            hook: None,
             count: 0,
         }
     }
@@ -158,6 +217,7 @@ impl AnalyzingSuggester {
             max_surface_forms_per_analyzed_form: 256,
             max_graph_expansions: -1,
             preserve_position_increments: true,
+            hook: None,
             count: 0,
         }
     }
@@ -205,6 +265,7 @@ impl AnalyzingSuggester {
             max_surface_forms_per_analyzed_form,
             max_graph_expansions,
             preserve_position_increments,
+            hook: None,
             count: 0,
         })
     }
@@ -237,18 +298,59 @@ impl AnalyzingSuggester {
         // Text continuing past the last token also produces a trailing hole,
         // so a partially typed trailing separator is visible to the match.
         builder.set_final_offset_gap_as_hole(true);
-        builder
+        match &self.hook {
+            Some(hook) => hook.token_stream_to_automaton(builder),
+            None => builder,
+        }
     }
 
-    /// Analyzes `text` into the automaton of its analyzed forms.
-    fn to_automaton(&self, text: &str) -> Automaton {
+    /// Installs the lookup overrides a subclass installer provides, Lucene's
+    /// protected extension points.
+    pub(crate) fn set_hook(&mut self, hook: Box<dyn LookupHook>) {
+        self.hook = Some(hook);
+    }
+
+    /// Rewrites a query automaton before it is intersected, Lucene's
+    /// `convertAutomaton`.
+    fn convert_automaton(&self, automaton: Automaton) -> Result<Automaton> {
+        match &self.hook {
+            Some(hook) => hook.convert_automaton(automaton),
+            None => Ok(automaton),
+        }
+    }
+
+    /// Replaces the prefix paths the completion search starts from, Lucene's
+    /// `getFullPrefixPaths`.
+    fn full_prefix_paths(
+        &self,
+        prefix_paths: Vec<Path<WeightSurface>>,
+        lookup_automaton: &Automaton,
+        fst: &Fst<WeightSurface>,
+    ) -> Result<Vec<Path<WeightSurface>>> {
+        match &self.hook {
+            Some(hook) => hook.full_prefix_paths(prefix_paths, lookup_automaton, fst),
+            None => Ok(prefix_paths),
+        }
+    }
+
+    /// Analyzes `text` into the automaton of its analyzed forms, Lucene's
+    /// `toAutomaton`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any failure of the installed lookup's automaton conversion.
+    fn to_automaton(&self, text: &str) -> Result<Automaton> {
         let (tokens, end_increment) = self.index_analyzer.analyze_with_end("", text);
         let automaton = self.token_stream_to_automaton().to_automaton_with_end(
             &tokens,
             text.len(),
             end_increment,
         );
-        replace_sep(&automaton, self.preserve_sep)
+        let automaton = replace_sep(&automaton, self.preserve_sep);
+        // A widening suggester converts the analyzed form too — the fuzzy one
+        // turns code points into UTF-8 bytes here — so the stored keys and the
+        // query automata live in the same alphabet.
+        self.convert_automaton(automaton)
     }
 
     /// Analyzes a query into the automaton of its analyzed forms, Lucene's
@@ -386,7 +488,7 @@ impl AnalyzingSuggester {
                 ));
             }
             let cost = encode_weight(entry.weight)?;
-            let automaton = self.to_automaton(&entry.term);
+            let automaton = self.to_automaton(&entry.term)?;
             let paths = if self.max_graph_expansions > 0 {
                 get_finite_strings_limited(&automaton, self.max_graph_expansions as usize)?
             } else {
@@ -496,15 +598,18 @@ impl AnalyzingSuggester {
         // The query's analyzed forms as an automaton; the dictionary keys it can
         // follow are exactly the dictionary forms the query is a prefix of.
         let automaton = self.to_lookup_automaton(key)?;
-        let prefix_paths = intersect_prefix_paths(&automaton, fst);
-        if prefix_paths.is_empty() {
-            return Ok(Vec::new());
-        }
+        let converted = self.convert_automaton(automaton.clone())?;
+        // An empty intersection is not the end: a widening lookup replaces
+        // these paths below, so the exact query finding nothing says nothing
+        // about what a fuzzy one can match.
+        let prefix_paths = intersect_prefix_paths(&converted, fst);
 
         let mut results: Vec<LookupResult> = Vec::new();
         if self.exact_first {
             // An exact match is promoted regardless of weight, so it is found
             // first and would otherwise be shadowed by a heavier completion.
+            // As in Lucene this searches the converted query's own paths, not
+            // the wider ones a rewrite may substitute below.
             for path in &prefix_paths {
                 if let Some(result) = find_exact(fst, path.input(), key)? {
                     results.push(result);
@@ -515,6 +620,10 @@ impl AnalyzingSuggester {
                 return Ok(results);
             }
         }
+
+        // The rewrite replaces the paths the completion search runs from, so a
+        // widening suggester matches things the exact query never could.
+        let prefix_paths = self.full_prefix_paths(prefix_paths, &automaton, fst)?;
 
         let mut candidates = Vec::new();
         for path in &prefix_paths {
