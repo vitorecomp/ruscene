@@ -1690,6 +1690,73 @@ impl TokenFilter for ScandinavianFoldingFilter {
     }
 }
 
+/// Normalizes interchangeable Scandinavian characters, Lucene's
+/// `ScandinavianNormalizationFilter`.
+///
+/// Like [`ScandinavianFoldingFilter`] it understands that `æ`/`ä` and `ø`/`ö` are
+/// interchangeable and that `aa`, `ao`, `ae`, `oe` and `oo` are keyboard
+/// spellings, but it keeps the distinguishing letters instead of flattening to
+/// `a`/`o`: `ä` becomes `æ`, `ö` becomes `ø`, and the doubled spellings become
+/// `å` (`aa`, `ao`), `æ` (`ae`) or `ø` (`oe`, `oo`). Ring-a (`å`) itself is left
+/// alone, so a Swedish `blåbærsyltetøj` and its folded forms converge.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScandinavianNormalizationFilter;
+
+impl ScandinavianNormalizationFilter {
+    /// Creates a Scandinavian-normalizing filter using every folding.
+    pub const fn new() -> Self {
+        ScandinavianNormalizationFilter
+    }
+}
+
+impl TokenFilter for ScandinavianNormalizationFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let mut chars: Vec<char> = token.term.chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                let current = chars[index];
+                if current == 'ä' {
+                    chars[index] = 'æ';
+                } else if current == 'Ä' {
+                    chars[index] = 'Æ';
+                } else if current == 'ö' {
+                    chars[index] = 'ø';
+                } else if current == 'Ö' {
+                    chars[index] = 'Ø';
+                } else if index + 1 < chars.len() {
+                    let next = chars[index + 1];
+                    // `aa`/`ao` fold to a ring, `ae` to an ash, `oe`/`oo` to an
+                    // o-slash; case is preserved.
+                    let fold = match current {
+                        'a' | 'A' if matches!(next, 'a' | 'A' | 'o' | 'O') => Some(('å', 'Å')),
+                        'a' | 'A' if matches!(next, 'e' | 'E') => Some(('æ', 'Æ')),
+                        'o' | 'O' if matches!(next, 'e' | 'E' | 'o' | 'O') => Some(('ø', 'Ø')),
+                        _ => None,
+                    };
+                    if let Some((lower, upper)) = fold {
+                        chars[index] = if current.is_ascii_uppercase() {
+                            upper
+                        } else {
+                            lower
+                        };
+                        chars.remove(index + 1);
+                        index += 1;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+            token.term = chars.into_iter().collect();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 /// Lowercases Greek token text, Lucene's `GreekLowerCaseFilter`.
 ///
 /// Besides lowercasing, it removes the tonos and dialytika accents from the
@@ -2314,6 +2381,29 @@ mod tests {
         assert_eq!(filtered(&filter, "AA"), "A");
         // Unrelated text is untouched.
         assert_eq!(filtered(&filter, "raksmorgas"), "raksmorgas");
+    }
+
+    #[test]
+    fn scandinavian_normalization_filter_keeps_distinctions() {
+        let filter = ScandinavianNormalizationFilter::new();
+        // Umlauts become the interchangeable ash / o-slash.
+        assert_eq!(filtered(&filter, "ä"), "æ");
+        assert_eq!(filtered(&filter, "ö"), "ø");
+        assert_eq!(filtered(&filter, "Ä"), "Æ");
+        assert_eq!(filtered(&filter, "Ö"), "Ø");
+        // Keyboard spellings fold to the ring, ash or o-slash.
+        assert_eq!(filtered(&filter, "aa"), "å");
+        assert_eq!(filtered(&filter, "AA"), "Å");
+        assert_eq!(filtered(&filter, "ao"), "å");
+        assert_eq!(filtered(&filter, "AO"), "Å");
+        assert_eq!(filtered(&filter, "ae"), "æ");
+        assert_eq!(filtered(&filter, "AE"), "Æ");
+        assert_eq!(filtered(&filter, "oe"), "ø");
+        assert_eq!(filtered(&filter, "oo"), "ø");
+        assert_eq!(filtered(&filter, "OO"), "Ø");
+        // Already-normalized text is untouched.
+        assert_eq!(filtered(&filter, "blåbærsyltetøj"), "blåbærsyltetøj");
+        assert_eq!(filtered(&filter, "a"), "a");
     }
 
     #[test]
