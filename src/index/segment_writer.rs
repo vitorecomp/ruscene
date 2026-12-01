@@ -337,7 +337,13 @@ impl SegmentWriter {
     fn add_point(&mut self, number: i32, field: &Field, field_type: FieldType) -> Result<()> {
         let dims = field_type.point_num_dims();
         let bytes_per_dim = field_type.point_bytes_per_dim();
-        let value = pack_point(field, dims, bytes_per_dim, field_type.points_are_floats())?;
+        let value = pack_point(
+            field,
+            dims,
+            bytes_per_dim,
+            field_type.points_are_floats(),
+            field_type.points_are_binary(),
+        )?;
         let doc = self.doc_count;
         let entry = self
             .points
@@ -536,6 +542,7 @@ fn pack_point(
     num_dims: usize,
     bytes_per_dim: usize,
     point_float: bool,
+    point_binary: bool,
 ) -> Result<Vec<u8>> {
     if num_dims == 0 {
         return Err(Error::illegal_argument(format!(
@@ -555,6 +562,27 @@ fn pack_point(
             )));
         };
         let dim = dim.trim();
+        // A binary point's dimension is the raw bytes it was given, carried as
+        // hex; Lucene's `BinaryPoint` takes them verbatim.
+        if point_binary {
+            let bytes = crate::document::binary_point::decode_hex(dim).map_err(|_| {
+                Error::illegal_argument(format!(
+                    "binary points field \"{}\" has a non-hex value \"{}\"",
+                    field.name(),
+                    field.value()
+                ))
+            })?;
+            if bytes.len() != bytes_per_dim {
+                return Err(Error::illegal_argument(format!(
+                    "binary points field \"{}\" declares {bytes_per_dim} bytes per dimension \
+                     but its value \"{text}\" holds {}",
+                    field.name(),
+                    bytes.len()
+                )));
+            }
+            packed.extend_from_slice(&bytes);
+            continue;
+        }
         match bytes_per_dim {
             4 => {
                 if point_float {
