@@ -10,7 +10,7 @@ pub mod snowball;
 pub mod standard_analyzer;
 pub mod token_filter;
 pub mod tokenizer;
-
+pub mod word_delimiter;
 pub use analyzer::{
     Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, PerFieldAnalyzerWrapper,
     SimpleAnalyzer, StopAnalyzer, TokenizerAnalyzer, WhitespaceAnalyzer,
@@ -43,4 +43,9 @@ pub use token_filter::{
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,
     NGramTokenizer, PathHierarchyTokenizer, Token, Tokenizer, WhitespaceTokenizer,
+};
+pub use word_delimiter::{
+    CATENATE_ALL, CATENATE_NUMBERS, CATENATE_WORDS, GENERATE_NUMBER_PARTS, GENERATE_WORD_PARTS,
+    IGNORE_KEYWORDS, PRESERVE_ORIGINAL, SPLIT_ON_CASE_CHANGE, SPLIT_ON_NUMERICS,
+    STEM_ENGLISH_POSSESSIVE, WordDelimiterFilter, WordDelimiterIterator,
 };
