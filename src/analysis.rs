@@ -24,16 +24,20 @@ pub use porter_stemmer::stem;
 pub use standard_analyzer::StandardAnalyzer;
 pub use token_filter::{
     ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, CapitalizationFilter, ClassicFilter,
-    CommonGramsFilter, DecimalDigitFilter, DelimitedPayloadTokenFilter, EdgeNGramTokenFilter,
-    ElisionFilter, EnglishPossessiveFilter, FingerprintFilter, GermanNormalizationFilter,
-    GreekLowerCaseFilter, HyphenatedWordsFilter, IrishLowerCaseFilter, KeepWordFilter,
-    KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter, LimitTokenPositionFilter,
-    LowerCaseFilter, NGramTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter,
-    PayloadEncoder, PorterStemFilter, ReverseStringFilter, ScandinavianFoldingFilter,
+    CodepointCountFilter, CommonGramsFilter, DecimalDigitFilter, DelimitedPayloadTokenFilter,
+    EdgeNGramTokenFilter, ElisionFilter, EnglishPossessiveFilter, FingerprintFilter,
+    GermanNormalizationFilter, GreekLowerCaseFilter, HyphenatedWordsFilter, IrishLowerCaseFilter,
+    KeepWordFilter, KeywordRepeatFilter, LengthFilter, LimitTokenCountFilter,
+    LimitTokenOffsetFilter, LimitTokenPositionFilter, LowerCaseFilter, NGramTokenFilter,
+    NumericPayloadTokenFilter, PatternKeywordMarkerFilter, PatternReplaceFilter, PayloadEncoder,
+    PorterStemFilter, RemoveDuplicatesTokenFilter, ReverseStringFilter, ScandinavianFoldingFilter,
     ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
     StemmerOverrideFilter, StemmerOverrideFilterBuilder, StemmerOverrideMap, StopFilter,
-    SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter, TypeTokenFilter,
-    UniqueTokenFilter, UpperCaseFilter,
+    SynonymFilter, TokenFilter, TokenOffsetPayloadTokenFilter, TrimFilter, TruncateTokenFilter,
+    TypeAsPayloadTokenFilter, TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
+};
+pub use token_filter::{
+    decode_float_payload, decode_int_payload, encode_float_payload, encode_int_payload,
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,

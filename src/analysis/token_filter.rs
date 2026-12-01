@@ -2121,14 +2121,49 @@ impl TokenFilter for LimitTokenPositionFilter {
     }
 }
 
+/// Encodes an `f32` payload the way Lucene's `PayloadHelper.encodeFloat` does:
+/// four big-endian bytes.
+pub fn encode_float_payload(payload: f32) -> [u8; 4] {
+    payload.to_be_bytes()
+}
+
+/// Encodes an `i32` payload the way Lucene's `PayloadHelper.encodeInt` does:
+/// four big-endian bytes.
+pub fn encode_int_payload(payload: i32) -> [u8; 4] {
+    payload.to_be_bytes()
+}
+
+/// Decodes a payload written by [`encode_float_payload`].
+///
+/// # Panics
+///
+/// Panics when fewer than four bytes are given, mirroring Lucene's
+/// `PayloadHelper.decodeFloat` contract ("the length of the array must be at
+/// least offset + 4 long").
+pub fn decode_float_payload(bytes: &[u8]) -> f32 {
+    let chunk: [u8; 4] = bytes[..4].try_into().expect("float payload needs 4 bytes");
+    f32::from_be_bytes(chunk)
+}
+
+/// Decodes a payload written by [`encode_int_payload`].
+///
+/// # Panics
+///
+/// Panics when fewer than four bytes are given, mirroring Lucene's
+/// `PayloadHelper.decodeInt` contract.
+pub fn decode_int_payload(bytes: &[u8]) -> i32 {
+    let chunk: [u8; 4] = bytes[..4].try_into().expect("int payload needs 4 bytes");
+    i32::from_be_bytes(chunk)
+}
+
 /// How a delimited payload's text becomes bytes, Lucene's `PayloadEncoder`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadEncoder {
-    /// The payload text's UTF-8 bytes.
+    /// The payload text's UTF-8 bytes, Lucene's `IdentityEncoder`.
     Identity,
-    /// The payload text parsed as an `f32`, stored little-endian.
+    /// The payload text parsed as an `f32`, Lucene's `FloatEncoder`.
     Float,
-    /// The payload text parsed as an `i32`, stored little-endian.
+    /// The payload text parsed as an `i32`, Lucene's `IntegerEncoder`.
     Integer,
 }
 
@@ -2141,11 +2176,11 @@ impl PayloadEncoder {
             PayloadEncoder::Float => text
                 .parse::<f32>()
                 .ok()
-                .map(|value| BytesRef::from_slice(&value.to_le_bytes())),
+                .map(|value| BytesRef::from_slice(&encode_float_payload(value))),
             PayloadEncoder::Integer => text
                 .parse::<i32>()
                 .ok()
-                .map(|value| BytesRef::from_slice(&value.to_le_bytes())),
+                .map(|value| BytesRef::from_slice(&encode_int_payload(value))),
         }
     }
 }
@@ -2329,6 +2364,241 @@ impl TokenFilter for StemmerOverrideFilter {
 
     fn clone_box(&self) -> Box<dyn TokenFilter> {
         Box::new(self.clone())
+    }
+}
+
+/// Copies each token's type into its payload, Lucene's
+/// `TypeAsPayloadTokenFilter`.
+///
+/// The payload is the type's UTF-8 bytes; an empty type leaves the payload
+/// untouched.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypeAsPayloadTokenFilter;
+
+impl TypeAsPayloadTokenFilter {
+    /// Creates the filter.
+    pub fn new() -> Self {
+        TypeAsPayloadTokenFilter
+    }
+}
+
+impl TokenFilter for TypeAsPayloadTokenFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if !token.token_type.is_empty() {
+                token.payload = Some(BytesRef::from_slice(token.token_type.as_bytes()));
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Assigns a fixed numeric payload to every token whose type matches, Lucene's
+/// `NumericPayloadTokenFilter`.
+///
+/// The payload is four big-endian bytes ([`encode_float_payload`]). Tokens of
+/// any other type keep whatever payload they already had.
+#[derive(Clone, Debug)]
+pub struct NumericPayloadTokenFilter {
+    payload: f32,
+    type_match_name: String,
+}
+
+impl NumericPayloadTokenFilter {
+    /// Creates a filter that stamps `payload` onto tokens typed `type_match`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `type_match` is empty, matching Lucene's
+    /// `Objects.requireNonNull`.
+    pub fn new(payload: f32, type_match: impl Into<String>) -> Self {
+        let type_match_name = type_match.into();
+        assert!(!type_match_name.is_empty(), "typeMatch must not be null");
+        NumericPayloadTokenFilter {
+            payload,
+            type_match_name,
+        }
+    }
+}
+
+impl TokenFilter for NumericPayloadTokenFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        let encoded = encode_float_payload(self.payload);
+        for token in &mut tokens {
+            if token.token_type == self.type_match_name {
+                token.payload = Some(BytesRef::from_slice(&encoded));
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Writes each token's start and end offset into its payload, Lucene's
+/// `TokenOffsetPayloadTokenFilter`.
+///
+/// The payload is eight bytes: the start offset as a big-endian `i32` followed
+/// by the end offset as a big-endian `i32`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokenOffsetPayloadTokenFilter;
+
+impl TokenOffsetPayloadTokenFilter {
+    /// Creates the filter.
+    pub fn new() -> Self {
+        TokenOffsetPayloadTokenFilter
+    }
+}
+
+impl TokenFilter for TokenOffsetPayloadTokenFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let mut data = [0u8; 8];
+            data[..4].copy_from_slice(&encode_int_payload(token.start_offset as i32));
+            data[4..].copy_from_slice(&encode_int_payload(token.end_offset as i32));
+            token.payload = Some(BytesRef::from_slice(&data));
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Drops tokens whose term holds too few or too many Unicode code points,
+/// Lucene's `CodepointCountFilter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodepointCountFilter {
+    min: usize,
+    max: usize,
+}
+
+impl CodepointCountFilter {
+    /// Creates a filter accepting code-point counts in `min..=max`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `min` is non-zero and `min > max`, matching Lucene's
+    /// `IllegalArgumentException`s.
+    pub fn new(min: usize, max: usize) -> Self {
+        assert!(
+            min <= max,
+            "maximum length must not be less than minimum length"
+        );
+        CodepointCountFilter { min, max }
+    }
+}
+
+impl TokenFilter for CodepointCountFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        // Lucene first compares the UTF-16 length to narrow the range, then
+        // counts code points. Counting directly is observationally equivalent
+        // because the code-point count always lies in
+        // `[length / 2, length]`.
+        tokens
+            .into_iter()
+            .filter(|token| {
+                let count = token.term.chars().count();
+                count >= self.min && count <= self.max
+            })
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Passes tokens until one starts past a limit, Lucene's
+/// `LimitTokenOffsetFilter`.
+///
+/// The first token whose start offset exceeds `max_start_offset` and every token
+/// after it are dropped. Lucene's `consumeAllTokens` option has no effect in
+/// this port because the whole token vector is already materialized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitTokenOffsetFilter {
+    max_start_offset: i32,
+}
+
+impl LimitTokenOffsetFilter {
+    /// Creates a filter accepting tokens starting at or before
+    /// `max_start_offset`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `max_start_offset` is negative, matching Lucene's
+    /// `IllegalArgumentException`.
+    pub fn new(max_start_offset: i32) -> Self {
+        assert!(max_start_offset >= 0, "maxStartOffset must be >= zero");
+        LimitTokenOffsetFilter { max_start_offset }
+    }
+}
+
+impl TokenFilter for LimitTokenOffsetFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut kept = Vec::new();
+        for token in tokens {
+            if token.start_offset as i32 <= self.max_start_offset {
+                kept.push(token);
+            } else {
+                break;
+            }
+        }
+        kept
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Removes tokens duplicating the term text of an earlier token at the same
+/// position, Lucene's `RemoveDuplicatesTokenFilter`.
+///
+/// The set of seen terms is reset whenever a token carries a positive position
+/// increment, so only tokens sharing a position are compared with one another.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemoveDuplicatesTokenFilter;
+
+impl RemoveDuplicatesTokenFilter {
+    /// Creates the filter.
+    pub fn new() -> Self {
+        RemoveDuplicatesTokenFilter
+    }
+}
+
+impl TokenFilter for RemoveDuplicatesTokenFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut kept = Vec::new();
+        let mut previous: BTreeSet<String> = BTreeSet::new();
+        let mut previous_position: Option<i32> = None;
+        for token in tokens {
+            let increment = match previous_position {
+                None => 1,
+                Some(position) => token.position - position,
+            };
+            if increment > 0 {
+                previous.clear();
+            }
+            let duplicate = increment == 0 && previous.contains(&token.term);
+            previous.insert(token.term.clone());
+            previous_position = Some(token.position);
+            if !duplicate {
+                kept.push(token);
+            }
+        }
+        kept
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
     }
 }
 
@@ -2980,7 +3250,7 @@ mod tests {
         assert_eq!(out[0].term, "the");
         assert_eq!(
             out[0].payload.as_ref().map(BytesRef::as_slice),
-            Some(&0.5f32.to_le_bytes()[..])
+            Some(&0.5f32.to_be_bytes()[..])
         );
 
         let out = DelimitedPayloadTokenFilter::with_delimiter('^', PayloadEncoder::Integer)
@@ -2988,7 +3258,7 @@ mod tests {
         assert_eq!(out[0].term, "x");
         assert_eq!(
             out[0].payload.as_ref().map(BytesRef::as_slice),
-            Some(&7i32.to_le_bytes()[..])
+            Some(&7i32.to_be_bytes()[..])
         );
     }
 
@@ -3048,5 +3318,125 @@ mod tests {
             StemmerOverrideFilter::new(builder.build()).filter(vec![token("running", 0)]);
         let stemmed = SnowballFilter::new().filter(overridden);
         assert_eq!(stemmed[0].term, "custom");
+    }
+
+    #[test]
+    fn payload_helpers_round_trip_big_endian() {
+        let bytes = encode_float_payload(0.5);
+        assert_eq!(bytes, 0.5f32.to_be_bytes());
+        assert_eq!(decode_float_payload(&bytes), 0.5);
+
+        let bytes = encode_int_payload(-7);
+        assert_eq!(bytes, (-7i32).to_be_bytes());
+        assert_eq!(decode_int_payload(&bytes), -7);
+
+        // The payload is exactly four bytes.
+        assert_eq!(encode_float_payload(1.0).len(), 4);
+        assert_eq!(encode_int_payload(1).len(), 4);
+    }
+
+    #[test]
+    fn type_as_payload_filter_copies_the_type() {
+        let mut typed = token("foo", 0);
+        typed.token_type = "word".to_string();
+        let mut blank = token("bar", 1);
+        blank.token_type = String::new();
+        let out = TypeAsPayloadTokenFilter::new().filter(vec![typed, blank]);
+        assert_eq!(
+            out[0].payload.as_ref().map(BytesRef::as_slice),
+            Some(&b"word"[..])
+        );
+        // A token with an empty type keeps its (absent) payload.
+        assert_eq!(out[1].payload, None);
+    }
+
+    #[test]
+    fn numeric_payload_filter_matches_the_type() {
+        let mut number = token("3.5", 0);
+        number.token_type = "<NUM>".to_string();
+        let mut word = token("cat", 1);
+        word.token_type = "<ALPHANUM>".to_string();
+
+        let filter = NumericPayloadTokenFilter::new(1.5, "<NUM>");
+        let out = filter.filter(vec![number, word]);
+        assert_eq!(
+            out[0].payload.as_ref().map(BytesRef::as_slice),
+            Some(&1.5f32.to_be_bytes()[..])
+        );
+        assert_eq!(out[1].payload, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "typeMatch must not be null")]
+    fn numeric_payload_filter_rejects_empty_type() {
+        let _ = NumericPayloadTokenFilter::new(1.0, "");
+    }
+
+    #[test]
+    fn token_offset_payload_filter_writes_both_offsets() {
+        let mut first = token("foo", 0);
+        first.start_offset = 3;
+        first.end_offset = 6;
+        let out = TokenOffsetPayloadTokenFilter::new().filter(vec![first]);
+        let payload = out[0].payload.as_ref().expect("payload").as_slice();
+        assert_eq!(payload.len(), 8);
+        assert_eq!(decode_int_payload(payload), 3);
+        assert_eq!(decode_int_payload(&payload[4..]), 6);
+    }
+
+    #[test]
+    fn codepoint_count_filter_counts_code_points_not_bytes() {
+        // "aé" is 3 bytes but 2 code points; "héllo" is 6 bytes but 5.
+        let filter = CodepointCountFilter::new(2, 3);
+        let out = filter.filter(vec![
+            token("a", 0),
+            token("aé", 1),
+            token("abc", 2),
+            token("abcd", 3),
+            token("aéo", 4),
+        ]);
+        let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["aé", "abc", "aéo"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "maximum length must not be less than minimum length")]
+    fn codepoint_count_filter_rejects_inverted_range() {
+        let _ = CodepointCountFilter::new(5, 2);
+    }
+
+    #[test]
+    fn limit_token_offset_filter_stops_past_the_limit() {
+        let mut a = token("a", 0);
+        a.start_offset = 0;
+        let mut b = token("b", 1);
+        b.start_offset = 5;
+        let mut c = token("c", 2);
+        c.start_offset = 11;
+        let mut d = token("d", 3);
+        d.start_offset = 12;
+        let out = LimitTokenOffsetFilter::new(10).filter(vec![a, b, c, d]);
+        let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a", "b"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "maxStartOffset must be >= zero")]
+    fn limit_token_offset_filter_rejects_negative() {
+        let _ = LimitTokenOffsetFilter::new(-1);
+    }
+
+    #[test]
+    fn remove_duplicates_filter_drops_same_position_repeats() {
+        let out = RemoveDuplicatesTokenFilter::new().filter(vec![
+            token("a", 0),
+            token("a", 0),
+            token("b", 0),
+            token("b", 1),
+            token("b", 1),
+            token("c", 2),
+        ]);
+        let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["a", "b", "b", "c"]);
     }
 }
