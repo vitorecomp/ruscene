@@ -1509,6 +1509,187 @@ impl TokenFilter for TypeTokenFilter {
     }
 }
 
+/// Strips a trailing English possessive (`'s`) from every token.
+///
+/// Lucene's `EnglishPossessiveFilter`. The apostrophe may be the ASCII `'`, the
+/// typographic `’` (U+2019), or the fullwidth `＇` (U+FF07), and the trailing
+/// `s` may be either case. A bare trailing apostrophe, or an apostrophe not
+/// followed by `s`, is left in place, so `dogs'` is unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnglishPossessiveFilter;
+
+impl EnglishPossessiveFilter {
+    /// Creates a possessive-stripping filter.
+    pub const fn new() -> Self {
+        EnglishPossessiveFilter
+    }
+}
+
+impl TokenFilter for EnglishPossessiveFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let chars: Vec<char> = token.term.chars().collect();
+            let length = chars.len();
+            if length >= 2
+                && matches!(chars[length - 2], '\'' | '\u{2019}' | '\u{FF07}')
+                && matches!(chars[length - 1], 's' | 'S')
+            {
+                token.term = chars[..length - 2].iter().collect();
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Normalizes German spelling, Lucene's `GermanNormalizationFilter`.
+///
+/// `ß` becomes `ss`; `ä`, `ö`, `ü` become `a`, `o`, `u`; `ae` and `oe` collapse
+/// to `a` and `o`; and `ue` collapses to `u` unless the `u` follows a vowel or
+/// `q`. The look-back is a three-state machine (`N` ordinary, `U` after a
+/// folding `a`/`o`/`u`, `V` after anything else that blocks folding).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GermanNormalizationFilter;
+
+impl GermanNormalizationFilter {
+    /// Creates a German-normalizing filter.
+    pub const fn new() -> Self {
+        GermanNormalizationFilter
+    }
+}
+
+impl TokenFilter for GermanNormalizationFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        /// The three states of the folding look-back machine.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum State {
+            /// Ordinary position.
+            Ordinary,
+            /// After a folding `a`, `o` or `u`: a following `e` is dropped.
+            Umlaut,
+            /// After a vowel, `q`, `i`, `y`, `e`, or a folded umlaut: blocks folding.
+            Blocked,
+        }
+
+        for token in &mut tokens {
+            let mut state = State::Ordinary;
+            let mut output = String::with_capacity(token.term.len());
+            for c in token.term.chars() {
+                match c {
+                    'a' | 'o' => {
+                        output.push(c);
+                        state = State::Umlaut;
+                    }
+                    'u' => {
+                        output.push(c);
+                        state = if state == State::Ordinary {
+                            State::Umlaut
+                        } else {
+                            State::Blocked
+                        };
+                    }
+                    'e' => {
+                        // Drop the `e` that would expand a preceding umlaut.
+                        if state != State::Umlaut {
+                            output.push('e');
+                        }
+                        state = State::Blocked;
+                    }
+                    'i' | 'q' | 'y' => {
+                        output.push(c);
+                        state = State::Blocked;
+                    }
+                    'ä' => {
+                        output.push('a');
+                        state = State::Blocked;
+                    }
+                    'ö' => {
+                        output.push('o');
+                        state = State::Blocked;
+                    }
+                    'ü' => {
+                        output.push('u');
+                        state = State::Blocked;
+                    }
+                    'ß' => {
+                        output.push_str("ss");
+                        state = State::Ordinary;
+                    }
+                    other => {
+                        output.push(other);
+                        state = State::Ordinary;
+                    }
+                }
+            }
+            token.term = output;
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
+/// Folds Scandinavian characters, Lucene's `ScandinavianFoldingFilter`.
+///
+/// `å`, `ä`, `æ` fold to `a` (`Å`, `Ä`, `Æ` to `A`) and `ø`, `ö` fold to `o`
+/// (`Ø`, `Ö` to `O`). A spelled-out doubling is reduced as well: a vowel after
+/// `a`/`A` or a vowel other than `a` after `o`/`O` is dropped, so `aa`, `ae` and
+/// `ao` become `a` and `oe` and `oo` become `o`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScandinavianFoldingFilter;
+
+impl ScandinavianFoldingFilter {
+    /// Creates a Scandinavian-folding filter.
+    pub const fn new() -> Self {
+        ScandinavianFoldingFilter
+    }
+}
+
+impl TokenFilter for ScandinavianFoldingFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            let mut chars: Vec<char> = token.term.chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                let current = chars[index];
+                if matches!(current, 'å' | 'ä' | 'æ') {
+                    chars[index] = 'a';
+                } else if matches!(current, 'Å' | 'Ä' | 'Æ') {
+                    chars[index] = 'A';
+                } else if matches!(current, 'ø' | 'ö') {
+                    chars[index] = 'o';
+                } else if matches!(current, 'Ø' | 'Ö') {
+                    chars[index] = 'O';
+                } else if index + 1 < chars.len() {
+                    let next = chars[index + 1];
+                    let drop_next = if matches!(current, 'a' | 'A') {
+                        matches!(next, 'a' | 'A' | 'e' | 'E' | 'o' | 'O')
+                    } else {
+                        matches!(current, 'o' | 'O') && matches!(next, 'e' | 'E' | 'o' | 'O')
+                    };
+                    if drop_next {
+                        chars.remove(index + 1);
+                        index += 1;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+            token.term = chars.into_iter().collect();
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1976,5 +2157,53 @@ mod tests {
         let removed = TypeTokenFilter::remove(["word"]).filter(source);
         let terms: Vec<&str> = removed.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["42"]);
+    }
+
+    fn filtered(filter: &dyn TokenFilter, term: &str) -> String {
+        filter.filter(vec![token(term, 0)]).remove(0).term
+    }
+
+    #[test]
+    fn english_possessive_filter_strips_trailing_s() {
+        let filter = EnglishPossessiveFilter::new();
+        assert_eq!(filtered(&filter, "dog's"), "dog");
+        assert_eq!(filtered(&filter, "dog'S"), "dog");
+        assert_eq!(filtered(&filter, "dog’s"), "dog");
+        assert_eq!(filtered(&filter, "dog＇s"), "dog");
+        // A bare apostrophe, or one not before an s, is preserved.
+        assert_eq!(filtered(&filter, "dogs'"), "dogs'");
+        assert_eq!(filtered(&filter, "s"), "s");
+        assert_eq!(filtered(&filter, "\u{2019}s"), "");
+    }
+
+    #[test]
+    fn german_normalization_filter_folds_umlauts() {
+        let filter = GermanNormalizationFilter::new();
+        assert_eq!(filtered(&filter, "über"), "uber");
+        assert_eq!(filtered(&filter, "grüße"), "grusse");
+        // ae, oe and ue collapse unless the u follows a vowel or q.
+        assert_eq!(filtered(&filter, "ae"), "a");
+        assert_eq!(filtered(&filter, "oe"), "o");
+        assert_eq!(filtered(&filter, "ue"), "u");
+        assert_eq!(filtered(&filter, "que"), "que");
+        assert_eq!(filtered(&filter, "aue"), "aue");
+        assert_eq!(filtered(&filter, "straße"), "strasse");
+    }
+
+    #[test]
+    fn scandinavian_folding_filter_folds_and_reduces() {
+        let filter = ScandinavianFoldingFilter::new();
+        assert_eq!(filtered(&filter, "räksmörgås"), "raksmorgas");
+        assert_eq!(filtered(&filter, "blåbærsyltetøj"), "blabarsyltetoj");
+        assert_eq!(filtered(&filter, "ÅÄÖ"), "AAO");
+        // Doubled spellings collapse to the first vowel.
+        assert_eq!(filtered(&filter, "aa"), "a");
+        assert_eq!(filtered(&filter, "ae"), "a");
+        assert_eq!(filtered(&filter, "ao"), "a");
+        assert_eq!(filtered(&filter, "oe"), "o");
+        assert_eq!(filtered(&filter, "oo"), "o");
+        assert_eq!(filtered(&filter, "AA"), "A");
+        // Unrelated text is untouched.
+        assert_eq!(filtered(&filter, "raksmorgas"), "raksmorgas");
     }
 }
