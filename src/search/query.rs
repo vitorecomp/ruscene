@@ -663,6 +663,158 @@ impl Query for SynonymQuery {
     }
 }
 
+/// A query that treats several fields as if their values shared one field.
+///
+/// Lucene's `CombinedFieldQuery`. The query pretends a synthetic field holds the
+/// union of the listed fields' values: the term's document frequency becomes the
+/// largest across the fields, each field's length sum is scaled by its weight,
+/// and a document's term frequency and length are the weighted sums over the
+/// fields that contain it. Scoring then runs through the searcher's similarity,
+/// so the fields must share an analyzer and agree on whether norms are indexed.
+///
+/// Build one with [`CombinedFieldQuery::builder`]; weights must be at least `1`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombinedFieldQuery {
+    fields: BTreeMap<String, f32>,
+    term: String,
+}
+
+/// Builds a [`CombinedFieldQuery`].
+#[derive(Clone, Debug)]
+pub struct CombinedFieldQueryBuilder {
+    fields: BTreeMap<String, f32>,
+    term: String,
+}
+
+impl CombinedFieldQueryBuilder {
+    /// Starts a query for `term`.
+    pub fn new(term: impl Into<String>) -> Self {
+        CombinedFieldQueryBuilder {
+            fields: BTreeMap::new(),
+            term: term.into(),
+        }
+    }
+
+    /// Adds `field` with weight `1`.
+    pub fn add_field(self, field: impl Into<String>) -> Self {
+        self.add_weighted_field(field, 1.0)
+    }
+
+    /// Adds `field` with an explicit weight.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `weight` is below `1`, matching Lucene's builder.
+    pub fn add_weighted_field(mut self, field: impl Into<String>, weight: f32) -> Self {
+        assert!(
+            weight >= 1.0,
+            "weight must be greater or equal to 1, got {weight}"
+        );
+        self.fields.insert(field.into(), weight);
+        self
+    }
+
+    /// Finishes the query.
+    pub fn build(self) -> CombinedFieldQuery {
+        CombinedFieldQuery {
+            fields: self.fields,
+            term: self.term,
+        }
+    }
+}
+
+impl CombinedFieldQuery {
+    /// Starts building a query for `term`.
+    pub fn builder(term: impl Into<String>) -> CombinedFieldQueryBuilder {
+        CombinedFieldQueryBuilder::new(term)
+    }
+
+    /// The fields and their weights, sorted by field name.
+    pub fn fields(&self) -> Vec<(&str, f32)> {
+        self.fields
+            .iter()
+            .map(|(field, weight)| (field.as_str(), *weight))
+            .collect()
+    }
+
+    /// The term being searched.
+    pub fn term(&self) -> &str {
+        &self.term
+    }
+}
+
+impl Query for CombinedFieldQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let reader = searcher.reader();
+        let doc_count = i64::from(reader.max_doc());
+        if doc_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        // The synthetic field's statistics: the widest document frequency among
+        // the real fields, and the weighted length sum.
+        let mut doc_freq = 0i64;
+        let mut weighted_length_sum = 0f64;
+        for (field, weight) in &self.fields {
+            doc_freq = doc_freq.max(i64::from(reader.doc_freq(field, &self.term)));
+            weighted_length_sum += f64::from(*weight) * reader.field_length_sum(field) as f64;
+        }
+        if doc_freq == 0 {
+            return Ok(Vec::new());
+        }
+        let average_length = (weighted_length_sum as f32 / doc_count as f32).max(1.0);
+
+        // Each field contributes its term frequency and its norms to every
+        // document where it holds the term.
+        let mut frequencies: BTreeMap<i32, f32> = BTreeMap::new();
+        for (field, weight) in &self.fields {
+            if reader.doc_freq(field, &self.term) == 0 {
+                continue;
+            }
+            for (doc, freq, _) in reader.postings_detailed(field, &self.term)? {
+                *frequencies.entry(doc).or_insert(0.0) += weight * freq as f32;
+            }
+        }
+
+        Ok(frequencies
+            .into_iter()
+            .map(|(doc, freq)| {
+                let mut length = 0.0f32;
+                for (field, weight) in &self.fields {
+                    length += weight * f32::from(reader.norms(doc, field).unwrap_or(0));
+                }
+                let score =
+                    searcher
+                        .similarity()
+                        .score(freq, length, average_length, doc_freq, doc_count);
+                (doc, score)
+            })
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        let fields: Vec<String> = self
+            .fields
+            .iter()
+            .map(|(field, weight)| {
+                if *weight == 1.0 {
+                    field.clone()
+                } else {
+                    format!("{field}^{weight}")
+                }
+            })
+            .collect();
+        format!("CombinedFieldQuery(({}):{})", fields.join(" "), self.term)
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.fields
+            .keys()
+            .map(|field| (field.clone(), self.term.clone()))
+            .collect()
+    }
+}
+
 /// How a boolean clause must, may, or must not match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occur {

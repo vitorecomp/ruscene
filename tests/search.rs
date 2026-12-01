@@ -4,15 +4,15 @@ use ruscene::document::{Document, Field};
 use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
-    AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
-    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FieldMaskingSpanQuery,
-    FloatPointRangeQuery, FuzzyQuery, GroupingSearch, IndexSearcher, IntervalQuery, Intervals,
-    JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
-    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser,
-    RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
-    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery, TermInSetQuery,
-    TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector,
-    TotalHitCountCollector, WildcardQuery,
+    AutomatonQuery, BooleanQuery, BoostQuery, CombinedFieldQuery, ConstantScoreQuery,
+    DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery,
+    FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
+    IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
+    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query,
+    QueryParser, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery,
+    SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery,
+    TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery,
+    TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -2819,4 +2819,66 @@ fn block_join_rejects_mismatched_roles() {
     // A parent query that matches a non-parent document is rejected.
     let bad_parent = ToChildBlockJoinQuery::new(TermQuery::new("body", "carrot"), parents());
     assert!(searcher.search(&bad_parent, 10).is_err());
+}
+
+#[test]
+fn combined_field_query_blends_fields() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let corpus = [
+        ("rust guide", "rust rust rust"),
+        ("rust note", "rust"),
+        ("other", "nothing here"),
+    ];
+    for (title, body) in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("title", title));
+        document.add(Field::text("body", body));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let query = CombinedFieldQuery::builder("rust")
+        .add_field("title")
+        .add_weighted_field("body", 2.0)
+        .build();
+    let top = searcher.search(&query, 10).unwrap();
+    // Both docs mention "rust"; doc 0 repeats it across both fields.
+    assert_eq!(top.total_hits, 2);
+    assert_eq!(top.doc_ids(), vec![0, 1]);
+    assert!(top.score_docs[0].score > top.score_docs[1].score);
+    assert_eq!(query.fields(), vec![("body", 2.0), ("title", 1.0)]);
+    assert_eq!(query.term(), "rust");
+
+    // A single field degenerates to a term query.
+    let single = CombinedFieldQuery::builder("rust")
+        .add_field("body")
+        .build();
+    assert_eq!(single.fields(), vec![("body", 1.0)]);
+    assert_eq!(searcher.search(&single, 10).unwrap().total_hits, 2);
+
+    // An absent term matches nothing and extracts every field pair.
+    let missing = CombinedFieldQuery::builder("absent")
+        .add_field("title")
+        .add_field("body")
+        .build();
+    assert_eq!(searcher.search(&missing, 10).unwrap().total_hits, 0);
+    assert_eq!(
+        missing.extract_terms(),
+        vec![
+            ("body".to_string(), "absent".to_string()),
+            ("title".to_string(), "absent".to_string())
+        ]
+    );
+    assert!(missing.describe().contains("CombinedFieldQuery"));
+}
+
+#[test]
+#[should_panic(expected = "weight must be greater or equal to 1")]
+fn combined_field_query_rejects_small_weights() {
+    let _ = CombinedFieldQuery::builder("rust")
+        .add_weighted_field("body", 0.5)
+        .build();
 }

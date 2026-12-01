@@ -38,11 +38,12 @@ pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJoinQuery};
 pub use more_like_this::MoreLikeThis;
 pub use query::{
-    AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
-    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery,
-    KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery,
-    Occur, PhraseQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery,
-    TermRangeQuery, WildcardQuery,
+    AutomatonQuery, BooleanQuery, BoostQuery, BoostingQuery, CombinedFieldQuery,
+    CombinedFieldQueryBuilder, ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery,
+    DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery, KnnFloatVectorQuery,
+    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
+    PrefixQuery, Query, RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
+    WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
