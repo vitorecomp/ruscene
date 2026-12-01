@@ -8,10 +8,15 @@
 //! Lucene's `SimilarityBase.score(stats, freq, docLen)` receives a `BasicStats`
 //! object; here the same numbers travel in a [`TermStats`] value.
 
+pub mod axiomatic;
 pub mod dfi;
 pub mod dfr;
 pub mod ib;
 
+pub use axiomatic::{
+    AxiomaticConfig, AxiomaticF1EXP, AxiomaticF1LOG, AxiomaticF2EXP, AxiomaticF2LOG,
+    AxiomaticF3EXP, AxiomaticF3LOG, AxiomaticModel,
+};
 pub use dfi::{
     DFISimilarity, Independence, IndependenceChiSquared, IndependenceSaturated,
     IndependenceStandardized,
@@ -340,6 +345,74 @@ impl Similarity for LMJelinekMercerSimilarity {
     }
 }
 
+/// A similarity that sums the evidence of several others, Lucene's
+/// `MultiSimilarity`.
+///
+/// Shaw and Fox's CombSUM: the score is the sum of the sub-similarities' scores
+/// for the same occurrence, and likewise for the idf.
+#[derive(Clone)]
+pub struct MultiSimilarity {
+    similarities: Vec<Box<dyn Similarity>>,
+}
+
+impl MultiSimilarity {
+    /// Creates a similarity summing the scores of `similarities`.
+    pub fn new(similarities: Vec<Box<dyn Similarity>>) -> Self {
+        MultiSimilarity { similarities }
+    }
+
+    /// The sub-similarities.
+    pub fn similarities(&self) -> &[Box<dyn Similarity>] {
+        &self.similarities
+    }
+}
+
+impl fmt::Debug for MultiSimilarity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("MultiSimilarity")
+            .field(&self.similarities)
+            .finish()
+    }
+}
+
+impl Similarity for MultiSimilarity {
+    fn idf(&self, doc_freq: i64, doc_count: i64) -> f32 {
+        self.similarities
+            .iter()
+            .map(|similarity| similarity.idf(doc_freq, doc_count))
+            .sum()
+    }
+
+    fn score(&self, stats: &TermStats) -> f32 {
+        self.similarities
+            .iter()
+            .map(|similarity| similarity.score(stats))
+            .sum()
+    }
+
+    fn clone_box(&self) -> Box<dyn Similarity> {
+        Box::new(self.clone())
+    }
+}
+
+/// Resolves a [`Similarity`] per field, Lucene's `PerFieldSimilarityWrapper`.
+///
+/// Lucene's wrapper *is* a `Similarity` because the scorer it returns is handed
+/// the field statistics it should score with. A ruscene [`TermStats`] carries no
+/// field name, so here the field travels as an explicit argument to
+/// [`score_field`](PerFieldSimilarity::score_field) and the caller — which knows
+/// which field it is scoring — does the dispatch.
+pub trait PerFieldSimilarity: fmt::Debug + Send + Sync {
+    /// The similarity to use for `field`, Lucene's `get`.
+    fn get(&self, field: &str) -> &dyn Similarity;
+
+    /// Scores `stats` as collected for `field`, Lucene's forwarding `scorer`.
+    fn score_field(&self, field: &str, stats: &TermStats) -> f32 {
+        self.get(field).score(stats)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +530,60 @@ mod tests {
     #[should_panic(expected = "illegal mu value")]
     fn dirichlet_rejects_a_bad_mu() {
         LMDirichletSimilarity::with_mu(-1.0);
+    }
+
+    #[test]
+    fn multi_similarity_sums_its_parts() {
+        let multi = MultiSimilarity::new(vec![
+            Box::new(BM25Similarity::new()),
+            Box::new(ClassicSimilarity::new()),
+        ]);
+        let stats = TermStats::new(1.0, 1.0, 1.0, 10, 100);
+        let expected = BM25Similarity::new().score(&stats) + ClassicSimilarity::new().score(&stats);
+        assert!((multi.score(&stats) - expected).abs() < 1e-6);
+        assert!(
+            (multi.idf(10, 100)
+                - (BM25Similarity::new().idf(10, 100) + ClassicSimilarity::new().idf(10, 100)))
+            .abs()
+                < 1e-6
+        );
+        assert_eq!(multi.similarities().len(), 2);
+
+        let boxed: Box<dyn Similarity> = Box::new(multi.clone());
+        let cloned = boxed.clone();
+        assert!((cloned.score(&stats) - expected).abs() < 1e-6);
+    }
+
+    #[derive(Debug)]
+    struct ByField {
+        bm25: BM25Similarity,
+        classic: ClassicSimilarity,
+    }
+
+    impl PerFieldSimilarity for ByField {
+        fn get(&self, field: &str) -> &dyn Similarity {
+            if field == "title" {
+                &self.bm25
+            } else {
+                &self.classic
+            }
+        }
+    }
+
+    #[test]
+    fn per_field_similarity_dispatches_on_the_field_name() {
+        let wrapper = ByField {
+            bm25: BM25Similarity::new(),
+            classic: ClassicSimilarity::new(),
+        };
+        let stats = TermStats::new(1.0, 1.0, 1.0, 10, 100);
+        assert_eq!(
+            wrapper.score_field("title", &stats),
+            BM25Similarity::new().score(&stats)
+        );
+        assert_eq!(
+            wrapper.score_field("body", &stats),
+            ClassicSimilarity::new().score(&stats)
+        );
     }
 }

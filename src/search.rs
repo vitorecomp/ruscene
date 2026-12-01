@@ -63,12 +63,14 @@ pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
 pub use rescorer::{QueryRescorer, Rescorer};
 pub use similarity::{
-    AfterEffect, AfterEffectB, AfterEffectL, BM25Similarity, BasicModel, BasicModelG, BasicModelIF,
-    BasicModelIn, BasicModelIne, BooleanSimilarity, ClassicSimilarity, DEFAULT_MU, DFISimilarity,
-    DFRSimilarity, Distribution, DistributionLL, DistributionSPL, IBSimilarity, Independence,
-    IndependenceChiSquared, IndependenceSaturated, IndependenceStandardized, LMDirichletSimilarity,
-    LMJelinekMercerSimilarity, Lambda, LambdaDF, LambdaTTF, NoNormalization, Normalization,
-    NormalizationH1, NormalizationH2, NormalizationH3, NormalizationZ, Similarity, TermStats, log2,
+    AfterEffect, AfterEffectB, AfterEffectL, AxiomaticConfig, AxiomaticF1EXP, AxiomaticF1LOG,
+    AxiomaticF2EXP, AxiomaticF2LOG, AxiomaticF3EXP, AxiomaticF3LOG, AxiomaticModel, BM25Similarity,
+    BasicModel, BasicModelG, BasicModelIF, BasicModelIn, BasicModelIne, BooleanSimilarity,
+    ClassicSimilarity, DEFAULT_MU, DFISimilarity, DFRSimilarity, Distribution, DistributionLL,
+    DistributionSPL, IBSimilarity, Independence, IndependenceChiSquared, IndependenceSaturated,
+    IndependenceStandardized, LMDirichletSimilarity, LMJelinekMercerSimilarity, Lambda, LambdaDF,
+    LambdaTTF, MultiSimilarity, NoNormalization, Normalization, NormalizationH1, NormalizationH2,
+    NormalizationH3, NormalizationZ, PerFieldSimilarity, Similarity, TermStats, log2,
 };
 pub use sort::{Sort, SortField};
 pub use spans::{
