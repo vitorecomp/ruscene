@@ -13,6 +13,8 @@
 //! The cartesian counterparts, used by the two-dimensional shape fields, are
 //! [`xy_encoding_utils`].
 
+pub mod circle;
+mod circle_2d;
 pub mod component_2d;
 pub mod component_tree;
 mod edge_tree;
@@ -30,14 +32,16 @@ pub mod rectangle_2d;
 pub mod xy_encoding_utils;
 pub mod xy_rectangle;
 
+pub use circle::{Circle, XYCircle};
 pub use component_2d::{
     Component2D, WithinRelation, contains_point, disjoint, point_in_triangle, within,
 };
 pub use component_tree::ComponentTree;
 pub use geo_encoding_utils::{
-    BITS, DistancePredicate, MAX_LON_ENCODED, MIN_LON_ENCODED, create_distance_predicate,
-    decode_latitude, decode_latitude_bytes, decode_longitude, decode_longitude_bytes,
-    encode_latitude, encode_latitude_ceil, encode_longitude, encode_longitude_ceil,
+    BITS, Component2DPredicate, DistancePredicate, MAX_LON_ENCODED, MIN_LON_ENCODED,
+    create_component_predicate, create_distance_predicate, decode_latitude, decode_latitude_bytes,
+    decode_longitude, decode_longitude_bytes, encode_latitude, encode_latitude_ceil,
+    encode_longitude, encode_longitude_ceil,
 };
 pub use geo_utils::{
     EARTH_MEAN_RADIUS_METERS, MAX_LAT_INCL, MAX_LAT_RADIANS, MAX_LON_INCL, MAX_LON_RADIANS,
@@ -214,5 +218,29 @@ mod tests {
         let component = poly.to_component_2d().unwrap();
         assert!(component.contains(2.0, 2.0));
         assert!(!component.contains(5.0, 2.0));
+    }
+
+    #[test]
+    fn a_component_predicate_matches_the_component() {
+        use crate::geo::{create_component_predicate, encode_latitude, encode_longitude};
+
+        let shell_lats = vec![0.0, 0.0, 4.0, 4.0, 0.0];
+        let shell_lons = vec![0.0, 4.0, 4.0, 0.0, 0.0];
+        let component = Polygon::new(shell_lats, shell_lons, Vec::new())
+            .unwrap()
+            .to_component_2d()
+            .unwrap();
+        let predicate = create_component_predicate(component).unwrap();
+
+        let inside = (
+            encode_latitude(2.0).unwrap(),
+            encode_longitude(2.0).unwrap(),
+        );
+        let outside = (
+            encode_latitude(6.0).unwrap(),
+            encode_longitude(6.0).unwrap(),
+        );
+        assert!(predicate.test(inside.0, inside.1));
+        assert!(!predicate.test(outside.0, outside.1));
     }
 }

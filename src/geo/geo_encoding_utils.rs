@@ -13,6 +13,7 @@ use crate::index::Relation;
 use crate::util::numeric::sortable_bytes_to_int;
 use crate::util::sloppy_math::haversin_sort_key;
 
+use super::component_2d::Component2D;
 use super::geo_utils::{check_latitude, check_longitude, distance_query_sort_key, relate};
 use super::rectangle::Rectangle;
 
@@ -177,10 +178,14 @@ impl Grid {
             // Wrap around the dateline.
             lon2 = lon2.wrapping_add(1_i32 << (32 - self.lon_shift));
         }
-        if lon2 - self.lon_base >= self.max_lon_delta {
+        let lon_offset = lon2.wrapping_sub(self.lon_base);
+        if lon_offset >= self.max_lon_delta {
             return None;
         }
-        let index = (lat2 - self.lat_base) * self.max_lon_delta + (lon2 - self.lon_base);
+        // Java's `int` arithmetic wraps, so the index is computed the same way.
+        let index = (lat2 - self.lat_base)
+            .wrapping_mul(self.max_lon_delta)
+            .wrapping_add(lon_offset);
         Relation::from_ordinal(self.relations[index as usize])
     }
 }
@@ -255,6 +260,48 @@ pub fn create_distance_predicate(
         lon,
         distance_key,
     })
+}
+
+/// Computes whether points lie within a geometry, Lucene's
+/// `GeoEncodingUtils.Component2DPredicate`.
+pub struct Component2DPredicate {
+    grid: Grid,
+    tree: Box<dyn Component2D>,
+}
+
+impl Component2DPredicate {
+    /// Whether the encoded point is inside the geometry, Lucene's
+    /// `Component2DPredicate.test`.
+    ///
+    /// The arguments are encoded values from [`encode_latitude`] and
+    /// [`encode_longitude`].
+    pub fn test(&self, lat: i32, lon: i32) -> bool {
+        match self.grid.relation(lat, lon) {
+            Some(Relation::CellCrossesQuery) => self
+                .tree
+                .contains(decode_longitude(lon), decode_latitude(lat)),
+            Some(Relation::CellInsideQuery) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Creates a predicate that checks whether points lie within the geometry,
+/// Lucene's `GeoEncodingUtils.createComponentPredicate`.
+///
+/// # Errors
+///
+/// Returns [`crate::error::Error::IllegalArgument`] when the geometry's bounding box
+/// cannot be quantized.
+pub fn create_component_predicate(tree: Box<dyn Component2D>) -> Result<Component2DPredicate> {
+    let grid = create_sub_boxes(
+        tree.min_y(),
+        tree.max_y(),
+        tree.min_x(),
+        tree.max_x(),
+        |box_| Ok(tree.relate(box_.min_lon, box_.max_lon, box_.min_lat, box_.max_lat)),
+    )?;
+    Ok(Component2DPredicate { grid, tree })
 }
 
 /// Splits a shape's bounding box into a grid, recording each cell's relation to

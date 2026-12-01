@@ -69,6 +69,14 @@ public final class Shapes {
         return Polygon2D.create(latLonPolygon(rest));
       case "xyPoly":
         return Polygon2D.create(xyPolygon(rest));
+      case "circle": {
+        double[] v = doubles(rest);
+        return Circle2D.create(new Circle(v[0], v[1], v[2]));
+      }
+      case "xyCircle": {
+        float[] v = floats(rest);
+        return Circle2D.create(new XYCircle(v[0], v[1], v[2]));
+      }
       default:
         throw new IllegalArgumentException("unknown shape kind: " + kind);
     }

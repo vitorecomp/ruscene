@@ -155,6 +155,12 @@ public class Oracle {
       }
       case "c2dBounds":
         return bounds(org.apache.lucene.geo.Shapes.build(p[1]));
+      case "c2dPredTest": {
+        org.apache.lucene.geo.GeoEncodingUtils.Component2DPredicate predicate =
+            org.apache.lucene.geo.GeoEncodingUtils.createComponentPredicate(
+                org.apache.lucene.geo.Shapes.build(p[1]));
+        return b(predicate.test(n(p, 2), n(p, 3)));
+      }
       case "c2dContains":
         return b(org.apache.lucene.geo.Shapes.build(p[1]).contains(d(p, 2), d(p, 3)));
       case "c2dRelate":

@@ -9,11 +9,12 @@ use std::io::{self, Read, Write};
 use ruscene::error::Result;
 use ruscene::geo::component_tree;
 use ruscene::geo::{
-    Component2D, Geometry, Line, MAX_LON_ENCODED, MIN_LON_ENCODED, Point, Polygon, Rectangle,
-    WithinRelation, XYLine, XYPoint, XYPolygon, XYRectangle, create_distance_predicate,
-    decode_latitude, decode_longitude, distance_query_sort_key, encode_latitude,
-    encode_latitude_ceil, encode_longitude, encode_longitude_ceil, line_crosses_line,
-    line_crosses_line_with_boundary, line_overlap_line, relate,
+    Circle, Component2D, Geometry, Line, MAX_LON_ENCODED, MIN_LON_ENCODED, Point, Polygon,
+    Rectangle, WithinRelation, XYCircle, XYLine, XYPoint, XYPolygon, XYRectangle,
+    create_component_predicate, create_distance_predicate, decode_latitude, decode_longitude,
+    distance_query_sort_key, encode_latitude, encode_latitude_ceil, encode_longitude,
+    encode_longitude_ceil, line_crosses_line, line_crosses_line_with_boundary, line_overlap_line,
+    relate,
 };
 use ruscene::index::Relation;
 use ruscene::util::sloppy_math::{
@@ -334,6 +335,10 @@ fn script() -> Vec<Vec<String>> {
         "xyPoly:0,0,0,4,4,4,4,0,0,0".to_string(),
         "tree:rect:0,1,0,1;rect:2,3,2,3".to_string(),
         "tree:point:-89,0;rect:0,1,0,1;poly:0,0,0,4,4,4,4,0,0,0".to_string(),
+        "circle:0,0,100000".to_string(),
+        "circle:45,45,500000".to_string(),
+        "circle:0,179,200000".to_string(),
+        "xyCircle:0,0,1".to_string(),
     ];
     // `within_*` needs a single component, so dateline and tree shapes are left
     // out: both sides reject them.
@@ -347,6 +352,9 @@ fn script() -> Vec<Vec<String>> {
         "poly:0,0,0,4,4,4,4,0,0,0".to_string(),
         "poly:0,0,0,4,4,4,4,0,0,0|1,1,1,3,3,3,3,1,1,1".to_string(),
         "xyPoly:0,0,0,4,4,4,4,0,0,0".to_string(),
+        "circle:0,0,100000".to_string(),
+        "circle:0,179,200000".to_string(),
+        "xyCircle:0,0,1".to_string(),
     ];
 
     // Query boxes: some that sit inside, outside and across the shapes, then
@@ -510,6 +518,30 @@ fn script() -> Vec<Vec<String>> {
         }
     }
 
+    // The component predicate reads encoded points directly.
+    let mut encoded_points: Vec<(i32, i32)> = Vec::new();
+    for lat in [-90.0, -45.0, 0.0, 45.0, 89.999999, 90.0] {
+        for lon in [-180.0, -90.0, 0.0, 90.0, 179.999999, 179.4, -179.4] {
+            encoded_points.push((
+                encode_latitude(lat).unwrap(),
+                encode_longitude(lon).unwrap(),
+            ));
+        }
+    }
+    for _ in 0..40 {
+        let lat = rng.range(-90.0, 90.0);
+        let lon = rng.range(-180.0, 180.0);
+        encoded_points.push((
+            encode_latitude(lat).unwrap(),
+            encode_longitude(lon).unwrap(),
+        ));
+    }
+    for shape in &shapes {
+        for (lat, lon) in &encoded_points {
+            push!(["c2dPredTest", shape, &lat.to_string(), &lon.to_string()]);
+        }
+    }
+
     cases
 }
 
@@ -648,6 +680,14 @@ fn build_shape(spec: &str) -> Result<Box<dyn Component2D>> {
             let shell = parse_f32s(segments[0]);
             XYPolygon::new(evens(&shell), odds(&shell), holes)?.to_component_2d()
         }
+        "circle" => {
+            let v = parse_doubles(rest);
+            Circle::new(v[0], v[1], v[2])?.to_component_2d()
+        }
+        "xyCircle" => {
+            let v = parse_f32s(rest);
+            XYCircle::new(v[0], v[1], v[2])?.to_component_2d()
+        }
         _ => Err(ruscene::error::Error::illegal_argument(format!(
             "unknown shape kind: {kind}"
         ))),
@@ -783,6 +823,13 @@ fn run(parts: &[&str]) -> Result<String> {
                 Err(_) => "<error>".to_string(),
             }
         }
+        "c2dPredTest" => match build_shape(parts[1]) {
+            Ok(component) => match create_component_predicate(component) {
+                Ok(predicate) => b(predicate.test(arg_i(parts, 2), arg_i(parts, 3))),
+                Err(_) => "<error>".to_string(),
+            },
+            Err(_) => "<error>".to_string(),
+        },
         "c2dBounds" => with_shape(parts[1], |c| {
             format!(
                 "{},{},{},{}",
