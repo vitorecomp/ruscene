@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
 use crate::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
@@ -1266,12 +1266,109 @@ impl Query for NumericRangeQuery {
     }
 }
 
+/// Finds the `k` nearest-neighbour documents to a query vector.
+///
+/// Lucene's `KnnFloatVectorQuery`, evaluated exhaustively: every live document
+/// with a vector for the field is scored by the field's similarity function and
+/// the best `k` documents are returned. This is the flat scan Lucene falls back
+/// to; a graph-backed path can replace it without changing the query type.
+///
+/// The field must be a dense vector field (see
+/// [`Field::vector`](crate::document::Field::vector)). A query vector whose
+/// length does not match the field's dimensions is an error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnnFloatVectorQuery {
+    field: String,
+    query_vector: Vec<f32>,
+    k: usize,
+}
+
+impl KnnFloatVectorQuery {
+    /// Creates a query for the `k` documents nearest `query_vector` in `field`.
+    pub fn new(field: impl Into<String>, query_vector: Vec<f32>, k: usize) -> Self {
+        KnnFloatVectorQuery {
+            field: field.into(),
+            query_vector,
+            k,
+        }
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The query vector.
+    pub fn query_vector(&self) -> &[f32] {
+        &self.query_vector
+    }
+
+    /// The number of neighbours to return.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+}
+
+impl Query for KnnFloatVectorQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        if self.k == 0 {
+            return Ok(Vec::new());
+        }
+        let reader = searcher.reader();
+        let Some(info) = reader.field_info(&self.field) else {
+            return Ok(Vec::new());
+        };
+        let Some(similarity) = info.vector_similarity() else {
+            return Ok(Vec::new());
+        };
+        let Some(dims) = info.vector_dimensions() else {
+            return Ok(Vec::new());
+        };
+        if self.query_vector.len() != dims {
+            return Err(Error::illegal_argument(format!(
+                "query vector has {} dimensions but field \"{}\" has {dims}",
+                self.query_vector.len(),
+                self.field
+            )));
+        }
+        let Some(values) = reader.vector_values(&self.field) else {
+            return Ok(Vec::new());
+        };
+
+        let mut scored: Vec<(i32, f32)> = values
+            .into_iter()
+            .enumerate()
+            .filter_map(|(doc, vector)| {
+                let vector = vector?;
+                Some((doc as i32, similarity.compare(&vector, &self.query_vector)))
+            })
+            .collect();
+
+        // Best score first, ties broken by ascending document id, then keep the
+        // top `k` — the set the searcher ranks in score order.
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(self.k);
+        scored.sort_unstable_by_key(|&(doc, _)| doc);
+        Ok(scored)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "KnnFloatVectorQuery [field={}, k={}, dims={}]",
+            self.field,
+            self.k,
+            self.query_vector.len()
+        )
+    }
+}
+
 /// Matches no documents.
 ///
 /// Useful as the analyzed form of an empty query, and as a placeholder in
 /// boolean rewrites.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MatchNoDocsQuery;
+
 impl Query for MatchNoDocsQuery {
     fn matches(&self, _searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
         Ok(Vec::new())

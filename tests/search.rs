@@ -1,13 +1,13 @@
 //! End-to-end search tests: index documents, then rank them with queries.
 
 use ruscene::document::{Document, Field};
-use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
+use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DisjunctionMaxQuery,
-    FieldExistsQuery, FuzzyQuery, IndexSearcher, IntervalQuery, Intervals, LongRange,
-    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery, SpanOrQuery,
-    SpanTermQuery, TermInSetQuery, TermQuery, TermRangeQuery, TopScoreCollector,
+    FieldExistsQuery, FuzzyQuery, IndexSearcher, IntervalQuery, Intervals, KnnFloatVectorQuery,
+    LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur,
+    PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanTermQuery, TermInSetQuery, TermQuery, TermRangeQuery, TopScoreCollector,
     TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
@@ -1695,4 +1695,99 @@ fn search_sorted_after_pages_points_field() {
 
     // Paging agrees with the full sorted order.
     assert_eq!([first.doc_ids(), second.doc_ids()].concat(), all.doc_ids());
+}
+
+#[test]
+fn knn_float_vector_query_returns_the_nearest_documents() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let corpus = [[1.0f32, 0.0], [0.0, 1.0], [2.0, 0.0], [0.0, 3.0]];
+    for vector in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::vector(
+            "v",
+            &vector,
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Euclidean distance to [1, 0]: doc 0 is exact, then docs 2, 1 and 3 by
+    // increasing distance.
+    let top = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![1.0, 0.0], 2), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![0, 2]);
+    assert!(top.score_docs[0].score > top.score_docs[1].score);
+
+    // A larger k returns the whole set in score order.
+    let all = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![1.0, 0.0], 4), 10)
+        .unwrap();
+    assert_eq!(all.doc_ids(), vec![0, 2, 1, 3]);
+
+    // k = 0 matches nothing.
+    assert_eq!(
+        searcher
+            .search(&KnnFloatVectorQuery::new("v", vec![1.0, 0.0], 0), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+
+    // A field with no vectors matches nothing.
+    assert_eq!(
+        searcher
+            .search(&KnnFloatVectorQuery::new("body", vec![1.0, 0.0], 3), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+}
+
+#[test]
+fn knn_float_vector_query_uses_the_field_similarity() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for vector in [[1.0f32, 0.0], [0.5, 0.0], [3.0, 0.0]] {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &vector,
+            VectorSimilarityFunction::DotProduct,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Dot product with [1, 0] is the first component: 3.0, 1.0, 0.5.
+    let top = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![1.0, 0.0], 3), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![2, 0, 1]);
+}
+
+#[test]
+fn knn_float_vector_query_rejects_wrong_dimensions() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let mut document = Document::new();
+    document.add(Field::vector(
+        "v",
+        &[1.0, 2.0],
+        VectorSimilarityFunction::Euclidean,
+    ));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let query = KnnFloatVectorQuery::new("v", vec![1.0, 2.0, 3.0], 1);
+    assert!(searcher.search(&query, 10).is_err());
 }
