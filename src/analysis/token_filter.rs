@@ -2602,6 +2602,66 @@ impl TokenFilter for RemoveDuplicatesTokenFilter {
     }
 }
 
+/// Emits each token's type as an extra token at the same position, Lucene's
+/// `TypeAsSynonymFilter`.
+///
+/// For every token whose type is not in `ignore`, a synonym token is produced
+/// immediately before it, sharing its position and offsets but carrying
+/// [`prefix`](Self::prefix) followed by the type as its term. The original
+/// token follows unchanged.
+///
+/// Lucene also propagates a flags attribute (masked by `synFlagsMask`); this
+/// port has no flags attribute on [`Token`], so that option has no effect.
+#[derive(Clone, Debug, Default)]
+pub struct TypeAsSynonymFilter {
+    prefix: String,
+    ignore: BTreeSet<String>,
+}
+
+impl TypeAsSynonymFilter {
+    /// Creates a filter with no prefix that emits every type.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Prepends `prefix` to each emitted synonym.
+    pub fn with_prefix(prefix: impl Into<String>) -> Self {
+        TypeAsSynonymFilter {
+            prefix: prefix.into(),
+            ignore: BTreeSet::new(),
+        }
+    }
+
+    /// Sets the types that are left alone (no synonym is emitted).
+    pub fn ignore<I, S>(mut self, types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ignore = types.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+impl TokenFilter for TypeAsSynonymFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if !self.ignore.contains(&token.token_type) {
+                let mut synonym = token.clone();
+                synonym.term = format!("{}{}", self.prefix, token.token_type);
+                out.push(synonym);
+            }
+            out.push(token);
+        }
+        out
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3438,5 +3498,32 @@ mod tests {
         ]);
         let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["a", "b", "b", "c"]);
+    }
+
+    #[test]
+    fn type_as_synonym_filter_emits_the_type_at_the_same_position() {
+        let mut number = token("3", 0);
+        number.token_type = "num".to_string();
+        number.end_offset = 2;
+        let out = TypeAsSynonymFilter::new().filter(vec![number, token("word", 1)]);
+        let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["num", "3", "word", "word"]);
+        // The synonym shares the original token's position and offsets, and
+        // precedes it.
+        assert_eq!(out[0].position, 0);
+        assert_eq!(out[1].position, 0);
+        assert_eq!(out[0].end_offset, 2);
+        assert_eq!(out[0].token_type, "num");
+    }
+
+    #[test]
+    fn type_as_synonym_filter_supports_prefix_and_ignore() {
+        let mut number = token("3", 0);
+        number.token_type = "num".to_string();
+        let filter = TypeAsSynonymFilter::with_prefix("$").ignore(["word"]);
+        let out = filter.filter(vec![number, token("word", 1)]);
+        let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
+        // The ignored "word" type emits no synonym; "num" does.
+        assert_eq!(terms, ["$num", "3", "word"]);
     }
 }

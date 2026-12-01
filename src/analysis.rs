@@ -34,7 +34,8 @@ pub use token_filter::{
     ScandinavianNormalizationFilter, SetKeywordMarkerFilter, ShingleFilter, SnowballFilter,
     StemmerOverrideFilter, StemmerOverrideFilterBuilder, StemmerOverrideMap, StopFilter,
     SynonymFilter, TokenFilter, TokenOffsetPayloadTokenFilter, TrimFilter, TruncateTokenFilter,
-    TypeAsPayloadTokenFilter, TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
+    TypeAsPayloadTokenFilter, TypeAsSynonymFilter, TypeTokenFilter, UniqueTokenFilter,
+    UpperCaseFilter,
 };
 pub use token_filter::{
     decode_float_payload, decode_int_payload, encode_float_payload, encode_int_payload,
