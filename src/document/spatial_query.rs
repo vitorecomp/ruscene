@@ -60,7 +60,7 @@ pub(crate) enum Coord {
 
 impl Coord {
     /// Decodes one encoded x coordinate to its double value.
-    fn x(self, encoded: i32) -> f64 {
+    pub(crate) fn x(self, encoded: i32) -> f64 {
         match self {
             Coord::LatLon => decode_longitude(encoded),
             Coord::Xy => f64::from(xy_encoding_utils::decode(encoded)),
@@ -68,7 +68,7 @@ impl Coord {
     }
 
     /// Decodes one encoded y coordinate to its double value.
-    fn y(self, encoded: i32) -> f64 {
+    pub(crate) fn y(self, encoded: i32) -> f64 {
         match self {
             Coord::LatLon => decode_latitude(encoded),
             Coord::Xy => f64::from(xy_encoding_utils::decode(encoded)),
@@ -76,7 +76,7 @@ impl Coord {
     }
 
     /// Encodes a component-space x back into this system's integer.
-    fn encode_x(self, value: f64) -> Result<i32> {
+    pub(crate) fn encode_x(self, value: f64) -> Result<i32> {
         match self {
             Coord::LatLon => encode_longitude(value),
             Coord::Xy => xy_encoding_utils::encode(value as f32),
@@ -84,7 +84,7 @@ impl Coord {
     }
 
     /// Encodes a component-space y back into this system's integer.
-    fn encode_y(self, value: f64) -> Result<i32> {
+    pub(crate) fn encode_y(self, value: f64) -> Result<i32> {
         match self {
             Coord::LatLon => encode_latitude(value),
             Coord::Xy => xy_encoding_utils::encode(value as f32),
