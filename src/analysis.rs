@@ -23,9 +23,10 @@ pub use token_filter::{
     ASCIIFoldingFilter, ApostropheFilter, CJKWidthFilter, ClassicFilter, CommonGramsFilter,
     DecimalDigitFilter, EdgeNGramTokenFilter, ElisionFilter, FingerprintFilter,
     HyphenatedWordsFilter, KeepWordFilter, KeywordRepeatFilter, LengthFilter,
-    LimitTokenCountFilter, LowerCaseFilter, NGramTokenFilter, PatternReplaceFilter,
-    PorterStemFilter, ReverseStringFilter, ShingleFilter, StopFilter, SynonymFilter, TokenFilter,
-    TrimFilter, TruncateTokenFilter, TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
+    LimitTokenCountFilter, LowerCaseFilter, NGramTokenFilter, PatternKeywordMarkerFilter,
+    PatternReplaceFilter, PorterStemFilter, ReverseStringFilter, SetKeywordMarkerFilter,
+    ShingleFilter, StopFilter, SynonymFilter, TokenFilter, TrimFilter, TruncateTokenFilter,
+    TypeTokenFilter, UniqueTokenFilter, UpperCaseFilter,
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,

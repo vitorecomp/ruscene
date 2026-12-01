@@ -32,11 +32,19 @@ pub struct Token {
     /// The token's category, e.g. `"word"` or `"num"` (Lucene's
     /// `TypeAttribute`, defaulting to `"word"`).
     pub token_type: String,
+    /// Whether the token is protected from stemming (Lucene's
+    /// [`KeywordAttribute`](https://lucene.apache.org/core/10_0_0/core/org/apache/lucene/analysis/tokenattributes/KeywordAttribute.html)).
+    ///
+    /// Keyword marker filters set it, and stemmers such as
+    /// [`PorterStemFilter`](super::token_filter::PorterStemFilter) skip tokens
+    /// that carry it.
+    pub keyword: bool,
 }
 
 impl Default for Token {
     /// A token with no text or position, `position_length` of `1`, no payload,
-    /// and the `"word"` type — the attribute defaults Lucene starts from.
+    /// the `"word"` type, and no keyword attribute — the attribute defaults
+    /// Lucene starts from.
     fn default() -> Self {
         Token {
             term: String::new(),
@@ -46,6 +54,7 @@ impl Default for Token {
             position_length: 1,
             payload: None,
             token_type: "word".to_string(),
+            keyword: false,
         }
     }
 }
@@ -83,6 +92,18 @@ impl Token {
     pub fn with_token_type(mut self, token_type: impl Into<String>) -> Self {
         self.token_type = token_type.into();
         self
+    }
+
+    /// Marks or clears the keyword attribute, protecting the token from
+    /// stemming.
+    pub fn with_keyword(mut self, keyword: bool) -> Self {
+        self.keyword = keyword;
+        self
+    }
+
+    /// Whether the token is protected from stemming.
+    pub fn is_keyword(&self) -> bool {
+        self.keyword
     }
 }
 

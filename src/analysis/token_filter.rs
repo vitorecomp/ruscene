@@ -101,7 +101,8 @@ impl TokenFilter for StopFilter {
 
 /// Stems every token's term with the Porter algorithm.
 ///
-/// Lucene's `PorterStemFilter`; expects lowercased English tokens.
+/// Lucene's `PorterStemFilter`; expects lowercased English tokens. Tokens
+/// marked as [keywords](Token::keyword) by a marker filter are left unchanged.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PorterStemFilter;
 
@@ -115,7 +116,9 @@ impl PorterStemFilter {
 impl TokenFilter for PorterStemFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         for token in &mut tokens {
-            token.term = super::porter_stemmer::stem(&token.term);
+            if !token.keyword {
+                token.term = super::porter_stemmer::stem(&token.term);
+            }
         }
         tokens
     }
@@ -1341,9 +1344,11 @@ impl TokenFilter for UniqueTokenFilter {
     }
 }
 
-/// Emits each token twice: once unchanged and once typed `keyword`.
+/// Emits each token twice: once as a keyword and once plain.
 ///
-/// Lucene's `KeywordRepeatFilter`. Pairing it with a stemming filter and
+/// Lucene's `KeywordRepeatFilter`. The first copy carries the
+/// [keyword](Token::keyword) attribute, so a following stemmer leaves it
+/// unchanged while it stems the second copy. Pairing it with
 /// [`UniqueTokenFilter::on_same_position`] indexes both the original and the
 /// stemmed form at the same position.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1361,15 +1366,98 @@ impl TokenFilter for KeywordRepeatFilter {
         let mut repeated = Vec::with_capacity(tokens.len() * 2);
         for token in tokens {
             let mut keyword = token.clone();
-            keyword.token_type = "keyword".to_string();
-            repeated.push(token);
+            keyword.keyword = true;
+            // Lucene emits the keyword copy first, then the plain copy.
             repeated.push(keyword);
+            repeated.push(token);
         }
         repeated
     }
 
     fn clone_box(&self) -> Box<dyn TokenFilter> {
         Box::new(*self)
+    }
+}
+
+/// Marks tokens whose term is in a set as keywords.
+///
+/// Lucene's `SetKeywordMarkerFilter`: the marked tokens carry the
+/// [keyword](Token::keyword) attribute, so a later [`PorterStemFilter`] leaves
+/// them unchanged. Useful for protecting proper nouns and product names from
+/// stemming.
+#[derive(Clone, Debug)]
+pub struct SetKeywordMarkerFilter {
+    words: BTreeSet<String>,
+}
+
+impl SetKeywordMarkerFilter {
+    /// Creates a marker that protects `words` from stemming.
+    pub fn new<I, S>(words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        SetKeywordMarkerFilter {
+            words: words.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The protected terms, in sorted order.
+    pub fn words(&self) -> Vec<&str> {
+        self.words.iter().map(String::as_str).collect()
+    }
+
+    /// Whether `term` is protected.
+    pub fn contains(&self, term: &str) -> bool {
+        self.words.contains(term)
+    }
+}
+
+impl TokenFilter for SetKeywordMarkerFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if self.words.contains(&token.term) {
+                token.keyword = true;
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Marks tokens whose term matches a pattern as keywords.
+///
+/// Lucene's `PatternKeywordMarkerFilter`; the pattern must match the whole
+/// term, as Lucene's `Regex` anchoring requires.
+#[derive(Clone, Debug)]
+pub struct PatternKeywordMarkerFilter {
+    pattern: Regex,
+}
+
+impl PatternKeywordMarkerFilter {
+    /// Creates a marker that protects terms matching `pattern`.
+    pub fn new(pattern: impl Into<String>) -> Result<Self> {
+        Ok(PatternKeywordMarkerFilter {
+            pattern: Regex::new(&pattern.into())?,
+        })
+    }
+}
+
+impl TokenFilter for PatternKeywordMarkerFilter {
+    fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
+        for token in &mut tokens {
+            if self.pattern.is_match(&token.term) {
+                token.keyword = true;
+            }
+        }
+        tokens
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
     }
 }
 
@@ -1822,16 +1910,55 @@ mod tests {
     }
 
     #[test]
-    fn keyword_repeat_filter_emits_original_and_keyword() {
+    fn keyword_repeat_filter_emits_keyword_then_plain() {
         let tokens = KeywordRepeatFilter::new().filter(vec![token("running", 0), token("fast", 1)]);
         assert_eq!(tokens.len(), 4);
         let terms: Vec<&str> = tokens.iter().map(|token| token.term.as_str()).collect();
         assert_eq!(terms, ["running", "running", "fast", "fast"]);
-        // The first copy of each pair keeps the source type, the second is
-        // typed `keyword`, both at the same position.
-        assert_ne!(tokens[0].token_type, "keyword");
-        assert_eq!(tokens[1].token_type, "keyword");
+        // The first copy of each pair is a keyword, the second is plain, both at
+        // the same position.
+        assert!(tokens[0].keyword);
+        assert!(!tokens[1].keyword);
+        assert!(tokens[2].keyword);
+        assert!(!tokens[3].keyword);
         assert_eq!(tokens[0].position, tokens[1].position);
+    }
+
+    #[test]
+    fn keyword_marker_protects_terms_from_stemming() {
+        let marked = SetKeywordMarkerFilter::new(["running"])
+            .filter(vec![token("running", 0), token("dogs", 1)]);
+        assert!(marked[0].keyword);
+        assert!(!marked[1].keyword);
+
+        let stemmed = PorterStemFilter::new().filter(marked);
+        // The protected term is left alone; "dogs" is stemmed.
+        assert_eq!(stemmed[0].term, "running");
+        assert_eq!(stemmed[1].term, "dog");
+    }
+
+    #[test]
+    fn pattern_keyword_marker_marks_matching_terms() {
+        let filter = PatternKeywordMarkerFilter::new("[A-Z]+").unwrap();
+        let marked = filter.filter(vec![token("NASA", 0), token("nasa", 1)]);
+        assert!(marked[0].keyword);
+        assert!(!marked[1].keyword);
+    }
+
+    #[test]
+    fn keyword_repeat_then_stem_keeps_both_forms() {
+        // The documented pattern: repeat, then stem, then deduplicate. The
+        // keyword copy survives unstemmed and the plain copy is stemmed.
+        let repeated = KeywordRepeatFilter::new().filter(vec![token("running", 0)]);
+        let stemmed = PorterStemFilter::new().filter(repeated);
+        let terms: Vec<&str> = stemmed.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["running", "run"]);
+
+        let unique = UniqueTokenFilter::new()
+            .on_same_position(true)
+            .filter(stemmed);
+        let terms: Vec<&str> = unique.iter().map(|token| token.term.as_str()).collect();
+        assert_eq!(terms, ["running", "run"]);
     }
 
     #[test]
