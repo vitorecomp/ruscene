@@ -86,7 +86,6 @@ pub use rslp::{
     PortugueseStemFilter, PortugueseStemmer,
 };
 pub use serbian::SerbianNormalizationFilter;
-pub use snowball_gen::hungarian::HungarianStemmer;
 pub use standard_analyzer::StandardAnalyzer;
 pub use stemmers::{
     ArabicStemFilter, ArabicStemmer, BengaliStemFilter, BengaliStemmer, HindiStemFilter,

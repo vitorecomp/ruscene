@@ -1,8 +1,22 @@
 //! The Snowball Hungarian stemmer, Lucene's
 //! `org.tartarus.snowball.ext.HungarianStemmer`.
 //!
-//! Generated from `hungarian.sbl` by Snowball 3.0.0. The `Among` tables are
-//! transcribed verbatim; the rule methods keep the generated control flow.
+//! Generated from Lucene's `HungarianStemmer.java` (itself generated from
+//! Snowball 3.0.0), in `analysis::snowball_gen::hungarian`. The `Among`
+//! tables are transcribed verbatim; the rule methods keep the generated
+//! control flow.
+#![allow(
+    clippy::needless_return,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::collapsible_match,
+    clippy::single_match,
+    clippy::match_same_arms,
+    clippy::too_many_lines,
+    unused_assignments,
+    unused_mut,
+    unused_labels
+)]
 
 use super::{Among, Program};
 
@@ -237,39 +251,54 @@ impl HungarianStemmer {
     }
 
     /// Stems the current word, as `SnowballStemmer.stem`.
-    ///
-    /// Every rule is tried from the end of the word, so the generated
-    /// `cursor = limit - v_N` save/restore around each call is a plain reset to
-    /// `limit`.
     pub fn stem(&mut self) -> bool {
-        let v_1 = self.program.cursor();
+        #[allow(unused_mut)]
+        let mut v_1: isize = self.program.cursor();
         self.r_mark_regions();
         self.program.set_cursor(v_1);
         self.program.set_limit_backward(self.program.cursor());
         self.program.set_cursor(self.program.limit());
+        #[allow(unused_mut)]
+        let mut v_2: isize = self.program.limit() - self.program.cursor();
         self.r_instrum();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_2);
+        #[allow(unused_mut)]
+        let mut v_3: isize = self.program.limit() - self.program.cursor();
         self.r_case();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_3);
+        #[allow(unused_mut)]
+        let mut v_4: isize = self.program.limit() - self.program.cursor();
         self.r_case_special();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_4);
+        #[allow(unused_mut)]
+        let mut v_5: isize = self.program.limit() - self.program.cursor();
         self.r_case_other();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_5);
+        #[allow(unused_mut)]
+        let mut v_6: isize = self.program.limit() - self.program.cursor();
         self.r_factive();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_6);
+        #[allow(unused_mut)]
+        let mut v_7: isize = self.program.limit() - self.program.cursor();
         self.r_owned();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_7);
+        #[allow(unused_mut)]
+        let mut v_8: isize = self.program.limit() - self.program.cursor();
         self.r_sing_owner();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_8);
+        #[allow(unused_mut)]
+        let mut v_9: isize = self.program.limit() - self.program.cursor();
         self.r_plur_owner();
-        self.program.set_cursor(self.program.limit());
+        self.program.set_cursor(self.program.limit() - v_9);
+        #[allow(unused_mut)]
+        let mut v_10: isize = self.program.limit() - self.program.cursor();
         self.r_plural();
+        self.program.set_cursor(self.program.limit() - v_10);
         self.program.set_cursor(self.program.limit_backward());
-        true
+        return true;
     }
 
-    /// Loads `term`, stems it, and returns the stem, as
-    /// `SnowballFilter` does.
+    /// Loads `term`, stems it, and returns the stem, as `SnowballFilter` does.
     pub fn stem_str(term: &str) -> String {
         let mut stemmer = Self::new();
         stemmer.set_current(term);
@@ -277,93 +306,9 @@ impl HungarianStemmer {
         stemmer.get_current()
     }
 
-    /// Lucene's `r_mark_regions`.
-    fn r_mark_regions(&mut self) -> bool {
-        self.i_p1 = self.program.limit();
-        let v_1 = self.program.cursor();
-        if self.program.in_grouping(G_V, 97, 369) {
-            let v_2 = self.program.cursor();
-            if self.program.go_in_grouping(G_V, 97, 369) {
-                self.program.inc_cursor();
-                self.i_p1 = self.program.cursor();
-            }
-            self.program.set_cursor(v_2);
-        } else {
-            self.program.set_cursor(v_1);
-            if !self.program.go_out_grouping(G_V, 97, 369) {
-                return false;
-            }
-            self.program.inc_cursor();
-            self.i_p1 = self.program.cursor();
-        }
-        true
-    }
-
     /// Lucene's `r_R1`.
-    fn r_r1(&self) -> bool {
-        self.i_p1 <= self.program.cursor()
-    }
-
-    /// Lucene's `r_v_ending`.
-    fn r_v_ending(&mut self) -> bool {
-        self.program.set_ket();
-        let among_var = self.program.find_among_b(A_0);
-        if among_var == 0 {
-            return false;
-        }
-        self.program.set_bra();
-        if !self.r_r1() {
-            return false;
-        }
-        match among_var {
-            1 => self.program.slice_from("a"),
-            2 => self.program.slice_from("e"),
-            _ => {}
-        }
-        true
-    }
-
-    /// Lucene's `r_double`.
-    fn r_double(&mut self) -> bool {
-        let v_1 = self.program.limit() - self.program.cursor();
-        if self.program.find_among_b(A_1) == 0 {
-            return false;
-        }
-        self.program.set_cursor(self.program.limit() - v_1);
-        true
-    }
-
-    /// Lucene's `r_undouble`.
-    fn r_undouble(&mut self) -> bool {
-        if self.program.cursor() <= self.program.limit_backward() {
-            return false;
-        }
-        self.program.dec_cursor();
-        self.program.set_ket();
-        if self.program.cursor() <= self.program.limit_backward() {
-            return false;
-        }
-        self.program.dec_cursor();
-        self.program.set_bra();
-        self.program.slice_del();
-        true
-    }
-
-    /// Lucene's `r_instrum`.
-    fn r_instrum(&mut self) -> bool {
-        self.program.set_ket();
-        if self.program.find_among_b(A_2) == 0 {
-            return false;
-        }
-        self.program.set_bra();
-        if !self.r_r1() {
-            return false;
-        }
-        if !self.r_double() {
-            return false;
-        }
-        self.program.slice_del();
-        self.r_undouble()
+    fn r_r1(&mut self) -> bool {
+        return self.i_p1 <= self.program.cursor();
     }
 
     /// Lucene's `r_case`.
@@ -377,32 +322,15 @@ impl HungarianStemmer {
             return false;
         }
         self.program.slice_del();
-        self.r_v_ending()
-    }
-
-    /// Lucene's `r_case_special`.
-    fn r_case_special(&mut self) -> bool {
-        self.program.set_ket();
-        let among_var = self.program.find_among_b(A_4);
-        if among_var == 0 {
-            return false;
-        }
-        self.program.set_bra();
-        if !self.r_r1() {
-            return false;
-        }
-        match among_var {
-            1 => self.program.slice_from("e"),
-            2 => self.program.slice_from("a"),
-            _ => {}
-        }
-        true
+        return self.r_v_ending();
     }
 
     /// Lucene's `r_case_other`.
     fn r_case_other(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
         self.program.set_ket();
-        let among_var = self.program.find_among_b(A_5);
+        among_var = self.program.find_among_b(A_5);
         if among_var == 0 {
             return false;
         }
@@ -411,12 +339,54 @@ impl HungarianStemmer {
             return false;
         }
         match among_var {
-            1 => self.program.slice_del(),
-            2 => self.program.slice_from("a"),
-            3 => self.program.slice_from("e"),
+            1 => {
+                self.program.slice_del();
+            }
+            2 => {
+                self.program.slice_from("a");
+            }
+            3 => {
+                self.program.slice_from("e");
+            }
             _ => {}
         }
-        true
+        return true;
+    }
+
+    /// Lucene's `r_case_special`.
+    fn r_case_special(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
+        self.program.set_ket();
+        among_var = self.program.find_among_b(A_4);
+        if among_var == 0 {
+            return false;
+        }
+        self.program.set_bra();
+        if !self.r_r1() {
+            return false;
+        }
+        match among_var {
+            1 => {
+                self.program.slice_from("e");
+            }
+            2 => {
+                self.program.slice_from("a");
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    /// Lucene's `r_double`.
+    fn r_double(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut v_1: isize = self.program.limit() - self.program.cursor();
+        if self.program.find_among_b(A_1) == 0 {
+            return false;
+        }
+        self.program.set_cursor(self.program.limit() - v_1);
+        return true;
     }
 
     /// Lucene's `r_factive`.
@@ -433,33 +403,64 @@ impl HungarianStemmer {
             return false;
         }
         self.program.slice_del();
-        self.r_undouble()
+        return self.r_undouble();
     }
 
-    /// Lucene's `r_plural`.
-    fn r_plural(&mut self) -> bool {
+    /// Lucene's `r_instrum`.
+    fn r_instrum(&mut self) -> bool {
         self.program.set_ket();
-        let among_var = self.program.find_among_b(A_7);
-        if among_var == 0 {
+        if self.program.find_among_b(A_2) == 0 {
             return false;
         }
         self.program.set_bra();
         if !self.r_r1() {
             return false;
         }
-        match among_var {
-            1 => self.program.slice_from("a"),
-            2 => self.program.slice_from("e"),
-            3 => self.program.slice_del(),
-            _ => {}
+        if !self.r_double() {
+            return false;
         }
-        true
+        self.program.slice_del();
+        return self.r_undouble();
+    }
+
+    /// Lucene's `r_mark_regions`.
+    fn r_mark_regions(&mut self) -> bool {
+        self.i_p1 = self.program.limit();
+        'lab0: {
+            #[allow(unused_mut)]
+            let mut v_1: isize = self.program.cursor();
+            'lab1: {
+                if !(self.program.in_grouping(G_V, 97, 369)) {
+                    break 'lab1;
+                }
+                #[allow(unused_mut)]
+                let mut v_2: isize = self.program.cursor();
+                'lab2: {
+                    if !self.program.go_in_grouping(G_V, 97, 369) {
+                        break 'lab2;
+                    }
+                    self.program.inc_cursor();
+                    self.i_p1 = self.program.cursor();
+                }
+                self.program.set_cursor(v_2);
+                break 'lab0;
+            }
+            self.program.set_cursor(v_1);
+            if !self.program.go_out_grouping(G_V, 97, 369) {
+                return false;
+            }
+            self.program.inc_cursor();
+            self.i_p1 = self.program.cursor();
+        }
+        return true;
     }
 
     /// Lucene's `r_owned`.
     fn r_owned(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
         self.program.set_ket();
-        let among_var = self.program.find_among_b(A_8);
+        among_var = self.program.find_among_b(A_8);
         if among_var == 0 {
             return false;
         }
@@ -468,38 +469,26 @@ impl HungarianStemmer {
             return false;
         }
         match among_var {
-            1 => self.program.slice_del(),
-            2 => self.program.slice_from("e"),
-            3 => self.program.slice_from("a"),
+            1 => {
+                self.program.slice_del();
+            }
+            2 => {
+                self.program.slice_from("e");
+            }
+            3 => {
+                self.program.slice_from("a");
+            }
             _ => {}
         }
-        true
-    }
-
-    /// Lucene's `r_sing_owner`.
-    fn r_sing_owner(&mut self) -> bool {
-        self.program.set_ket();
-        let among_var = self.program.find_among_b(A_9);
-        if among_var == 0 {
-            return false;
-        }
-        self.program.set_bra();
-        if !self.r_r1() {
-            return false;
-        }
-        match among_var {
-            1 => self.program.slice_del(),
-            2 => self.program.slice_from("a"),
-            3 => self.program.slice_from("e"),
-            _ => {}
-        }
-        true
+        return true;
     }
 
     /// Lucene's `r_plur_owner`.
     fn r_plur_owner(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
         self.program.set_ket();
-        let among_var = self.program.find_among_b(A_10);
+        among_var = self.program.find_among_b(A_10);
         if among_var == 0 {
             return false;
         }
@@ -508,12 +497,115 @@ impl HungarianStemmer {
             return false;
         }
         match among_var {
-            1 => self.program.slice_del(),
-            2 => self.program.slice_from("a"),
-            3 => self.program.slice_from("e"),
+            1 => {
+                self.program.slice_del();
+            }
+            2 => {
+                self.program.slice_from("a");
+            }
+            3 => {
+                self.program.slice_from("e");
+            }
             _ => {}
         }
-        true
+        return true;
+    }
+
+    /// Lucene's `r_plural`.
+    fn r_plural(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
+        self.program.set_ket();
+        among_var = self.program.find_among_b(A_7);
+        if among_var == 0 {
+            return false;
+        }
+        self.program.set_bra();
+        if !self.r_r1() {
+            return false;
+        }
+        match among_var {
+            1 => {
+                self.program.slice_from("a");
+            }
+            2 => {
+                self.program.slice_from("e");
+            }
+            3 => {
+                self.program.slice_del();
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    /// Lucene's `r_sing_owner`.
+    fn r_sing_owner(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
+        self.program.set_ket();
+        among_var = self.program.find_among_b(A_9);
+        if among_var == 0 {
+            return false;
+        }
+        self.program.set_bra();
+        if !self.r_r1() {
+            return false;
+        }
+        match among_var {
+            1 => {
+                self.program.slice_del();
+            }
+            2 => {
+                self.program.slice_from("a");
+            }
+            3 => {
+                self.program.slice_from("e");
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    /// Lucene's `r_undouble`.
+    fn r_undouble(&mut self) -> bool {
+        if self.program.cursor() <= self.program.limit_backward() {
+            return false;
+        }
+        self.program.dec_cursor();
+        self.program.set_ket();
+        if self.program.cursor() <= self.program.limit_backward() {
+            return false;
+        }
+        self.program.dec_cursor();
+        self.program.set_bra();
+        self.program.slice_del();
+        return true;
+    }
+
+    /// Lucene's `r_v_ending`.
+    fn r_v_ending(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut among_var: isize = 0;
+        self.program.set_ket();
+        among_var = self.program.find_among_b(A_0);
+        if among_var == 0 {
+            return false;
+        }
+        self.program.set_bra();
+        if !self.r_r1() {
+            return false;
+        }
+        match among_var {
+            1 => {
+                self.program.slice_from("a");
+            }
+            2 => {
+                self.program.slice_from("e");
+            }
+            _ => {}
+        }
+        return true;
     }
 }
 
