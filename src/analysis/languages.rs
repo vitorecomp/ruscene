@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use super::albanian::{AlbanianLightStemFilter, AlbanianNormalizationFilter, AlbanianNormalizer};
 use super::analyzer::Analyzer;
 use super::bulgarian::BulgarianStemFilter;
 use super::czech::CzechStemFilter;
@@ -51,6 +52,8 @@ const LATVIAN_STOPWORDS: &str = include_str!("stopwords/lv.txt");
 const INDONESIAN_STOPWORDS: &str = include_str!("stopwords/id.txt");
 /// The Bulgarian default stop word list.
 const BULGARIAN_STOPWORDS: &str = include_str!("stopwords/bg.txt");
+/// The Albanian default stop word list.
+const ALBANIAN_STOPWORDS: &str = include_str!("stopwords/sq.txt");
 
 /// Parses a stop word list, Lucene's `WordlistLoader.getWordSet`.
 ///
@@ -149,6 +152,19 @@ impl LanguageState {
         self.mark_exclusions(tokens)
     }
 
+    /// The common prefix for analyzers that fold between lowercasing and the
+    /// stop list (Albanian): tokenize, lowercase, apply `normalizer`, the stop
+    /// words, then mark any stem exclusions — Lucene places the exclusion
+    /// marker *after* the stop list here, so an excluded stop word is still
+    /// removed.
+    fn normalized_prelude<F: TokenFilter>(&self, text: &str, normalizer: &F) -> Vec<Token> {
+        let tokens = StandardAnalyzer::new().tokenize(text);
+        let tokens = LowerCaseFilter::new().filter(tokens);
+        let tokens = normalizer.filter(tokens);
+        let tokens = self.stop_filter(tokens);
+        self.mark_exclusions(tokens)
+    }
+
     /// Marks the stem exclusions as keywords, if any are configured.
     fn mark_exclusions(&self, tokens: Vec<Token>) -> Vec<Token> {
         if self.stem_exclusions.is_empty() {
@@ -216,6 +232,16 @@ pub fn indonesian_stopwords() -> Vec<String> {
 /// The default Bulgarian stop words.
 pub fn bulgarian_stopwords() -> Vec<String> {
     parse_wordlist(BULGARIAN_STOPWORDS)
+}
+
+/// The default Albanian stop words, folded the way the analyzer will see them
+/// (Lucene's `AlbanianAnalyzer.normalized`).
+pub fn albanian_stopwords() -> Vec<String> {
+    let normalizer = AlbanianNormalizer::new();
+    parse_wordlist(ALBANIAN_STOPWORDS)
+        .into_iter()
+        .map(|word| normalizer.normalize_str(&word))
+        .collect()
 }
 
 /// The Arabic analyzer, Lucene's `ArabicAnalyzer`.
@@ -899,6 +925,74 @@ impl Analyzer for BulgarianAnalyzer {
     }
 }
 
+/// The Albanian analyzer, Lucene's `AlbanianAnalyzer`.
+///
+/// A standard tokenizer, lowercasing, the [`AlbanianNormalizationFilter`]
+/// (which folds `ë`/`ç` and in-word apostrophes *before* the stop list, so the
+/// list matches both `është` and `eshte`), the default stop words, an optional
+/// stem exclusion marker and the light [`AlbanianLightStemFilter`]; there is no
+/// decimal-digit folding.
+#[derive(Clone, Debug)]
+pub struct AlbanianAnalyzer {
+    state: LanguageState,
+}
+
+impl Default for AlbanianAnalyzer {
+    fn default() -> Self {
+        AlbanianAnalyzer::new()
+    }
+}
+
+impl AlbanianAnalyzer {
+    /// Creates an analyzer using the default Albanian stop words.
+    pub fn new() -> Self {
+        AlbanianAnalyzer {
+            state: LanguageState::with_stopwords(albanian_stopwords()),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords`.
+    ///
+    /// Lucene expects the caller to pass an already folded set here; the default
+    /// [`albanian_stopwords`] is folded for you.
+    pub fn with_stopwords<I, S>(stopwords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        AlbanianAnalyzer {
+            state: LanguageState::with_stopwords(stopwords),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords` and sparing `exclusions` from
+    /// stemming.
+    pub fn with_stopwords_and_exclusions<I, S, J, T>(stopwords: I, exclusions: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        J: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        AlbanianAnalyzer {
+            state: LanguageState::with_stopwords_and_exclusions(stopwords, exclusions),
+        }
+    }
+}
+
+impl Analyzer for AlbanianAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let tokens = self
+            .state
+            .normalized_prelude(text, &AlbanianNormalizationFilter::new());
+        AlbanianLightStemFilter::new().filter(tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,5 +1191,27 @@ mod tests {
             ["градовете"],
         );
         assert_eq!(terms(&analyzer, "градовете морето"), ["градовете", "мор"]);
+    }
+
+    #[test]
+    fn albanian_analyzer_normalizes_stops_and_stems() {
+        assert!(albanian_stopwords().iter().any(|word| word == "dhe"));
+
+        let analyzer = AlbanianAnalyzer::new();
+        // The normalizer folds before the stop list, so the folded spelling is a
+        // stop word.
+        assert_eq!(terms(&analyzer, "eshte shkolle"), ["shkoll"]);
+        // A raw, unfolded spelling still matches after folding.
+        assert_eq!(terms(&analyzer, "\u{eb}sht\u{eb} shkolle"), ["shkoll"]);
+        // Words are folded and then stemmed.
+        assert_eq!(terms(&analyzer, "sht\u{eb}pin\u{eb}"), ["shtep"]);
+
+        // An excluded term is marked after the stop list, so a non-stop word
+        // survives whole.
+        let analyzer = AlbanianAnalyzer::with_stopwords_and_exclusions(
+            std::iter::empty::<String>(),
+            ["shkolle"],
+        );
+        assert_eq!(terms(&analyzer, "shkolle"), ["shkolle"]);
     }
 }

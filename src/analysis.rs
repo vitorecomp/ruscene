@@ -2,6 +2,7 @@
 //!
 //! Mirrors Lucene's `org.apache.lucene.analysis` package.
 
+pub mod albanian;
 pub mod analyzer;
 pub mod bulgarian;
 pub mod char_filter;
@@ -24,6 +25,9 @@ pub mod stemmers;
 pub mod token_filter;
 pub mod tokenizer;
 pub mod word_delimiter;
+pub use albanian::{
+    AlbanianLightStemFilter, AlbanianLightStemmer, AlbanianNormalizationFilter, AlbanianNormalizer,
+};
 pub use analyzer::{
     Analyzer, EnglishAnalyzer, FilteringAnalyzer, KeywordAnalyzer, LimitTokenCountAnalyzer,
     PerFieldAnalyzerWrapper, SimpleAnalyzer, StopAnalyzer, TokenizerAnalyzer, WhitespaceAnalyzer,
@@ -49,11 +53,12 @@ pub use hyphenation::{
 pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use indonesian::{IndonesianStemFilter, IndonesianStemmer};
 pub use languages::{
-    ArabicAnalyzer, BengaliAnalyzer, BulgarianAnalyzer, CzechAnalyzer, GalicianAnalyzer,
-    HindiAnalyzer, IndonesianAnalyzer, LatvianAnalyzer, PersianAnalyzer, PortugueseAnalyzer,
-    SoraniAnalyzer, arabic_stopwords, bengali_stopwords, bulgarian_stopwords, czech_stopwords,
-    galician_stopwords, hindi_stopwords, indonesian_stopwords, latvian_stopwords,
-    persian_stopwords, portuguese_stopwords, sorani_stopwords,
+    AlbanianAnalyzer, ArabicAnalyzer, BengaliAnalyzer, BulgarianAnalyzer, CzechAnalyzer,
+    GalicianAnalyzer, HindiAnalyzer, IndonesianAnalyzer, LatvianAnalyzer, PersianAnalyzer,
+    PortugueseAnalyzer, SoraniAnalyzer, albanian_stopwords, arabic_stopwords, bengali_stopwords,
+    bulgarian_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords,
+    indonesian_stopwords, latvian_stopwords, persian_stopwords, portuguese_stopwords,
+    sorani_stopwords,
 };
 pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
