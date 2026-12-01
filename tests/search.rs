@@ -1,5 +1,6 @@
 //! End-to-end search tests: index documents, then rank them with queries.
 
+use ruscene::analysis::StandardAnalyzer;
 use ruscene::document::{Document, Field};
 use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
@@ -8,13 +9,14 @@ use ruscene::search::{
     ByteVectorSimilarityQuery, CombinedFieldQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
     DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FieldMaskingSpanQuery,
     Float16VectorSimilarityQuery, FloatPointRangeQuery, FloatVectorSimilarityQuery, FuzzyQuery,
-    GroupingSearch, IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery,
-    KnnFloat16VectorQuery, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
-    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query,
-    QueryParser, QueryRescorer, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery,
-    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
-    SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery,
-    ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
+    GroupingSearch, Highlighter, IndexSearcher, IntervalQuery, Intervals, JoinScoreMode,
+    KnnByteVectorQuery, KnnFloat16VectorQuery, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery,
+    MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery,
+    PrefixQuery, Query, QueryParser, QueryRescorer, RegexpQuery, SimpleFragmenter,
+    SimpleHTMLFormatter, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery,
+    SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery,
+    TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery,
+    TopScoreCollector, TotalHitCountCollector, WildcardQuery, html_encode,
 };
 use ruscene::store::RamDirectory;
 
@@ -3373,4 +3375,21 @@ fn byte_and_float16_similarity_queries_scan_their_vectors() {
         )
         .unwrap();
     assert_eq!(half_hits.doc_ids(), vec![1]);
+}
+
+#[test]
+fn highlighter_pipeline_is_configurable() {
+    let highlighter = Highlighter::new(Box::new(StandardAnalyzer::new()))
+        .with_formatter(SimpleHTMLFormatter::new())
+        .with_fragmenter(SimpleFragmenter::with_size(16));
+    let query = TermQuery::new("body", "fox");
+    let text = "alpha beta gamma fox delta epsilon";
+
+    let snippets = highlighter.get_best_fragments("body", text, &query, 2);
+    assert_eq!(snippets.len(), 1);
+    assert!(snippets[0].contains("<B>fox</B>"), "{:?}", snippets);
+
+    // The Lucene default formatter tags are uppercase.
+    assert_eq!(SimpleHTMLFormatter::new().pre_tag(), "<B>");
+    assert_eq!(html_encode("a<b & c"), "a&lt;b &amp; c");
 }

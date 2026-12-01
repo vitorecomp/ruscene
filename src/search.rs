@@ -33,7 +33,11 @@ pub use explanation::Explanation;
 pub use facet::FacetCounts;
 pub use function_score::{FunctionScoreQuery, ScoreMode};
 pub use grouping::{GroupedTopDocs, GroupingSearch, TopGroups};
-pub use highlighter::Highlighter;
+pub use highlighter::{
+    DEFAULT_MAX_CHARS_TO_ANALYZE, DefaultEncoder, Encoder, Formatter, Fragmenter, Highlighter,
+    NullFragmenter, SimpleFragmenter, SimpleHTMLEncoder, SimpleHTMLFormatter, TextFragment,
+    html_encode,
+};
 pub use index_searcher::IndexSearcher;
 pub use intervals::{Interval, IntervalQuery, Intervals, IntervalsSource};
 pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJoinQuery};
