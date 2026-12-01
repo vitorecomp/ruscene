@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, doc_values, live_docs, norms,
-    points, postings, stored_fields, term_vectors, vector_values, write_compound_file,
-    write_footer, write_index_header,
+    points, postings, stored_fields, term_vectors, vector_index, vector_values,
+    write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -549,6 +549,31 @@ impl IndexWriter {
                 |out| out.write_bytes(&written.vem),
             )?;
             files.insert(vem_file);
+
+            // Build the HNSW graph for each vector field so nearest-neighbour
+            // queries can be answered approximately at search time.
+            let graphs: Vec<vector_index::FieldVectorGraph> = data
+                .vectors
+                .iter()
+                .map(|field| {
+                    vector_index::build_graph(
+                        field,
+                        vector_index::DEFAULT_MAX_CONNECTIONS,
+                        vector_index::DEFAULT_BEAM_WIDTH,
+                    )
+                })
+                .collect();
+            let graph_payload = vector_index::write_all(&graphs)?;
+            let vex_file = format!("{name}.vex");
+            write_index_file(
+                &*self.directory,
+                &vex_file,
+                vector_index::VECTOR_INDEX_CODEC,
+                vector_index::VECTOR_INDEX_VERSION,
+                &id,
+                |out| out.write_bytes(&graph_payload),
+            )?;
+            files.insert(vex_file);
         }
 
         let stored_file = format!("{name}.stf");

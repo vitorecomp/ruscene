@@ -18,12 +18,21 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::index::VectorSimilarityFunction;
 use crate::store::{ByteArrayDataInput, ByteArrayDataOutput, DataInput, DataOutput};
+use crate::util::hnsw::{HnswBuilder, HnswConfig};
+
+use super::vector_values::FieldVectors;
 
 /// Codec name recorded in the `.vex` header.
 pub const VECTOR_INDEX_CODEC: &str = "RusceneVectorIndex";
 
 /// Format version recorded in the `.vex` header.
 pub const VECTOR_INDEX_VERSION: i32 = 1;
+
+/// The default maximum number of neighbours per node (Lucene's `M`).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 16;
+
+/// The default construction beam width (Lucene's `efConstruction`).
+pub const DEFAULT_BEAM_WIDTH: usize = 100;
 
 /// One document's node in an HNSW graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +108,71 @@ pub fn write_all(fields: &[FieldVectorGraph]) -> Result<Vec<u8>> {
         }
     }
     Ok(out.into_bytes())
+}
+
+/// Builds an HNSW graph over one field's vectors.
+///
+/// The vectors are inserted in the order they appear in `field.vectors` (which
+/// is ascending document order), and each node's neighbour lists are mapped back
+/// to document ids, sorted, and de-duplicated. The graph is built with
+/// `max_connections` (`M`) neighbours per node and `beam_width`
+/// (`efConstruction`); pass [`DEFAULT_MAX_CONNECTIONS`] and
+/// [`DEFAULT_BEAM_WIDTH`] for Lucene's defaults.
+///
+/// The similarity function is turned into a distance (lower means closer) by
+/// negating its score, so the graph can be searched with the same metric the
+/// flat evaluation uses.
+pub fn build_graph(
+    field: &FieldVectors,
+    max_connections: usize,
+    beam_width: usize,
+) -> FieldVectorGraph {
+    let similarity = field.similarity;
+    let metric = move |a: &[f32], b: &[f32]| -similarity.compare(a, b);
+    let mut builder = HnswBuilder::new(HnswConfig::new(max_connections, beam_width), metric);
+
+    // The document id that owns each inserted ordinal.
+    let docs: Vec<i32> = field.vectors.iter().map(|(_, doc)| *doc).collect();
+    for (vector, _) in &field.vectors {
+        builder.insert(vector);
+    }
+    let graph = builder.build();
+
+    let nodes = graph
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(ordinal, node)| VectorIndexNode {
+            doc: docs[ordinal],
+            level: node.level,
+            neighbors: node
+                .neighbors
+                .iter()
+                .map(|list| {
+                    let mut mapped: Vec<i32> = list.iter().map(|&n| docs[n as usize]).collect();
+                    mapped.sort_unstable();
+                    mapped.dedup();
+                    mapped
+                })
+                .collect(),
+        })
+        .collect();
+
+    let entry_point = if graph.is_empty() {
+        -1
+    } else {
+        docs[graph.entry_point() as usize]
+    };
+
+    FieldVectorGraph {
+        field_number: field.field_number,
+        dims: field.dims,
+        similarity,
+        max_connections,
+        beam_width,
+        entry_point,
+        nodes,
+    }
 }
 
 /// Reads the graph metadata and structure built by [`write_all`].
@@ -322,6 +396,7 @@ impl VectorIndexReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codecs::vector_values::FieldVectors;
 
     fn sample() -> Vec<FieldVectorGraph> {
         vec![FieldVectorGraph {
@@ -443,5 +518,57 @@ mod tests {
     fn truncated_payloads_are_rejected() {
         let payload = write_all(&sample()).unwrap();
         assert!(VectorIndexReader::open(&payload[..payload.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn build_graph_links_every_document_and_round_trips() {
+        // Documents 3, 5 and 7 on a line; the node order follows doc order and
+        // the graph references document ids, not ordinals.
+        let field = FieldVectors {
+            field_number: 2,
+            dims: 2,
+            similarity: VectorSimilarityFunction::Euclidean,
+            vectors: vec![
+                (vec![0.0, 0.0], 3),
+                (vec![1.0, 0.0], 5),
+                (vec![3.0, 0.0], 7),
+            ],
+        };
+        let graph = build_graph(&field, 8, 32);
+        assert_eq!(graph.field_number, 2);
+        assert_eq!(graph.dims, 2);
+        assert_eq!(graph.entry_point, 3);
+        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(
+            graph.nodes.iter().map(|node| node.doc).collect::<Vec<_>>(),
+            vec![3, 5, 7]
+        );
+        for node in &graph.nodes {
+            assert_eq!(node.neighbors.len(), node.level + 1);
+            for list in &node.neighbors {
+                assert!(list.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(list.iter().all(|neighbor| neighbor != &node.doc));
+            }
+        }
+
+        // The payload survives a round-trip through the codec.
+        let payload = write_all(std::slice::from_ref(&graph)).unwrap();
+        let reader = VectorIndexReader::open(&payload).unwrap();
+        assert_eq!(reader.node_count(2), Some(3));
+        assert_eq!(reader.entry_point(2), Some(3));
+        assert_eq!(reader.docs(2), Some(vec![3, 5, 7]));
+    }
+
+    #[test]
+    fn build_graph_of_no_vectors_is_empty() {
+        let field = FieldVectors {
+            field_number: 0,
+            dims: 4,
+            similarity: VectorSimilarityFunction::Cosine,
+            vectors: Vec::new(),
+        };
+        let graph = build_graph(&field, 16, 100);
+        assert_eq!(graph.entry_point, -1);
+        assert!(graph.nodes.is_empty());
     }
 }

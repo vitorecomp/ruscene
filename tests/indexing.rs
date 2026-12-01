@@ -1,7 +1,9 @@
 //! End-to-end indexing tests: write documents with an `IndexWriter` and read
 //! them back with an `IndexReader`.
 
-use ruscene::codecs::{FOOTER_LENGTH, VectorValuesReader, read_footer, read_index_header};
+use ruscene::codecs::{
+    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, read_footer, read_index_header,
+};
 use ruscene::document::{Document, Field};
 use ruscene::index::{
     IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorSimilarityFunction,
@@ -1246,4 +1248,68 @@ fn vector_values_survive_a_merge() {
     assert_eq!(values[1], Some(vec![2.0, 3.0]));
     assert_eq!(values[2], Some(vec![3.0, 4.0]));
     assert_eq!(values[3], Some(vec![4.0, 5.0]));
+}
+
+#[test]
+fn hnsw_graph_is_written_and_survives_a_merge() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc 1 has no vector, so the graph only covers docs 0 and 2.
+    let mut first = Document::new();
+    first.add(Field::vector(
+        "v",
+        &[1.0, 0.0, 0.0],
+        VectorSimilarityFunction::Cosine,
+    ));
+    writer.add_document(first).unwrap();
+    let mut second = Document::new();
+    second.add(Field::stored("title", "no vector"));
+    writer.add_document(second).unwrap();
+    let mut third = Document::new();
+    third.add(Field::vector(
+        "v",
+        &[0.0, 1.0, 0.0],
+        VectorSimilarityFunction::Cosine,
+    ));
+    writer.add_document(third).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let files = directory.list_all().unwrap();
+    let vex_file = files
+        .iter()
+        .find(|name| name.ends_with(".vex"))
+        .expect("a .vex file was written")
+        .clone();
+    let payload = read_codec_payload(&directory, &vex_file);
+    let graph = VectorIndexReader::open(&payload).unwrap();
+
+    let field_number = graph.field_numbers()[0];
+    assert_eq!(graph.dims(field_number), Some(3));
+    assert_eq!(
+        graph.similarity(field_number),
+        Some(VectorSimilarityFunction::Cosine)
+    );
+    assert_eq!(graph.docs(field_number), Some(vec![0, 2]));
+    let entry = graph.entry_point(field_number).unwrap();
+    assert!(entry == 0 || entry == 2);
+    for doc in [0, 2] {
+        assert!(graph.level(field_number, doc).is_some());
+    }
+
+    // A forced merge rebuilds the graph over the merged vectors.
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+    let files = directory.list_all().unwrap();
+    let vex_file = files
+        .iter()
+        .find(|name| name.ends_with(".vex"))
+        .expect("the merged segment has a .vex file")
+        .clone();
+    let payload = read_codec_payload(&directory, &vex_file);
+    let graph = VectorIndexReader::open(&payload).unwrap();
+    let field_number = graph.field_numbers()[0];
+    assert_eq!(graph.node_count(field_number), Some(2));
+    assert_eq!(graph.docs(field_number), Some(vec![0, 2]));
 }
