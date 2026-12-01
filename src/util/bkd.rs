@@ -16,6 +16,7 @@
 //! the tree's comparisons and queries assume.
 
 use crate::error::{Error, Result};
+use crate::index::Relation;
 
 /// Maximum number of dimensions a BKD tree supports.
 ///
@@ -308,6 +309,27 @@ fn byte_sub(max: &[u8], min: &[u8]) -> Vec<u8> {
     out
 }
 
+/// How a visitor reports the relation between a tree cell and the query region.
+///
+/// Mirrors Lucene's `PointValues.IntersectVisitor`, whose `compare` returns a
+/// `PointValues.Relation`. The traversal prunes a cell reported
+/// [`Relation::CellOutsideQuery`], accepts every document in one reported
+/// [`Relation::CellInsideQuery`] without inspecting individual points, and
+/// descends into one reported [`Relation::CellCrossesQuery`].
+pub trait IntersectVisitor {
+    /// The relation between the cell spanning the inclusive box `[min, max]`
+    /// and the query region.
+    fn compare(&mut self, min: &[u8], max: &[u8]) -> Relation;
+
+    /// Called once per point of a cell that lies wholly inside the query, in
+    /// place of [`IntersectVisitor::visit_point`].
+    fn visit_doc(&mut self, _doc: i32) {}
+
+    /// Called for each point of a cell that crosses the query, with the point's
+    /// document and packed value.
+    fn visit_point(&mut self, doc: i32, packed_value: &[u8]);
+}
+
 /// A serialized BKD tree that answers point and range queries.
 pub struct BKDReader {
     data: Vec<u8>,
@@ -380,6 +402,25 @@ impl BKDReader {
         let min = vec![0u8; bpp];
         let max = vec![0xFFu8; bpp];
         self.intersect(&min, &max, visitor);
+    }
+
+    /// Walks the tree, letting `visitor` prune, accept and descend,
+    /// Lucene's `BKDReader.intersect(IntersectVisitor)`.
+    ///
+    /// Unlike [`intersect`](BKDReader::intersect), which takes the box to look
+    /// for, this lets the visitor decide how each cell relates to an arbitrary
+    /// query — the shape queries need a cell that their region contains, or that
+    /// contains their region, handled differently from one it cuts through.
+    ///
+    /// The root cell is taken to span the whole byte space rather than the
+    /// tree's tightest bounding box, which only makes the visitor descend where
+    /// Lucene would accept a whole cell; a point that would be accepted is
+    /// accepted either way.
+    pub fn intersect_visitor(&self, visitor: &mut impl IntersectVisitor) {
+        let bpp = self.config.bytes_per_point();
+        let mut min = vec![0u8; bpp];
+        let mut max = vec![0xFFu8; bpp];
+        self.visit_with_cells(self.root, 0, &mut min, &mut max, visitor);
     }
 
     /// Recursive descent; returns `false` to stop.
@@ -457,6 +498,134 @@ impl BKDReader {
             v >= &min[range.clone()] && v <= &max[range]
         })
     }
+
+    /// Recursive descent for [`intersect_visitor`](BKDReader::intersect_visitor),
+    /// narrowing `min`/`max` to the current cell as it goes.
+    fn visit_with_cells(
+        &self,
+        offset: usize,
+        depth: usize,
+        min: &mut [u8],
+        max: &mut [u8],
+        visitor: &mut impl IntersectVisitor,
+    ) {
+        if depth > MAX_DEPTH || offset >= self.data.len() {
+            return;
+        }
+        match visitor.compare(min, max) {
+            Relation::CellOutsideQuery => return,
+            Relation::CellInsideQuery => {
+                self.visit_cell_docs(offset, depth, visitor);
+                return;
+            }
+            Relation::CellCrossesQuery => {}
+        }
+
+        let bpd = self.config.bytes_per_dim;
+        if self.data[offset] == 0 {
+            if offset + 18 + bpd > self.data.len() {
+                return;
+            }
+            let dim = self.data[offset + 1] as usize;
+            if dim >= self.config.num_dims {
+                return;
+            }
+            let left = u64::from_le_bytes(self.data[offset + 2..offset + 10].try_into().unwrap());
+            let right = u64::from_le_bytes(self.data[offset + 10..offset + 18].try_into().unwrap());
+            // Children are always written after their parent, and the left child
+            // before the right; a child that does not advance is a cycle.
+            if left as usize <= offset || right <= left {
+                return;
+            }
+            let split = &self.data[offset + 18..offset + 18 + bpd];
+            let range = dim * bpd..(dim + 1) * bpd;
+
+            // The left child holds the values `<= split`, the right the ones
+            // strictly greater.
+            let saved = max[range.clone()].to_vec();
+            max[range.clone()].copy_from_slice(split);
+            self.visit_with_cells(left as usize, depth + 1, min, max, visitor);
+            max[range.clone()].copy_from_slice(&saved);
+
+            let saved = min[range.clone()].to_vec();
+            min[range.clone()].copy_from_slice(split);
+            increment(&mut min[range.clone()]);
+            self.visit_with_cells(right as usize, depth + 1, min, max, visitor);
+            min[range].copy_from_slice(&saved);
+        } else {
+            if offset + 5 > self.data.len() {
+                return;
+            }
+            let count =
+                u32::from_le_bytes(self.data[offset + 1..offset + 5].try_into().unwrap()) as usize;
+            let bpp = self.config.bytes_per_point();
+            let mut pos = offset + 5;
+            let tree_end = self.data.len();
+            for _ in 0..count {
+                if pos + bpp + 4 > tree_end {
+                    return;
+                }
+                let value = &self.data[pos..pos + bpp];
+                pos += bpp;
+                let doc = i32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                // A point in a leaf lies inside the leaf's cell by construction.
+                visitor.visit_point(doc, value);
+            }
+        }
+    }
+
+    /// Reports every document under a cell the visitor accepted as a whole.
+    fn visit_cell_docs(&self, offset: usize, depth: usize, visitor: &mut impl IntersectVisitor) {
+        if depth > MAX_DEPTH || offset >= self.data.len() {
+            return;
+        }
+        if self.data[offset] == 0 {
+            if offset + 18 + self.config.bytes_per_dim > self.data.len() {
+                return;
+            }
+            let left = u64::from_le_bytes(self.data[offset + 2..offset + 10].try_into().unwrap());
+            let right = u64::from_le_bytes(self.data[offset + 10..offset + 18].try_into().unwrap());
+            if left as usize <= offset || right <= left {
+                return;
+            }
+            self.visit_cell_docs(left as usize, depth + 1, visitor);
+            self.visit_cell_docs(right as usize, depth + 1, visitor);
+        } else {
+            if offset + 5 > self.data.len() {
+                return;
+            }
+            let count =
+                u32::from_le_bytes(self.data[offset + 1..offset + 5].try_into().unwrap()) as usize;
+            let bpp = self.config.bytes_per_point();
+            let mut pos = offset + 5 + bpp;
+            let tree_end = self.data.len();
+            for _ in 0..count {
+                if pos + 4 > tree_end {
+                    return;
+                }
+                let doc = i32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap());
+                pos += bpp + 4;
+                visitor.visit_doc(doc);
+            }
+        }
+    }
+}
+
+/// Adds one to a big-endian byte string in place.
+///
+/// The split value a tree stores is always smaller than the largest value it
+/// holds, so the increment never runs off the end; a saturating fallback keeps
+/// a crafted tree from wrapping the cell around.
+fn increment(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut().rev() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            return;
+        }
+    }
+    bytes.fill(0xFF);
 }
 
 #[cfg(test)]
@@ -534,6 +703,129 @@ mod tests {
         for &v in values.iter().take(50) {
             assert_eq!(collect(&reader, &values, v, v), brute(&values, v, v));
         }
+    }
+
+    /// A box query over the visitor API, mirroring Lucene's `PointRangeQuery`.
+    struct BoxVisitor<'a> {
+        min: &'a [u8],
+        max: &'a [u8],
+        bytes_per_dim: usize,
+        docs: Vec<i32>,
+    }
+
+    impl IntersectVisitor for BoxVisitor<'_> {
+        fn compare(&mut self, min: &[u8], max: &[u8]) -> Relation {
+            let bpd = self.bytes_per_dim;
+            let dims = self.min.len() / bpd;
+            let mut outside = false;
+            let mut inside = true;
+            for dim in 0..dims {
+                let range = dim * bpd..(dim + 1) * bpd;
+                if max[range.clone()] < self.min[range.clone()]
+                    || min[range.clone()] > self.max[range.clone()]
+                {
+                    outside = true;
+                } else if min[range.clone()] < self.min[range.clone()]
+                    || max[range.clone()] > self.max[range.clone()]
+                {
+                    inside = false;
+                }
+            }
+            if outside {
+                Relation::CellOutsideQuery
+            } else if inside {
+                Relation::CellInsideQuery
+            } else {
+                Relation::CellCrossesQuery
+            }
+        }
+
+        fn visit_doc(&mut self, doc: i32) {
+            self.docs.push(doc);
+        }
+
+        fn visit_point(&mut self, doc: i32, packed_value: &[u8]) {
+            let bpd = self.bytes_per_dim;
+            let dims = self.min.len() / bpd;
+            let contained = (0..dims).all(|dim| {
+                let range = dim * bpd..(dim + 1) * bpd;
+                packed_value[range.clone()] >= self.min[range.clone()]
+                    && packed_value[range.clone()] <= self.max[range.clone()]
+            });
+            if contained {
+                self.docs.push(doc);
+            }
+        }
+    }
+
+    #[test]
+    fn the_visitor_walk_matches_the_box_walk() {
+        let mut seed = 0x9E37_79B9u64;
+        let values: Vec<i32> = (0..1000)
+            .map(|_| (lcg(&mut seed) as i32).wrapping_sub(1 << 30))
+            .collect();
+        let reader = tree_from(&values, 16);
+
+        for _ in 0..200 {
+            let a = (lcg(&mut seed) as i32).wrapping_sub(1 << 30);
+            let b = (lcg(&mut seed) as i32).wrapping_sub(1 << 30);
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let min = int_to_sortable_bytes(lo);
+            let max = int_to_sortable_bytes(hi);
+            let mut visitor = BoxVisitor {
+                min: &min,
+                max: &max,
+                bytes_per_dim: 4,
+                docs: Vec::new(),
+            };
+            reader.intersect_visitor(&mut visitor);
+            visitor.docs.sort_unstable();
+            assert_eq!(visitor.docs, brute(&values, lo, hi), "range [{lo},{hi}]");
+        }
+    }
+
+    #[test]
+    fn the_visitor_walk_handles_several_dimensions() {
+        // Two-dimensional points, so the walk has to narrow one dimension at a
+        // time.
+        let config = BKDConfig::new(2, 4).with_max_points_in_leaf(8);
+        let mut writer = BKDWriter::new(config).unwrap();
+        let mut points = Vec::new();
+        let mut seed = 0x00C0_FFEEu64;
+        for doc in 0..300 {
+            let x = (lcg(&mut seed) % 100) as i32;
+            let y = (lcg(&mut seed) % 100) as i32;
+            let mut packed = Vec::new();
+            packed.extend_from_slice(&int_to_sortable_bytes(x));
+            packed.extend_from_slice(&int_to_sortable_bytes(y));
+            writer.add(&packed, doc).unwrap();
+            points.push((x, y));
+        }
+        let reader = writer.build().unwrap();
+
+        let mut min = Vec::new();
+        min.extend_from_slice(&int_to_sortable_bytes(20));
+        min.extend_from_slice(&int_to_sortable_bytes(30));
+        let mut max = Vec::new();
+        max.extend_from_slice(&int_to_sortable_bytes(70));
+        max.extend_from_slice(&int_to_sortable_bytes(60));
+
+        let mut visitor = BoxVisitor {
+            min: &min,
+            max: &max,
+            bytes_per_dim: 4,
+            docs: Vec::new(),
+        };
+        reader.intersect_visitor(&mut visitor);
+        visitor.docs.sort_unstable();
+
+        let expected: Vec<i32> = points
+            .iter()
+            .enumerate()
+            .filter(|(_, (x, y))| (20..=70).contains(x) && (30..=60).contains(y))
+            .map(|(doc, _)| doc as i32)
+            .collect();
+        assert_eq!(visitor.docs, expected);
     }
 
     #[test]
