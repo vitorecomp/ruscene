@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use super::analyzer::Analyzer;
 use super::czech::CzechStemFilter;
 use super::indic::IndicNormalizationFilter;
+use super::indonesian::IndonesianStemFilter;
 use super::latvian::LatvianStemFilter;
 use super::light_stemmers::PortugueseLightStemFilter;
 use super::normalization::{
@@ -45,6 +46,8 @@ const PORTUGUESE_STOPWORDS: &str = include_str!("stopwords/pt.txt");
 const CZECH_STOPWORDS: &str = include_str!("stopwords/cz.txt");
 /// The Latvian default stop word list.
 const LATVIAN_STOPWORDS: &str = include_str!("stopwords/lv.txt");
+/// The Indonesian default stop word list.
+const INDONESIAN_STOPWORDS: &str = include_str!("stopwords/id.txt");
 
 /// Parses a stop word list, Lucene's `WordlistLoader.getWordSet`.
 ///
@@ -200,6 +203,11 @@ pub fn czech_stopwords() -> Vec<String> {
 /// The default Latvian stop words.
 pub fn latvian_stopwords() -> Vec<String> {
     parse_wordlist(LATVIAN_STOPWORDS)
+}
+
+/// The default Indonesian stop words.
+pub fn indonesian_stopwords() -> Vec<String> {
+    parse_wordlist(INDONESIAN_STOPWORDS)
 }
 
 /// The Arabic analyzer, Lucene's `ArabicAnalyzer`.
@@ -759,6 +767,68 @@ impl Analyzer for LatvianAnalyzer {
     }
 }
 
+/// The Indonesian analyzer, Lucene's `IndonesianAnalyzer`.
+///
+/// A standard tokenizer, lowercasing, the default stop words, an optional stem
+/// exclusion marker and the full (derivational) [`IndonesianStemFilter`]; there
+/// is no decimal-digit folding.
+#[derive(Clone, Debug)]
+pub struct IndonesianAnalyzer {
+    state: LanguageState,
+}
+
+impl Default for IndonesianAnalyzer {
+    fn default() -> Self {
+        IndonesianAnalyzer::new()
+    }
+}
+
+impl IndonesianAnalyzer {
+    /// Creates an analyzer using the default Indonesian stop words.
+    pub fn new() -> Self {
+        IndonesianAnalyzer {
+            state: LanguageState::new(INDONESIAN_STOPWORDS),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords`.
+    pub fn with_stopwords<I, S>(stopwords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        IndonesianAnalyzer {
+            state: LanguageState::with_stopwords(stopwords),
+        }
+    }
+
+    /// Creates an analyzer removing `stopwords` and sparing `exclusions` from
+    /// stemming.
+    pub fn with_stopwords_and_exclusions<I, S, J, T>(stopwords: I, exclusions: J) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        J: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        IndonesianAnalyzer {
+            state: LanguageState::with_stopwords_and_exclusions(stopwords, exclusions),
+        }
+    }
+}
+
+impl Analyzer for IndonesianAnalyzer {
+    fn analyze(&self, _field: &str, text: &str) -> Vec<Token> {
+        let tokens = self.state.plain_prelude(text);
+        let tokens = self.state.stop_filter(tokens);
+        IndonesianStemFilter::new().filter(tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn Analyzer> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +993,22 @@ mod tests {
         let analyzer =
             LatvianAnalyzer::with_stopwords_and_exclusions(std::iter::empty::<String>(), ["tēvi"]);
         assert_eq!(terms(&analyzer, "tēvi lapa"), ["tēvi", "lap"]);
+    }
+
+    #[test]
+    fn indonesian_analyzer_stops_and_stems() {
+        assert!(indonesian_stopwords().iter().any(|word| word == "dan"));
+
+        let analyzer = IndonesianAnalyzer::new();
+        assert_eq!(terms(&analyzer, "berlari buku"), ["lari", "buku"]);
+        // `dan` is a default stop word.
+        assert_eq!(terms(&analyzer, "dan buku"), ["buku"]);
+
+        // An excluded term is marked before the stemmer, so it survives whole.
+        let analyzer = IndonesianAnalyzer::with_stopwords_and_exclusions(
+            std::iter::empty::<String>(),
+            ["berlari"],
+        );
+        assert_eq!(terms(&analyzer, "berlari buku"), ["berlari", "buku"]);
     }
 }

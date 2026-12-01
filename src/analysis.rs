@@ -9,6 +9,7 @@ pub mod compound;
 pub mod czech;
 pub mod hyphenation;
 pub mod indic;
+pub mod indonesian;
 pub mod languages;
 pub mod latvian;
 pub mod light_stemmers;
@@ -44,11 +45,13 @@ pub use hyphenation::{
     PatternParser, TernaryTree,
 };
 pub use indic::{IndicNormalizationFilter, IndicNormalizer};
+pub use indonesian::{IndonesianStemFilter, IndonesianStemmer};
 pub use languages::{
     ArabicAnalyzer, BengaliAnalyzer, CzechAnalyzer, GalicianAnalyzer, HindiAnalyzer,
-    LatvianAnalyzer, PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer, arabic_stopwords,
-    bengali_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords, latvian_stopwords,
-    persian_stopwords, portuguese_stopwords, sorani_stopwords,
+    IndonesianAnalyzer, LatvianAnalyzer, PersianAnalyzer, PortugueseAnalyzer, SoraniAnalyzer,
+    arabic_stopwords, bengali_stopwords, czech_stopwords, galician_stopwords, hindi_stopwords,
+    indonesian_stopwords, latvian_stopwords, persian_stopwords, portuguese_stopwords,
+    sorani_stopwords,
 };
 pub use latvian::{LatvianStemFilter, LatvianStemmer};
 pub use light_stemmers::{
