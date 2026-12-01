@@ -7,8 +7,9 @@ use super::DataInput;
 /// A seekable stream over a [`File`](super::Directory) entry.
 ///
 /// Adds positioning and slicing on top of [`DataInput`], mirroring Lucene's
-/// `IndexInput`.
-pub trait IndexInput: DataInput {
+/// `IndexInput`. Like Lucene's, it is usable from several threads, which is what
+/// lets an [`IndexReader`](crate::index::IndexReader) be shared.
+pub trait IndexInput: DataInput + Send + Sync {
     /// Duplicates this input with an independent file pointer.
     fn clone_box(&self) -> Box<dyn IndexInput>;
 
