@@ -1,6 +1,9 @@
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 
+import org.apache.commons.codec.language.Caverphone2;
+import org.apache.commons.codec.language.ColognePhonetic;
+import org.apache.commons.codec.language.Nysiis;
 import org.apache.commons.codec.language.RefinedSoundex;
 import org.apache.commons.codec.language.Soundex;
 
@@ -23,7 +26,12 @@ public class Oracle {
       String[] parts = line.split("\t", -1);
       String encoder = parts[0];
       String word = parts.length > 1 ? parts[1] : "";
-      String code = encode(encoder, word);
+      String code;
+      try {
+        code = encode(encoder, word);
+      } catch (RuntimeException e) {
+        code = "<error>";
+      }
       out.append(encoder).append('\t').append(word).append(" => ").append(code).append('\n');
     }
     System.out.print(out);
@@ -40,6 +48,14 @@ public class Oracle {
         return Soundex.US_ENGLISH_GENEALOGY.encode(word);
       case "RefinedSoundex":
         return new RefinedSoundex().encode(word);
+      case "Caverphone2":
+        return new Caverphone2().encode(word);
+      case "ColognePhonetic":
+        return new ColognePhonetic().encode(word);
+      case "Nysiis":
+        return new Nysiis().encode(word);
+      case "NysiisLoose":
+        return new Nysiis(false).encode(word);
       default:
         return "?";
     }

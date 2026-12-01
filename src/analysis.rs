@@ -93,7 +93,10 @@ pub use normalization::{
     SoraniNormalizationFilter, SoraniNormalizer,
 };
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
-pub use phonetic::{Encoder, PhoneticFilter, RefinedSoundex, Soundex, encoder_by_name};
+pub use phonetic::{
+    Caverphone2, ColognePhonetic, Encoder, Nysiis, PhoneticFilter, RefinedSoundex, Soundex,
+    encoder_by_name,
+};
 pub use porter_stemmer::stem;
 pub use rslp::{
     GalicianStemFilter, GalicianStemmer, PortugueseMinimalStemFilter, PortugueseMinimalStemmer,

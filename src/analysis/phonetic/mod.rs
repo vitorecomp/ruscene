@@ -10,10 +10,16 @@
 //! [`encoder_by_name`] resolves the short names Lucene's
 //! `PhoneticFilterFactory` accepts.
 
+pub mod caverphone2;
+pub mod cologne_phonetic;
+pub mod nysiis;
 pub mod refined_soundex;
 pub mod soundex;
 pub mod soundex_utils;
 
+pub use caverphone2::Caverphone2;
+pub use cologne_phonetic::ColognePhonetic;
+pub use nysiis::Nysiis;
 pub use refined_soundex::RefinedSoundex;
 pub use soundex::Soundex;
 
@@ -60,8 +66,12 @@ pub fn encoder_by_name(name: &str) -> Result<Box<dyn Encoder>> {
     match name.to_ascii_uppercase().as_str() {
         "SOUNDEX" => Ok(Box::new(Soundex::us_english())),
         "REFINEDSOUNDEX" => Ok(Box::new(RefinedSoundex::us_english())),
+        "CAVERPHONE" => Ok(Box::new(Caverphone2::new())),
+        "COLOGNEPHONETIC" => Ok(Box::new(ColognePhonetic::new())),
+        "NYSIIS" => Ok(Box::new(Nysiis::new())),
         other => Err(Error::illegal_argument(format!(
-            "unknown phonetic encoder '{other}': expected Soundex or RefinedSoundex"
+            "unknown phonetic encoder '{other}': expected one of Soundex, \
+             RefinedSoundex, Caverphone, ColognePhonetic or Nysiis"
         ))),
     }
 }
@@ -165,6 +175,12 @@ mod tests {
         assert!(encoder_by_name("soundex").is_ok());
         assert!(encoder_by_name("RefinedSoundex").is_ok());
         assert!(encoder_by_name("refinedsoundex").is_ok());
+        assert!(encoder_by_name("Caverphone").is_ok());
+        assert!(encoder_by_name("caverphone").is_ok());
+        assert!(encoder_by_name("ColognePhonetic").is_ok());
+        assert!(encoder_by_name("colognephonetic").is_ok());
+        assert!(encoder_by_name("Nysiis").is_ok());
+        assert!(encoder_by_name("nysiis").is_ok());
         assert!(matches!(
             encoder_by_name("Nope").unwrap_err(),
             Error::IllegalArgument(_)
