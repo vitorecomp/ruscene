@@ -19,6 +19,7 @@ pub struct FieldType {
     store_payloads: bool,
     index_options: IndexOptions,
     doc_values_type: DocValuesType,
+    binary_doc_values: bool,
     point_num_dims: usize,
     point_bytes_per_dim: usize,
     point_float: bool,
@@ -46,6 +47,7 @@ impl FieldType {
             store_payloads: false,
             index_options: IndexOptions::None,
             doc_values_type: DocValuesType::None,
+            binary_doc_values: false,
             point_num_dims: 0,
             point_bytes_per_dim: 0,
             point_float: false,
@@ -336,6 +338,21 @@ impl FieldType {
     /// Sets the doc values encoding.
     pub const fn set_doc_values_type(mut self, doc_values_type: DocValuesType) -> Self {
         self.doc_values_type = doc_values_type;
+        self
+    }
+
+    /// Whether a binary doc value travels as the hex of its bytes.
+    ///
+    /// A [`Field`](super::Field) carries its value as a [`String`], so packed
+    /// bytes that need not be valid UTF-8 (a range's encoded bounds, say) are
+    /// written as lowercase hex and decoded when the column is built.
+    pub const fn binary_doc_values(&self) -> bool {
+        self.binary_doc_values
+    }
+
+    /// Sets whether a binary doc value travels as the hex of its bytes.
+    pub const fn set_binary_doc_values(mut self, binary_doc_values: bool) -> Self {
+        self.binary_doc_values = binary_doc_values;
         self
     }
 }
