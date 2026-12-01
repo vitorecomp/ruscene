@@ -3,12 +3,25 @@
 //! The [`Similarity`] trait is Lucene's scoring abstraction. It ships the
 //! models Lucene's `BM25Similarity`, `ClassicSimilarity`, `BooleanSimilarity`
 //! and the language models `LMDirichletSimilarity` / `LMJelinekMercerSimilarity`
-//! provide.
+//! provide, plus the divergence-from-randomness framework in [`dfr`].
 //!
 //! Lucene's `SimilarityBase.score(stats, freq, docLen)` receives a `BasicStats`
 //! object; here the same numbers travel in a [`TermStats`] value.
 
+pub mod dfr;
+
+pub use dfr::{
+    AfterEffect, AfterEffectB, AfterEffectL, BasicModel, BasicModelG, BasicModelIF, BasicModelIn,
+    BasicModelIne, DFRSimilarity, NoNormalization, Normalization, NormalizationH1, NormalizationH2,
+    NormalizationH3, NormalizationZ,
+};
+
 use std::fmt;
+
+/// Returns the base-two logarithm of `x`, Lucene's `SimilarityBase.log2`.
+pub fn log2(x: f64) -> f64 {
+    x.ln() / std::f64::consts::LN_2
+}
 
 /// The statistics a [`Similarity`] may use to score one term occurrence.
 ///
