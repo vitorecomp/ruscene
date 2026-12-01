@@ -9,5 +9,7 @@
 //! on.
 
 pub mod fst_util;
+pub mod suggest_stop_filter;
 
 pub use fst_util::{Path, intersect_prefix_paths};
+pub use suggest_stop_filter::SuggestStopFilter;

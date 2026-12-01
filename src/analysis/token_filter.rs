@@ -59,6 +59,16 @@ pub struct StopFilter {
     words: BTreeSet<String>,
 }
 
+/// The standard English stop word set, matching Lucene's `StopAnalyzer`.
+///
+/// Exposed so other filters — the suggesting `SuggestStopFilter`, for one — can
+/// share the same list instead of copying it.
+pub const ENGLISH_STOP_WORDS: [&str; 33] = [
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it",
+    "no", "not", "of", "on", "or", "such", "that", "the", "their", "then", "there", "these",
+    "they", "this", "to", "was", "will", "with",
+];
+
 impl StopFilter {
     /// Creates a filter removing every word in `words`.
     pub fn new<I, S>(words: I) -> Self
@@ -89,12 +99,7 @@ impl StopFilter {
 
     /// The standard English stop word set, matching Lucene's `StopAnalyzer`.
     pub fn english() -> Self {
-        const ENGLISH: [&str; 33] = [
-            "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into",
-            "is", "it", "no", "not", "of", "on", "or", "such", "that", "the", "their", "then",
-            "there", "these", "they", "this", "to", "was", "will", "with",
-        ];
-        StopFilter::new(ENGLISH)
+        StopFilter::new(ENGLISH_STOP_WORDS)
     }
 
     /// Whether `word` is a stop word.
