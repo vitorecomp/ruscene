@@ -10,11 +10,11 @@ use ruscene::error::Result;
 use ruscene::geo::component_tree;
 use ruscene::geo::{
     Circle, Component2D, Geometry, Line, MAX_LON_ENCODED, MIN_LON_ENCODED, Point, Polygon,
-    Rectangle, WithinRelation, XYCircle, XYLine, XYPoint, XYPolygon, XYRectangle,
+    Rectangle, WithinRelation, WktShape, XYCircle, XYLine, XYPoint, XYPolygon, XYRectangle,
     create_component_predicate, create_distance_predicate, decode_latitude, decode_longitude,
     distance_query_sort_key, encode_latitude, encode_latitude_ceil, encode_longitude,
     encode_longitude_ceil, line_crosses_line, line_crosses_line_with_boundary, line_overlap_line,
-    relate,
+    parse_wkt, relate,
 };
 use ruscene::index::Relation;
 use ruscene::util::sloppy_math::{
@@ -542,6 +542,45 @@ fn script() -> Vec<Vec<String>> {
         }
     }
 
+    // WKT parsing.
+    let wkts = [
+        "POINT (30 10)",
+        "POINT (30 10 5)",
+        "POINT EMPTY",
+        "POINT(30 10)",
+        "point (30 10)",
+        "multipoint (10 40, 40 30, 20 20, 30 10)",
+        "MULTIPOINT ((10 40), (40 30), (20 20), (30 10))",
+        "MULTIPOINT EMPTY",
+        "LINESTRING (30 10, 10 30, 40 40)",
+        "LINESTRING EMPTY",
+        "LINESTRING (30 10, 10 30)",
+        "MULTILINESTRING ((10 10, 20 20, 10 40), (40 40, 30 30, 40 20, 30 10))",
+        "MULTILINESTRING EMPTY",
+        "POLYGON ((30 10, 40 40, 20 40, 10 20, 30 10))",
+        "POLYGON ((35 10, 45 45, 15 40, 10 20, 35 10), (20 30, 35 35, 30 20, 20 30))",
+        "POLYGON EMPTY",
+        "MULTIPOLYGON (((30 20, 45 40, 10 40, 30 20)), ((15 5, 40 10, 10 20, 5 10, 15 5)))",
+        "MULTIPOLYGON EMPTY",
+        "BBOX (10 20 40 30)",
+        "BBOX (10, 20, 40, 30)",
+        "ENVELOPE (10, 20, 40, 30)",
+        "GEOMETRYCOLLECTION (POINT (40 10), LINESTRING (10 10, 20 20, 10 40), POLYGON ((40 40, 20 45, 45 30, 40 40)))",
+        "GEOMETRYCOLLECTION EMPTY",
+        "GEOMETRYCOLLECTION (POINT EMPTY)",
+        "POINT (30 10) # a trailing comment",
+        "LINESTRING (30 10, 10 30) # comment",
+        "POINT (30)",
+        "FOO (30 10)",
+        "POINT (30 10) EXTRA",
+        "LINESTRING (30 10, 10 30, 40)",
+        "POLYGON ((30 10, 40 40, 20 40, 10 20))",
+        "POINT (NaN 10)",
+    ];
+    for wkt in wkts {
+        push!(["wktParse", wkt]);
+    }
+
     cases
 }
 
@@ -703,6 +742,91 @@ fn with_shape(spec: &str, f: impl FnOnce(&dyn Component2D) -> String) -> String 
     }
 }
 
+/// Formats a double as its raw bits, matching the Java oracle.
+fn hex_f64(value: f64) -> String {
+    format!("{:x}", value.to_bits())
+}
+
+/// Formats a vector of doubles as comma-separated raw bits.
+fn bits(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(|value| hex_f64(*value))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Renders a polygon ring set, matching the Java `polygonDump`.
+fn polygon_dump(polygon: &Polygon) -> String {
+    let mut dump = format!(
+        "poly:{}|{}",
+        bits(&polygon.poly_lons()),
+        bits(&polygon.poly_lats())
+    );
+    if !polygon.holes().is_empty() {
+        dump.push('[');
+        for (index, hole) in polygon.holes().iter().enumerate() {
+            if index > 0 {
+                dump.push(';');
+            }
+            dump.push_str(&format!(
+                "{}|{}",
+                bits(&hole.poly_lons()),
+                bits(&hole.poly_lats())
+            ));
+        }
+        dump.push(']');
+    }
+    dump
+}
+
+/// Renders a parsed WKT shape, matching the Java `wktDump`.
+fn wkt_dump(shape: &Option<WktShape>) -> String {
+    match shape {
+        None => "empty".to_string(),
+        Some(WktShape::Point(point)) => format!("pt:{},{}", hex_f64(point[0]), hex_f64(point[1])),
+        Some(WktShape::MultiPoint(points)) => {
+            let inner = points
+                .iter()
+                .map(|point| format!("{},{}", hex_f64(point[0]), hex_f64(point[1])))
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("mpt:{inner}")
+        }
+        Some(WktShape::Line(line)) => {
+            format!("line:{}|{}", bits(&line.lons()), bits(&line.lats()))
+        }
+        Some(WktShape::MultiLine(lines)) => {
+            let inner = lines
+                .iter()
+                .map(|line| format!("line:{}|{}", bits(&line.lons()), bits(&line.lats())))
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("mls:{inner}")
+        }
+        Some(WktShape::Polygon(polygon)) => polygon_dump(polygon),
+        Some(WktShape::MultiPolygon(polygons)) => {
+            let inner = polygons
+                .iter()
+                .map(polygon_dump)
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("mpoly:{inner}")
+        }
+        Some(WktShape::Rectangle(rectangle)) => format!(
+            "rect:{},{},{},{}",
+            hex_f64(rectangle.min_lat),
+            hex_f64(rectangle.max_lat),
+            hex_f64(rectangle.min_lon),
+            hex_f64(rectangle.max_lon)
+        ),
+        Some(WktShape::GeometryCollection(shapes)) => {
+            let inner = shapes.iter().map(wkt_dump).collect::<Vec<_>>().join(";");
+            format!("gc:{inner}")
+        }
+    }
+}
+
 /// Computes one case, mirroring the Java oracle.
 fn run(parts: &[&str]) -> Result<String> {
     let command = parts[0];
@@ -823,6 +947,10 @@ fn run(parts: &[&str]) -> Result<String> {
                 Err(_) => "<error>".to_string(),
             }
         }
+        "wktParse" => match parse_wkt(parts[1]) {
+            Ok(shape) => wkt_dump(&shape),
+            Err(_) => "<error>".to_string(),
+        },
         "c2dPredTest" => match build_shape(parts[1]) {
             Ok(component) => match create_component_predicate(component) {
                 Ok(predicate) => b(predicate.test(arg_i(parts, 2), arg_i(parts, 3))),

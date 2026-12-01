@@ -29,6 +29,7 @@ pub mod polygon;
 pub mod polygon_2d;
 pub mod rectangle;
 pub mod rectangle_2d;
+pub mod simple_wkt_shape_parser;
 pub mod xy_encoding_utils;
 pub mod xy_rectangle;
 
@@ -58,6 +59,7 @@ pub use polygon::{Polygon, XYPolygon};
 pub use polygon_2d::Polygon2D;
 pub use rectangle::Rectangle;
 pub use rectangle_2d::Rectangle2D;
+pub use simple_wkt_shape_parser::{ShapeType, WktShape, parse as parse_wkt};
 pub use xy_encoding_utils::{MAX_VAL_INCL, MIN_VAL_INCL};
 pub use xy_rectangle::XYRectangle;
 

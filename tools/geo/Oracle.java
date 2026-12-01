@@ -3,6 +3,8 @@ import java.io.InputStreamReader;
 
 import org.apache.lucene.geo.Component2D;
 import org.apache.lucene.geo.GeoEncodingUtils;
+import org.apache.lucene.geo.Line;
+import org.apache.lucene.geo.Polygon;
 import org.apache.lucene.geo.GeoUtils;
 import org.apache.lucene.geo.Rectangle;
 import org.apache.lucene.geo.XYEncodingUtils;
@@ -86,6 +88,109 @@ public class Oracle {
     return f(c.getMinX()) + "," + f(c.getMaxX()) + "," + f(c.getMinY()) + "," + f(c.getMaxY());
   }
 
+  /** Formats a double as its raw bits, matching the Rust oracle. */
+  static String hx(double value) {
+    return Long.toHexString(Double.doubleToRawLongBits(value));
+  }
+
+  static String join(String[] values) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < values.length; i++) {
+      if (i > 0) sb.append(',');
+      sb.append(values[i]);
+    }
+    return sb.toString();
+  }
+
+  static String bits(double[] values) {
+    String[] parts = new String[values.length];
+    for (int i = 0; i < values.length; i++) {
+      parts[i] = hx(values[i]);
+    }
+    return join(parts);
+  }
+
+  /** Renders a parsed WKT shape in a form both sides can compare. */
+  static String wktDump(Object shape) {
+    if (shape == null) {
+      return "empty";
+    }
+    if (shape instanceof double[]) {
+      double[] point = (double[]) shape;
+      return "pt:" + hx(point[0]) + "," + hx(point[1]);
+    }
+    if (shape instanceof double[][]) {
+      double[][] points = (double[][]) shape;
+      StringBuilder sb = new StringBuilder("mpt:");
+      for (int i = 0; i < points.length; i++) {
+        if (i > 0) sb.append(';');
+        sb.append(hx(points[i][0])).append(',').append(hx(points[i][1]));
+      }
+      return sb.toString();
+    }
+    if (shape instanceof Line) {
+      Line line = (Line) shape;
+      return "line:" + bits(line.getLons()) + "|" + bits(line.getLats());
+    }
+    if (shape instanceof Line[]) {
+      Line[] lines = (Line[]) shape;
+      StringBuilder sb = new StringBuilder("mls:");
+      for (int i = 0; i < lines.length; i++) {
+        if (i > 0) sb.append(';');
+        sb.append("line:").append(bits(lines[i].getLons())).append('|').append(bits(lines[i].getLats()));
+      }
+      return sb.toString();
+    }
+    if (shape instanceof Polygon) {
+      return polygonDump((Polygon) shape);
+    }
+    if (shape instanceof Polygon[]) {
+      Polygon[] polygons = (Polygon[]) shape;
+      StringBuilder sb = new StringBuilder("mpoly:");
+      for (int i = 0; i < polygons.length; i++) {
+        if (i > 0) sb.append(';');
+        sb.append(polygonDump(polygons[i]));
+      }
+      return sb.toString();
+    }
+    if (shape instanceof org.apache.lucene.geo.Rectangle) {
+      org.apache.lucene.geo.Rectangle box = (org.apache.lucene.geo.Rectangle) shape;
+      return "rect:"
+          + hx(box.minLat)
+          + ","
+          + hx(box.maxLat)
+          + ","
+          + hx(box.minLon)
+          + ","
+          + hx(box.maxLon);
+    }
+    if (shape instanceof Object[]) {
+      Object[] shapes = (Object[]) shape;
+      StringBuilder sb = new StringBuilder("gc:");
+      for (int i = 0; i < shapes.length; i++) {
+        if (i > 0) sb.append(';');
+        sb.append(wktDump(shapes[i]));
+      }
+      return sb.toString();
+    }
+    return "?";
+  }
+
+  static String polygonDump(org.apache.lucene.geo.Polygon polygon) {
+    StringBuilder sb = new StringBuilder("poly:");
+    sb.append(bits(polygon.getPolyLons())).append('|').append(bits(polygon.getPolyLats()));
+    org.apache.lucene.geo.Polygon[] holes = polygon.getHoles();
+    if (holes != null && holes.length > 0) {
+      sb.append('[');
+      for (int i = 0; i < holes.length; i++) {
+        if (i > 0) sb.append(';');
+        sb.append(bits(holes[i].getPolyLons())).append('|').append(bits(holes[i].getPolyLats()));
+      }
+      sb.append(']');
+    }
+    return sb.toString();
+  }
+
   static String run(String[] p) {
     switch (p[0]) {
       case "haversinSortKey":
@@ -155,6 +260,13 @@ public class Oracle {
       }
       case "c2dBounds":
         return bounds(org.apache.lucene.geo.Shapes.build(p[1]));
+      case "wktParse": {
+        try {
+          return wktDump(org.apache.lucene.geo.SimpleWKTShapeParser.parse(p[1]));
+        } catch (Exception e) {
+          return "<error>";
+        }
+      }
       case "c2dPredTest": {
         org.apache.lucene.geo.GeoEncodingUtils.Component2DPredicate predicate =
             org.apache.lucene.geo.GeoEncodingUtils.createComponentPredicate(
