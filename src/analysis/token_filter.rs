@@ -2909,6 +2909,236 @@ impl TokenFilter for DropIfFlaggedFilter {
     }
 }
 
+/// The separator label Lucene joins tokens with, its
+/// `ConcatenateGraphFilter.SEP_LABEL` (`TokenStreamToAutomaton.POS_SEP`, `0x1F`).
+pub const SEP_LABEL: char = '\u{1f}';
+
+/// Lucene's `ConcatenateGraphFilter.DEFAULT_MAX_GRAPH_EXPANSIONS`.
+pub const DEFAULT_MAX_GRAPH_EXPANSIONS: usize = 10_000;
+
+/// Joins every path through the token graph into a single token.
+///
+/// Lucene's `ConcatenateGraphFilter`. The token stream is a graph: tokens
+/// arriving at the same position are alternatives, and each token advances by
+/// its [`position_length`](Token::position_length). Every distinct path from the
+/// start to the last position becomes one output token, its terms joined by
+/// `separator`. Plain text yields a single token; synonyms at the same position
+/// yield several.
+///
+/// A gap in the positions — after a [`StopFilter`], say — either becomes an empty
+/// step, which shows up as a doubled separator, or is skipped outright, depending
+/// on `preserve_position_increments`. When a separator is configured, a
+/// [`SEP_LABEL`] inside a term is escaped by doubling it so the output stays
+/// unambiguous.
+///
+/// Lucene determinizes the graph before enumerating and raises
+/// `TooComplexToDeterminizeException` past `max_graph_expansions`; this eager port
+/// walks the paths directly and stops at the limit.
+#[derive(Clone, Debug)]
+pub struct ConcatenateGraphFilter {
+    separator: Option<char>,
+    preserve_position_increments: bool,
+    max_graph_expansions: usize,
+}
+
+impl Default for ConcatenateGraphFilter {
+    fn default() -> Self {
+        ConcatenateGraphFilter::new()
+    }
+}
+
+impl ConcatenateGraphFilter {
+    /// Creates a filter using Lucene's defaults: [`SEP_LABEL`] as the separator,
+    /// position gaps preserved, and up to
+    /// [`DEFAULT_MAX_GRAPH_EXPANSIONS`] paths.
+    pub fn new() -> Self {
+        ConcatenateGraphFilter {
+            separator: Some(SEP_LABEL),
+            preserve_position_increments: true,
+            max_graph_expansions: DEFAULT_MAX_GRAPH_EXPANSIONS,
+        }
+    }
+
+    /// Creates a filter with an explicit separator; `None` joins terms with
+    /// nothing between them.
+    pub fn with_separator(separator: Option<char>) -> Self {
+        ConcatenateGraphFilter {
+            separator,
+            ..ConcatenateGraphFilter::new()
+        }
+    }
+
+    /// Creates a filter with every option explicit, Lucene's full constructor.
+    pub fn with_options(
+        separator: Option<char>,
+        preserve_position_increments: bool,
+        max_graph_expansions: usize,
+    ) -> Self {
+        ConcatenateGraphFilter {
+            separator,
+            preserve_position_increments,
+            max_graph_expansions,
+        }
+    }
+
+    /// The separator placed between joined terms, if any.
+    pub fn separator(&self) -> Option<char> {
+        self.separator
+    }
+
+    /// Whether position gaps become empty steps rather than being skipped.
+    pub fn preserve_position_increments(&self) -> bool {
+        self.preserve_position_increments
+    }
+
+    /// The maximum number of paths enumerated.
+    pub fn max_graph_expansions(&self) -> usize {
+        self.max_graph_expansions
+    }
+
+    /// Concatenates every path through `tokens` into one token each.
+    ///
+    /// The tokens are returned stacked at position `0`, the first with a positive
+    /// increment and the rest with none, exactly as the stream Lucene produces.
+    /// All of them carry the input's final end offset.
+    pub fn concatenate(&self, tokens: &[Token]) -> Vec<Token> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+
+        // Tokens sharing a position are alternatives, in stream order.
+        let mut starts: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        let mut max_end = 0;
+        let mut end_offset = 0;
+        for (index, token) in tokens.iter().enumerate() {
+            starts.entry(token.position).or_default().push(index);
+            max_end = max_end.max(token.position + token.position_length.max(1));
+            end_offset = end_offset.max(token.end_offset);
+        }
+
+        let mut walker = GraphWalker {
+            separator: self.separator,
+            preserve_position_increments: self.preserve_position_increments,
+            max_graph_expansions: self.max_graph_expansions,
+            escape: self.separator.is_some(),
+            tokens,
+            starts: &starts,
+            max_end,
+            path: Vec::new(),
+            results: Vec::new(),
+            seen: BTreeSet::new(),
+        };
+        walker.walk(0);
+
+        walker
+            .results
+            .into_iter()
+            .map(|term| Token {
+                term,
+                end_offset,
+                ..Token::default()
+            })
+            .collect()
+    }
+}
+
+impl TokenFilter for ConcatenateGraphFilter {
+    fn filter(&self, tokens: Vec<Token>) -> Vec<Token> {
+        self.concatenate(&tokens)
+    }
+
+    fn clone_box(&self) -> Box<dyn TokenFilter> {
+        Box::new(self.clone())
+    }
+}
+
+/// Depth-first walk over the token graph, accumulated in [`ConcatenateGraphFilter`].
+struct GraphWalker<'a> {
+    separator: Option<char>,
+    preserve_position_increments: bool,
+    max_graph_expansions: usize,
+    escape: bool,
+    tokens: &'a [Token],
+    starts: &'a BTreeMap<i32, Vec<usize>>,
+    max_end: i32,
+    path: Vec<String>,
+    results: Vec<String>,
+    seen: BTreeSet<String>,
+}
+
+impl GraphWalker<'_> {
+    /// Extends the path starting at `slot` and records it once the end is reached.
+    fn walk(&mut self, slot: i32) {
+        if self.results.len() >= self.max_graph_expansions {
+            return;
+        }
+        if slot >= self.max_end {
+            let joined = join_path(&self.path, self.separator);
+            // Determinizing the graph merges identical strings, so they are
+            // recorded once.
+            if self.seen.insert(joined.clone()) {
+                self.results.push(joined);
+            }
+            return;
+        }
+
+        let alternatives = self.starts.get(&slot).cloned();
+        match alternatives {
+            Some(indices) => {
+                for index in indices {
+                    if self.results.len() >= self.max_graph_expansions {
+                        return;
+                    }
+                    let token = &self.tokens[index];
+                    self.path.push(change_token(&token.term, self.escape));
+                    self.walk(slot + token.position_length.max(1));
+                    self.path.pop();
+                }
+            }
+            None if self.preserve_position_increments => {
+                // A gap contributes an empty step, leaving two separators
+                // side by side.
+                self.path.push(String::new());
+                self.walk(slot + 1);
+                self.path.pop();
+            }
+            None => self.walk(slot + 1),
+        }
+    }
+}
+
+/// Joins `items` with `separator`, Lucene's `ConcatenateGraphFilter`.
+fn join_path(items: &[String], separator: Option<char>) -> String {
+    let mut joined = String::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0
+            && let Some(separator) = separator
+        {
+            joined.push(separator);
+        }
+        joined.push_str(item);
+    }
+    joined
+}
+
+/// Escapes the separator label inside a term by doubling it.
+///
+/// Lucene's `ConcatenateGraphFilter.EscapingTokenStreamToAutomaton.changeToken`.
+/// Escaping only happens when a separator is configured.
+fn change_token(term: &str, escape: bool) -> String {
+    if !escape {
+        return term.to_string();
+    }
+    let mut changed = String::with_capacity(term.len());
+    for character in term.chars() {
+        if character == SEP_LABEL {
+            changed.push(character);
+        }
+        changed.push(character);
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3863,5 +4093,159 @@ mod tests {
         let terms: Vec<&str> = out.iter().map(|token| token.term.as_str()).collect();
         // The ignored "word" type emits no synonym; "num" does.
         assert_eq!(terms, ["$num", "3", "word"]);
+    }
+
+    /// A token stream helper that lays out terms at consecutive positions.
+    fn stream(terms: &[&str]) -> Vec<Token> {
+        terms
+            .iter()
+            .enumerate()
+            .map(|(position, term)| token(term, position as i32))
+            .collect()
+    }
+
+    #[test]
+    fn concatenate_graph_joins_sequential_tokens() {
+        let filter = ConcatenateGraphFilter::new();
+        assert_eq!(filter.separator(), Some(SEP_LABEL));
+        assert!(filter.preserve_position_increments());
+        assert_eq!(filter.max_graph_expansions(), DEFAULT_MAX_GRAPH_EXPANSIONS);
+
+        let out = filter.filter(stream(&["mykeyword", "another", "keyword"]));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].term, "mykeyword\u{1f}another\u{1f}keyword");
+        // A lone token is emitted unchanged.
+        assert_eq!(filter.filter(stream(&["mykeyword"]))[0].term, "mykeyword");
+        // Nothing in, nothing out.
+        assert!(filter.filter(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn concatenate_graph_without_a_separator_glues_terms() {
+        let filter = ConcatenateGraphFilter::with_options(None, false, 100);
+        assert_eq!(filter.separator(), None);
+        let out = filter.filter(stream(&["mykeyword", "another", "keyword"]));
+        assert_eq!(out[0].term, "mykeywordanotherkeyword");
+    }
+
+    #[test]
+    fn concatenate_graph_branches_on_synonyms() {
+        // Two tokens stacked at position 0 produce two paths, stacked in the
+        // output too (all at position 0).
+        let filter = ConcatenateGraphFilter::new();
+        let out = filter.filter(vec![token("mykeyword", 0), token("mysynonym", 0)]);
+        assert_eq!(terms(&out), ["mykeyword", "mysynonym"]);
+        assert!(out.iter().all(|token| token.position == 0));
+
+        // With a trailing token every branch is extended.
+        let branched = filter.filter(vec![
+            token("mykeyword", 0),
+            token("mysynonym", 0),
+            token("another", 1),
+            token("keyword", 2),
+        ]);
+        assert_eq!(
+            terms(&branched),
+            [
+                "mykeyword\u{1f}another\u{1f}keyword",
+                "mysynonym\u{1f}another\u{1f}keyword"
+            ]
+        );
+    }
+
+    #[test]
+    fn concatenate_graph_preserves_or_skips_position_gaps() {
+        // A stop word left a gap at positions 0 and 2.
+        let mut mykeyword = token("mykeyword", 1);
+        mykeyword.end_offset = 12;
+        let mut keyword = token("keyword", 3);
+        keyword.end_offset = 20;
+        let tokens = vec![mykeyword, keyword];
+
+        // Preserved: the gaps become empty steps, giving a leading and a doubled
+        // separator, exactly Lucene's `testWithStopword`.
+        let preserved = ConcatenateGraphFilter::with_options(Some(SEP_LABEL), true, 10);
+        let out = preserved.filter(tokens.clone());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].term, "\u{1f}mykeyword\u{1f}\u{1f}keyword");
+        assert_eq!(out[0].start_offset, 0);
+        assert_eq!(out[0].end_offset, 20);
+
+        // Skipped: the surrounding tokens are treated as adjacent.
+        let skipped = ConcatenateGraphFilter::with_options(Some(SEP_LABEL), false, 10);
+        assert_eq!(skipped.filter(tokens)[0].term, "mykeyword\u{1f}keyword");
+    }
+
+    #[test]
+    fn concatenate_graph_honours_a_custom_separator() {
+        // "B C F H" at positions 1, 2, 5, 7 with every gap preserved, Lucene's
+        // `testSeparatorWithStopWordsAndPreservePositionIncrements`.
+        let tokens = vec![token("B", 1), token("C", 2), token("F", 5), token("H", 7)];
+        let preserved = ConcatenateGraphFilter::with_options(Some('-'), true, 100);
+        assert_eq!(preserved.filter(tokens.clone())[0].term, "-B-C---F--H");
+
+        let skipped = ConcatenateGraphFilter::with_options(Some('-'), false, 100);
+        assert_eq!(skipped.filter(tokens)[0].term, "B-C-F-H");
+    }
+
+    #[test]
+    fn concatenate_graph_escapes_the_separator_inside_a_term() {
+        // A term holding the separator label doubles it, so the joined output
+        // stays parseable.
+        let filter = ConcatenateGraphFilter::new();
+        let out = filter.filter(vec![token("a\u{1f}b", 0), token("c", 1)]);
+        assert_eq!(out[0].term, "a\u{1f}\u{1f}b\u{1f}c");
+
+        // Without a separator nothing is escaped.
+        let plain = ConcatenateGraphFilter::with_options(None, false, 100);
+        assert_eq!(plain.filter(vec![token("a\u{1f}b", 0)])[0].term, "a\u{1f}b");
+    }
+
+    #[test]
+    fn concatenate_graph_advances_by_position_length() {
+        // A token spanning two positions skips the slot beneath it.
+        let mut spanning = token("ab", 0);
+        spanning.position_length = 2;
+        let out = ConcatenateGraphFilter::new().filter(vec![spanning, token("c", 2)]);
+        assert_eq!(out[0].term, "ab\u{1f}c");
+    }
+
+    #[test]
+    fn concatenate_graph_enumerates_every_path_and_stops_at_the_limit() {
+        // Eight positions, each with an original and a synonym: 2^8 paths.
+        let mut tokens = Vec::new();
+        for position in 0..8 {
+            let mut original = token(&format!("{}", position + 1), position);
+            original.end_offset = position as usize + 1;
+            tokens.push(original);
+            tokens.push(token(&format!("{}", 1000 + position + 1), position));
+        }
+
+        let all = ConcatenateGraphFilter::new().filter(tokens.clone());
+        assert_eq!(all.len(), 256);
+        // The paths are distinct, so no determinization dedup collapses them.
+        assert!(all.iter().all(|token| !token.term.is_empty()));
+
+        // A two-path budget stops the walk early.
+        let clamped = ConcatenateGraphFilter::with_options(Some(SEP_LABEL), true, 2).filter(tokens);
+        assert_eq!(clamped.len(), 2);
+    }
+
+    #[test]
+    fn concatenate_graph_deduplicates_identical_paths() {
+        // Two tokens with the same term at the same position fold into one path,
+        // as determinizing the graph would.
+        let out = ConcatenateGraphFilter::new().filter(vec![
+            token("same", 0),
+            token("same", 0),
+            token("next", 1),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].term, "same\u{1f}next");
+
+        // Cloning keeps the configuration.
+        let filter = ConcatenateGraphFilter::with_options(Some('-'), false, 5);
+        let clone = filter.clone_box();
+        assert_eq!(clone.filter(stream(&["a", "b"]))[0].term, "a-b");
     }
 }
