@@ -4,10 +4,11 @@ use ruscene::document::{Document, Field};
 use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
-    AutomatonQuery, BlendedRewrite, BlendedTermQuery, BooleanQuery, BoostQuery, CombinedFieldQuery,
-    ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery,
-    FieldExistsQuery, FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch,
-    IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery,
+    AutomatonQuery, BlendedRewrite, BlendedTermQuery, BooleanQuery, BoostQuery,
+    ByteVectorSimilarityQuery, CombinedFieldQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
+    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FieldMaskingSpanQuery,
+    Float16VectorSimilarityQuery, FloatPointRangeQuery, FloatVectorSimilarityQuery, FuzzyQuery,
+    GroupingSearch, IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery,
     KnnFloat16VectorQuery, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
     MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query,
     QueryParser, QueryRescorer, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery,
@@ -3252,4 +3253,124 @@ fn point_in_set_query_matches_exact_values() {
     assert!(described.starts_with("rank:("), "{described}");
     assert_eq!(PointInSetQuery::ints("rank", [1]).len(), 1);
     assert!(PointInSetQuery::ints("rank", [] as [i32; 0]).is_empty());
+}
+
+#[test]
+fn vector_similarity_query_keeps_scores_above_threshold() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let corpus: [([f32; 2], &str); 4] = [
+        ([1.0, 0.0], "keep"),
+        ([0.0, 1.0], "keep"),
+        ([2.0, 0.0], "drop"),
+        ([0.0, 3.0], "drop"),
+    ];
+    for (vector, tag) in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("tag", tag));
+        document.add(Field::vector(
+            "v",
+            &vector,
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let docs = |query: &FloatVectorSimilarityQuery| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // Euclidean similarity to [1, 0] is 1 / (1 + d^2): 1.0, 1/3, 0.5, 1/11.
+    assert_eq!(
+        docs(&FloatVectorSimilarityQuery::new("v", vec![1.0, 0.0], 0.4)),
+        vec![0, 2]
+    );
+    // The threshold is inclusive, so the exact match at 1.0 survives.
+    assert_eq!(
+        docs(&FloatVectorSimilarityQuery::new("v", vec![1.0, 0.0], 1.0)),
+        vec![0]
+    );
+    // A threshold no document reaches matches nothing.
+    assert_eq!(
+        docs(&FloatVectorSimilarityQuery::new("v", vec![1.0, 0.0], 1.5)),
+        Vec::<i32>::new()
+    );
+
+    // A filter narrows the candidates before scoring.
+    assert_eq!(
+        docs(
+            &FloatVectorSimilarityQuery::new("v", vec![1.0, 0.0], 0.0)
+                .with_filter(TermQuery::new("tag", "keep"))
+        ),
+        vec![0, 1]
+    );
+
+    // Scores are the raw similarities, ordered by descending relevance.
+    let top = searcher
+        .search(
+            &FloatVectorSimilarityQuery::new("v", vec![1.0, 0.0], 0.0),
+            10,
+        )
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![0, 2, 1, 3]);
+    assert!((top.score_docs[0].score - 1.0).abs() < 1e-6);
+
+    // A field with no vectors matches nothing.
+    assert_eq!(
+        docs(&FloatVectorSimilarityQuery::new("tag", vec![1.0, 0.0], 0.0)),
+        Vec::<i32>::new()
+    );
+}
+
+#[test]
+fn byte_and_float16_similarity_queries_scan_their_vectors() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for vector in [[10i8, 0], [0, 10]] {
+        let mut document = Document::new();
+        document.add(Field::byte_vector(
+            "b",
+            &vector,
+            VectorSimilarityFunction::Euclidean,
+        ));
+        let mut halves = Document::new();
+        halves.add(Field::float16_vector(
+            "h",
+            &[f32::from(vector[0]), f32::from(vector[1])],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+        writer.add_document(halves).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Each test vector adds a byte document (even ids) and a half-precision
+    // document (odd ids), so the "b" field lives on docs 0 and 2 and the "h"
+    // field on docs 1 and 3.
+    let byte_hits = searcher
+        .search(&ByteVectorSimilarityQuery::new("b", vec![10, 0], 0.9), 10)
+        .unwrap();
+    assert_eq!(byte_hits.doc_ids(), vec![0]);
+    // Byte Euclidean similarity to [10, 0]: doc 0 is exact, doc 2 is
+    // 1 / (1 + 200).
+    let byte_all = searcher
+        .search(&ByteVectorSimilarityQuery::new("b", vec![10, 0], 0.0), 10)
+        .unwrap();
+    assert_eq!(byte_all.doc_ids(), vec![0, 2]);
+
+    // The half-precision field answers the same way through its own query.
+    let half_hits = searcher
+        .search(
+            &Float16VectorSimilarityQuery::new("h", vec![10.0, 0.0], 0.9),
+            10,
+        )
+        .unwrap();
+    assert_eq!(half_hits.doc_ids(), vec![1]);
 }

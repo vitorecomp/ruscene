@@ -11,6 +11,7 @@ use std::fmt;
 use crate::error::Result;
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
+use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::util::numeric::{
     double_to_sortable_bytes, double_to_sortable_long, float_to_sortable_bytes,
     float_to_sortable_int, int_to_sortable_bytes, long_to_sortable_bytes,
@@ -2551,6 +2552,295 @@ impl Query for DisjunctionMaxQuery {
             format!("max of: (tie break {})", self.tie_breaker),
             details,
         ))
+    }
+}
+
+/// Evaluates an optional filter once and returns the set of documents it
+/// matches, or `None` when there is no filter.
+fn filter_docs(
+    filter: &Option<Box<dyn Query>>,
+    searcher: &IndexSearcher,
+) -> Result<Option<BTreeSet<i32>>> {
+    match filter {
+        Some(filter) => Ok(Some(
+            filter
+                .matches(searcher)?
+                .into_iter()
+                .map(|(doc, _)| doc)
+                .collect(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Returns every document whose vector is similar enough to a query vector.
+///
+/// Lucene's `FloatVectorSimilarityQuery`. Instead of the `k` nearest
+/// neighbours it keeps every document whose similarity to `target` is at least
+/// `result_similarity`, scored by that similarity. The scan is exact — the HNSW
+/// graph is not consulted — so the result set is complete.
+///
+/// The field must be a dense vector field (see
+/// [`Field::vector`](crate::document::Field::vector)). A target whose length
+/// does not match the field's dimensions is an error.
+#[derive(Debug)]
+pub struct FloatVectorSimilarityQuery {
+    field: String,
+    target: Vec<f32>,
+    result_similarity: f32,
+    filter: Option<Box<dyn Query>>,
+}
+
+impl FloatVectorSimilarityQuery {
+    /// Creates a query keeping documents that score at least
+    /// `result_similarity`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `result_similarity` is `NaN`.
+    pub fn new(field: impl Into<String>, target: Vec<f32>, result_similarity: f32) -> Self {
+        assert!(
+            !result_similarity.is_nan(),
+            "resultSimilarity must have a valid value"
+        );
+        FloatVectorSimilarityQuery {
+            field: field.into(),
+            target,
+            result_similarity,
+            filter: None,
+        }
+    }
+
+    /// Restricts the search to documents `filter` matches.
+    pub fn with_filter(mut self, filter: impl Query + 'static) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// The filter restricting the candidates, if one was set.
+    pub fn filter(&self) -> Option<&dyn Query> {
+        self.filter.as_deref()
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The query vector.
+    pub fn target(&self) -> &[f32] {
+        &self.target
+    }
+
+    /// The similarity a document must reach to be returned.
+    pub fn result_similarity(&self) -> f32 {
+        self.result_similarity
+    }
+}
+
+impl Query for FloatVectorSimilarityQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let allowed = filter_docs(&self.filter, searcher)?;
+        searcher.reader().vector_similarity_search(
+            &self.field,
+            &self.target,
+            self.result_similarity,
+            allowed.as_ref(),
+        )
+    }
+
+    fn describe(&self) -> String {
+        let filter = match &self.filter {
+            Some(filter) => format!(", filter={}", filter.describe()),
+            None => String::new(),
+        };
+        format!(
+            "FloatVectorSimilarityQuery [field={}, dims={}, resultSimilarity={}{filter}]",
+            self.field,
+            self.target.len(),
+            self.result_similarity
+        )
+    }
+}
+
+/// Returns every document whose **byte** vector is similar enough to a query
+/// vector, Lucene's `ByteVectorSimilarityQuery`.
+///
+/// Behaves like [`FloatVectorSimilarityQuery`] except that the field's samples
+/// are signed 8-bit integers compared with Lucene's integer byte arithmetic,
+/// so the scores differ from the float path even for the same field shape.
+#[derive(Debug)]
+pub struct ByteVectorSimilarityQuery {
+    field: String,
+    target: Vec<i8>,
+    result_similarity: f32,
+    filter: Option<Box<dyn Query>>,
+}
+
+impl ByteVectorSimilarityQuery {
+    /// Creates a query keeping documents that score at least
+    /// `result_similarity`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `result_similarity` is `NaN`.
+    pub fn new(field: impl Into<String>, target: Vec<i8>, result_similarity: f32) -> Self {
+        assert!(
+            !result_similarity.is_nan(),
+            "resultSimilarity must have a valid value"
+        );
+        ByteVectorSimilarityQuery {
+            field: field.into(),
+            target,
+            result_similarity,
+            filter: None,
+        }
+    }
+
+    /// Restricts the search to documents `filter` matches.
+    pub fn with_filter(mut self, filter: impl Query + 'static) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// The filter restricting the candidates, if one was set.
+    pub fn filter(&self) -> Option<&dyn Query> {
+        self.filter.as_deref()
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The query vector.
+    pub fn target(&self) -> &[i8] {
+        &self.target
+    }
+
+    /// The similarity a document must reach to be returned.
+    pub fn result_similarity(&self) -> f32 {
+        self.result_similarity
+    }
+}
+
+impl Query for ByteVectorSimilarityQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let allowed = filter_docs(&self.filter, searcher)?;
+        let target: Vec<f32> = self
+            .target
+            .iter()
+            .map(|&sample| f32::from(sample))
+            .collect();
+        searcher.reader().vector_similarity_search(
+            &self.field,
+            &target,
+            self.result_similarity,
+            allowed.as_ref(),
+        )
+    }
+
+    fn describe(&self) -> String {
+        let filter = match &self.filter {
+            Some(filter) => format!(", filter={}", filter.describe()),
+            None => String::new(),
+        };
+        format!(
+            "ByteVectorSimilarityQuery [field={}, dims={}, resultSimilarity={}{filter}]",
+            self.field,
+            self.target.len(),
+            self.result_similarity
+        )
+    }
+}
+
+/// Returns every document whose **half-precision** vector is similar enough to
+/// a query vector, Lucene's `Float16VectorSimilarityQuery`.
+///
+/// The target is narrowed to a half before the comparison, so the query uses
+/// the same precision the field stores.
+#[derive(Debug)]
+pub struct Float16VectorSimilarityQuery {
+    field: String,
+    target: Vec<f32>,
+    result_similarity: f32,
+    filter: Option<Box<dyn Query>>,
+}
+
+impl Float16VectorSimilarityQuery {
+    /// Creates a query keeping documents that score at least
+    /// `result_similarity`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `result_similarity` is `NaN`.
+    pub fn new(field: impl Into<String>, target: Vec<f32>, result_similarity: f32) -> Self {
+        assert!(
+            !result_similarity.is_nan(),
+            "resultSimilarity must have a valid value"
+        );
+        Float16VectorSimilarityQuery {
+            field: field.into(),
+            target,
+            result_similarity,
+            filter: None,
+        }
+    }
+
+    /// Restricts the search to documents `filter` matches.
+    pub fn with_filter(mut self, filter: impl Query + 'static) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// The filter restricting the candidates, if one was set.
+    pub fn filter(&self) -> Option<&dyn Query> {
+        self.filter.as_deref()
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The query vector.
+    pub fn target(&self) -> &[f32] {
+        &self.target
+    }
+
+    /// The similarity a document must reach to be returned.
+    pub fn result_similarity(&self) -> f32 {
+        self.result_similarity
+    }
+}
+
+impl Query for Float16VectorSimilarityQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        let allowed = filter_docs(&self.filter, searcher)?;
+        let target: Vec<f32> = self
+            .target
+            .iter()
+            .map(|&sample| f16_bits_to_f32(f32_to_f16_bits(sample)))
+            .collect();
+        searcher.reader().vector_similarity_search(
+            &self.field,
+            &target,
+            self.result_similarity,
+            allowed.as_ref(),
+        )
+    }
+
+    fn describe(&self) -> String {
+        let filter = match &self.filter {
+            Some(filter) => format!(", filter={}", filter.describe()),
+            None => String::new(),
+        };
+        format!(
+            "Float16VectorSimilarityQuery [field={}, dims={}, resultSimilarity={}{filter}]",
+            self.field,
+            self.target.len(),
+            self.result_similarity
+        )
     }
 }
 

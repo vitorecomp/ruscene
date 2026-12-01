@@ -40,9 +40,10 @@ pub use join::{ScoreMode as JoinScoreMode, ToChildBlockJoinQuery, ToParentBlockJ
 pub use more_like_this::MoreLikeThis;
 pub use query::{
     AutomatonQuery, BlendedRewrite, BlendedTerm, BlendedTermQuery, BlendedTermQueryBuilder,
-    BooleanQuery, BoostQuery, BoostingQuery, CombinedFieldQuery, CombinedFieldQueryBuilder,
-    ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery,
-    FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery, KnnByteVectorQuery, KnnFloat16VectorQuery,
+    BooleanQuery, BoostQuery, BoostingQuery, ByteVectorSimilarityQuery, CombinedFieldQuery,
+    CombinedFieldQueryBuilder, ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery,
+    DoublePointRangeQuery, FieldExistsQuery, Float16VectorSimilarityQuery, FloatPointRangeQuery,
+    FloatVectorSimilarityQuery, FuzzyQuery, KnnByteVectorQuery, KnnFloat16VectorQuery,
     KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery,
     Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery,
     TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,

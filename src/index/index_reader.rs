@@ -692,6 +692,65 @@ impl IndexReader {
         Ok(scored)
     }
 
+    /// Every document whose similarity to `query` in `field` is at least
+    /// `result_similarity`, scored by that similarity, in ascending document
+    /// order.
+    ///
+    /// Lucene's `FloatVectorSimilarityQuery` (and its byte and half-precision
+    /// siblings). Unlike [`knn_search_filtered`](Self::knn_search_filtered) it
+    /// takes no `k`: every document above the threshold is returned, so the
+    /// result set is exhaustive. The scan is flat — each live vector of the
+    /// field is scored — which is exact but ignores any HNSW graph.
+    ///
+    /// A non-vector field yields an empty result, and a query whose length
+    /// differs from the field's dimensions is an illegal argument.
+    pub fn vector_similarity_search(
+        &self,
+        field: &str,
+        query: &[f32],
+        result_similarity: f32,
+        allowed: Option<&BTreeSet<i32>>,
+    ) -> Result<Vec<(i32, f32)>> {
+        let mut scored: Vec<(i32, f32)> = Vec::new();
+        for segment in &self.segments {
+            let Some(info) = segment.field_infos.field_info(field) else {
+                continue;
+            };
+            let Some(similarity) = info.vector_similarity() else {
+                continue;
+            };
+            let Some(dims) = info.vector_dimensions() else {
+                continue;
+            };
+            let encoding = info.vector_encoding().unwrap_or(VectorEncoding::Float32);
+            if query.len() != dims {
+                return Err(Error::illegal_argument(format!(
+                    "query vector has {} dimensions but field \"{field}\" has {dims}",
+                    query.len()
+                )));
+            }
+            let number = info.number();
+            let vectors = segment.vectors.as_ref();
+            let base = segment.doc_base;
+            for local in 0..segment.max_doc() {
+                if !segment.is_live(local as usize) {
+                    continue;
+                }
+                if allowed.is_some_and(|allowed| !allowed.contains(&(base + local))) {
+                    continue;
+                }
+                if let Some(vector) = vectors.and_then(|reader| reader.vector(number, local)) {
+                    let score = similarity.compare_values(encoding, &vector, query);
+                    if score >= result_similarity {
+                        scored.push((base + local, score));
+                    }
+                }
+            }
+        }
+        scored.sort_unstable_by_key(|&(doc, _)| doc);
+        Ok(scored)
+    }
+
     /// Every distinct term indexed for `field`, sorted.
     pub fn terms(&self, field: &str) -> Vec<String> {
         let mut terms = BTreeSet::new();
