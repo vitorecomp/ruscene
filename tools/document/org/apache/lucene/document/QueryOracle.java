@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.LatLonPoint;
 import org.apache.lucene.document.LatLonShape;
 import org.apache.lucene.document.ShapeField;
 import org.apache.lucene.document.StoredField;
@@ -114,6 +115,12 @@ public final class QueryOracle {
           }
           return;
         }
+      case "latLonPoint/point":
+        {
+          pending.add(
+              new LatLonPoint("shape", Double.parseDouble(p[3]), Double.parseDouble(p[4])));
+          return;
+        }
       case "xyShape/polygon":
         {
           XYPolygon polygon = org.apache.lucene.geo.Shapes.xyFromLonLat(p[3]);
@@ -185,6 +192,44 @@ public final class QueryOracle {
 
   private static Query buildQuery(String[] p, ShapeField.QueryRelation relation) throws Exception {
     switch (p[1] + "/" + p[3]) {
+      case "latLonPoint/box":
+        return LatLonPoint.newBoxQuery(
+            "shape",
+            Double.parseDouble(p[4]),
+            Double.parseDouble(p[5]),
+            Double.parseDouble(p[6]),
+            Double.parseDouble(p[7]));
+      case "latLonPoint/distance":
+        return LatLonPoint.newDistanceQuery(
+            "shape",
+            Double.parseDouble(p[4]),
+            Double.parseDouble(p[5]),
+            Double.parseDouble(p[6]));
+      case "latLonPoint/polygon":
+        return LatLonPoint.newGeometryQuery("shape", relation, polygon(p[4]));
+      case "latLonPoint/multipolygon":
+        {
+          String[] wkts = p[4].split("#");
+          Polygon[] polygons = new Polygon[wkts.length];
+          for (int i = 0; i < wkts.length; i++) {
+            polygons[i] = polygon(wkts[i]);
+          }
+          return LatLonPoint.newGeometryQuery("shape", relation, polygons);
+        }
+      case "latLonPoint/rectangle":
+        return LatLonPoint.newGeometryQuery(
+            "shape",
+            relation,
+            new org.apache.lucene.geo.Rectangle(
+                Double.parseDouble(p[4]),
+                Double.parseDouble(p[5]),
+                Double.parseDouble(p[6]),
+                Double.parseDouble(p[7])));
+      case "latLonPoint/point":
+        return LatLonPoint.newGeometryQuery(
+            "shape",
+            relation,
+            new org.apache.lucene.geo.Point(Double.parseDouble(p[4]), Double.parseDouble(p[5])));
       case "latLonShape/box":
         return LatLonShape.newBoxQuery(
             "shape",
