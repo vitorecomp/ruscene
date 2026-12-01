@@ -1764,3 +1764,38 @@ fn add_empty_index_is_a_no_op() {
     assert_eq!(reader.num_docs(), 1);
     assert_eq!(reader.stored_field(0, "title"), Some("Only"));
 }
+
+#[test]
+fn one_field_name_can_carry_several_aspects() {
+    // Lucene lets a single field name hold more than one aspect: a
+    // `LatLonPoint` and a `LatLonDocValuesField`, for instance, share a name
+    // and one `FieldInfo`. Each field's schema merges into the record.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let mut document = Document::new();
+    document.add(Field::int_point("value", 7));
+    document.add(Field::numeric("value", 42));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    // Both aspects survived: the numeric doc value is readable and the points
+    // field still carries its configuration.
+    assert_eq!(reader.numeric_doc_value(0, "value"), Some(42));
+    assert_eq!(
+        reader.points_config("value").map(|config| config.num_dims),
+        Some(1)
+    );
+}
+
+#[test]
+fn conflicting_doc_values_types_for_one_name_are_rejected() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    let mut document = Document::new();
+    document.add(Field::numeric("value", 1));
+    document.add(Field::sorted("value", "one"));
+    // A field cannot be numeric and sorted doc values at once.
+    assert!(writer.add_document(document).is_err());
+}
