@@ -42,7 +42,7 @@ struct VectorBuffer {
 
 /// In-memory doc values for one field while a segment is being built.
 enum DocValuesBuffer {
-    Numeric(Vec<i64>),
+    Numeric(Vec<Option<i64>>),
     Binary(Vec<Vec<u8>>),
     Sorted(Vec<Option<String>>),
     SortedNumeric(Vec<Vec<i64>>),
@@ -314,8 +314,8 @@ impl SegmentWriter {
                         field.value()
                     ))
                 })?;
-                values.resize(doc + 1, 0);
-                values[doc] = parsed;
+                values.resize(doc + 1, None);
+                values[doc] = Some(parsed);
             }
             (DocValuesBuffer::Binary(values), DocValuesType::Binary) => {
                 values.resize(doc + 1, Vec::new());
@@ -486,7 +486,7 @@ impl SegmentWriter {
             .map(|(field_number, buffer)| {
                 let column = match buffer {
                     DocValuesBuffer::Numeric(mut values) => {
-                        values.resize(max_doc as usize, 0);
+                        values.resize(max_doc as usize, None);
                         DocValuesColumn::Numeric(values)
                     }
                     DocValuesBuffer::Binary(mut values) => {

@@ -5,14 +5,16 @@
 //! faceting and aggregation. This ruscene-native layout stores one column per
 //! field that has doc values, in one of five encodings:
 //!
-//! * numeric — one `i64` per document
+//! * numeric — a presence bitset plus the one `i64` per document that has one
 //! * binary — one byte string per document
 //! * sorted — a term dictionary plus one ordinal per document (`-1` = missing)
 //! * sorted numeric — one ascending `i64` list per document
 //! * sorted set — a term dictionary plus one ordinal list per document
 //!
 //! Both numeric encodings block-pack their values; the string encodings store a
-//! dictionary and ordinals.
+//! dictionary and ordinals. The single numeric encoding travels with a presence
+//! bitset because a document may simply have no value for the field, which a
+//! bare `i64` per document cannot represent.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,8 +27,10 @@ pub const DOC_VALUES_CODEC: &str = "RusceneDocValues";
 
 /// On-disk version of the doc values layout.
 ///
-/// Version 2 replaced the fixed-width numeric payload with a block-packed one.
-pub const DOC_VALUES_VERSION: i32 = 2;
+/// Version 2 replaced the fixed-width numeric payload with a block-packed one;
+/// version 3 added the presence bitset to the single numeric encoding so a
+/// document with no value is distinguishable from one whose value is `0`.
+pub const DOC_VALUES_VERSION: i32 = 3;
 
 /// Values per block in the packed numeric payload.
 const NUMERIC_BLOCK_SIZE: usize = 128;
@@ -34,8 +38,9 @@ const NUMERIC_BLOCK_SIZE: usize = 128;
 /// One field's doc values, one value per document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocValuesColumn {
-    /// A single numeric value per document.
-    Numeric(Vec<i64>),
+    /// A single numeric value per document, or `None` when the document has no
+    /// value for the field.
+    Numeric(Vec<Option<i64>>),
     /// A single binary value per document.
     Binary(Vec<Vec<u8>>),
     /// A single sorted term per document, stored as a dictionary and ordinals.
@@ -87,8 +92,20 @@ impl DocValuesColumn {
         match self {
             DocValuesColumn::Numeric(values) => {
                 out.write_vint(values.len() as i32)?;
+                // A presence bitset, then only the present values, block-packed.
+                let byte_len = values.len().div_ceil(8);
+                let mut bits = vec![0u8; byte_len];
+                for (doc, value) in values.iter().enumerate() {
+                    if value.is_some() {
+                        bits[doc / 8] |= 1 << (doc % 8);
+                    }
+                }
+                out.write_vint(byte_len as i32)?;
+                out.write_bytes(&bits)?;
+                let present: Vec<i64> = values.iter().filter_map(|value| *value).collect();
+                out.write_vint(present.len() as i32)?;
                 let mut writer = BlockPackedWriter::new(NUMERIC_BLOCK_SIZE)?;
-                for value in values {
+                for value in &present {
                     writer.add(*value)?;
                 }
                 let packed = writer.finish()?;
@@ -157,13 +174,32 @@ impl DocValuesColumn {
         match type_id {
             1 => {
                 let count = read_count(input, "numeric doc values")?;
+                let byte_len = read_count(input, "numeric doc values presence bitset length")?;
+                let mut bits = vec![0u8; byte_len as usize];
+                input.read_bytes(&mut bits)?;
+                let present_count = read_count(input, "numeric doc values present count")?;
                 let length = read_count(input, "numeric doc values payload length")?;
                 let mut bytes = vec![0u8; length as usize];
                 input.read_bytes(&mut bytes)?;
-                let reader = BlockPackedReader::new(&bytes, NUMERIC_BLOCK_SIZE, count as u64)?;
+                let reader =
+                    BlockPackedReader::new(&bytes, NUMERIC_BLOCK_SIZE, present_count as u64)?;
                 let mut values = Vec::with_capacity(count as usize);
-                for index in 0..count as u64 {
-                    values.push(reader.get(index)?);
+                let mut next = 0u64;
+                for doc in 0..count as usize {
+                    let present = bits
+                        .get(doc / 8)
+                        .is_some_and(|byte| byte & (1 << (doc % 8)) != 0);
+                    if present {
+                        values.push(Some(reader.get(next)?));
+                        next += 1;
+                    } else {
+                        values.push(None);
+                    }
+                }
+                if next != present_count as u64 {
+                    return Err(Error::corrupt(
+                        "numeric doc values presence bitset does not match the value count",
+                    ));
                 }
                 Ok(DocValuesColumn::Numeric(values))
             }
@@ -348,7 +384,16 @@ mod tests {
     #[test]
     fn roundtrips_every_column_type() {
         let mut columns = BTreeMap::new();
-        columns.insert(0, DocValuesColumn::Numeric(vec![0, -5, i64::MAX, i64::MIN]));
+        columns.insert(
+            0,
+            DocValuesColumn::Numeric(vec![
+                Some(0),
+                None,
+                Some(-5),
+                Some(i64::MAX),
+                Some(i64::MIN),
+            ]),
+        );
         columns.insert(
             1,
             DocValuesColumn::Binary(vec![vec![], vec![1, 2, 3], vec![255]]),
@@ -379,18 +424,33 @@ mod tests {
 
     #[test]
     fn numeric_column_is_block_packed() {
-        let values: Vec<i64> = (0..1000).map(|i| i % 3).collect();
+        let values: Vec<Option<i64>> = (0..1000).map(|i| Some(i % 3)).collect();
         let mut columns = BTreeMap::new();
         columns.insert(0, DocValuesColumn::Numeric(values.clone()));
         let mut out = ByteArrayDataOutput::new();
         write(&mut out, &columns).unwrap();
-        // Fixed width would need eight bytes per value; block packing fits this
-        // small-range column into well under one byte per value.
+        // Eight bytes per value would be 8000 bytes; the presence bitset and the
+        // block packing fit this small-range column into well under one byte per
+        // value.
         assert!(
             out.as_slice().len() < values.len(),
             "packed size was {}",
             out.as_slice().len()
         );
+        roundtrip(&columns);
+    }
+
+    #[test]
+    fn a_numeric_column_keeps_the_missing_documents() {
+        let values: Vec<Option<i64>> = vec![None, Some(0), Some(7), None, Some(-1)];
+        let mut columns = BTreeMap::new();
+        columns.insert(0, DocValuesColumn::Numeric(values));
+        roundtrip(&columns);
+
+        // The presence bitset travels with the column, so an all-missing column
+        // needs no payload at all.
+        let mut columns = BTreeMap::new();
+        columns.insert(0, DocValuesColumn::Numeric(vec![None; 3]));
         roundtrip(&columns);
     }
 
