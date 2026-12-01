@@ -97,7 +97,8 @@ pub use token_filter::{
 };
 pub use tokenizer::{
     CharGroupTokenizer, EdgeNGramTokenizer, KeywordTokenizer, LetterTokenizer, LowerCaseTokenizer,
-    NGramTokenizer, PathHierarchyTokenizer, Token, Tokenizer, WhitespaceTokenizer,
+    NGramTokenizer, PathHierarchyTokenizer, ReversePathHierarchyTokenizer, Token, Tokenizer,
+    WhitespaceTokenizer,
 };
 pub use word_delimiter::{
     CATENATE_ALL, CATENATE_NUMBERS, CATENATE_WORDS, GENERATE_NUMBER_PARTS, GENERATE_WORD_PARTS,

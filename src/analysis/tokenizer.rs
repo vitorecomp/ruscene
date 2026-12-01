@@ -498,6 +498,101 @@ impl Tokenizer for PathHierarchyTokenizer {
     }
 }
 
+/// Emits progressively shorter suffix paths, Lucene's
+/// `ReversePathHierarchyTokenizer`.
+///
+/// Given `delimiter` (for example `/`), the path `"a/b/c"` yields `"a/b/c"`,
+/// `"b/c"` and `"c"` — the mirror image of [`PathHierarchyTokenizer`], useful
+/// for domain-like hierarchies where the right-most labels are the most
+/// specific. `skip` drops the first that many (longest) suffixes, and
+/// `replacement` (default: the delimiter) replaces the separator inside each
+/// suffix.
+#[derive(Clone, Copy, Debug)]
+pub struct ReversePathHierarchyTokenizer {
+    delimiter: char,
+    replacement: char,
+    skip: usize,
+}
+
+impl ReversePathHierarchyTokenizer {
+    /// Creates a tokenizer splitting on `delimiter`.
+    pub const fn new(delimiter: char) -> Self {
+        ReversePathHierarchyTokenizer {
+            delimiter,
+            replacement: delimiter,
+            skip: 0,
+        }
+    }
+
+    /// Replaces the separator inside tokens with `replacement`.
+    pub const fn with_replacement(mut self, replacement: char) -> Self {
+        self.replacement = replacement;
+        self
+    }
+
+    /// Skips the first `skip` (longest) suffixes.
+    pub const fn with_skip(mut self, skip: usize) -> Self {
+        self.skip = skip;
+        self
+    }
+}
+
+impl Tokenizer for ReversePathHierarchyTokenizer {
+    fn tokenize(&self, text: &str) -> Vec<Token> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+
+        // The byte offset of each character, plus a sentinel for the end, so
+        // the (character-based) Lucene positions can be reported as byte
+        // offsets, matching the rest of the crate.
+        let mut offsets: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+        offsets.push(text.len());
+
+        // Lucene walks the input once: it records the character position
+        // *after* each delimiter and rewrites delimiters to `replacement` as it
+        // goes, so `starts` holds the character index each suffix begins at.
+        let mut starts: Vec<usize> = vec![0];
+        let mut buffer: Vec<char> = Vec::new();
+        let mut length = 0usize;
+        for ch in text.chars() {
+            length += 1;
+            if ch == self.delimiter {
+                starts.push(length);
+                buffer.push(self.replacement);
+            } else {
+                buffer.push(ch);
+            }
+        }
+        // If the input does not end on a delimiter, the whole length closes the
+        // final suffix.
+        if starts[starts.len() - 1] < length {
+            starts.push(length);
+        }
+
+        // Every suffix runs to the same end position; earlier ones are skipped
+        // whole, so `end = count - 1 - skip` and there are `end` tokens.
+        let count = starts.len();
+        let end = (count as isize - 1 - self.skip as isize).max(0) as usize;
+        if end == 0 {
+            return Vec::new();
+        }
+        let end_position = starts[end];
+
+        (0..end)
+            .map(|skipped| {
+                let start = starts[skipped];
+                let term: String = buffer[start..end_position].iter().collect();
+                token(term, offsets[start], offsets[end_position], skipped as i32)
+            })
+            .collect()
+    }
+
+    fn clone_box(&self) -> Box<dyn Tokenizer> {
+        Box::new(*self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +677,56 @@ mod tests {
         let tokens = replaced.tokenize("a/b/c");
         let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
         assert_eq!(terms, ["a", "a\\b", "a\\b\\c"]);
+    }
+
+    #[test]
+    fn reverse_path_hierarchy_tokenizer_emits_suffixes() {
+        let tokenizer = ReversePathHierarchyTokenizer::new('/');
+        let tokens = tokenizer.tokenize("/a/b/c");
+        let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(terms, ["/a/b/c", "a/b/c", "b/c", "c"]);
+        assert_eq!(tokens[0].start_offset, 0);
+        assert_eq!(tokens[0].end_offset, 6);
+        assert_eq!(tokens[1].start_offset, 1);
+        assert_eq!(tokens[3].start_offset, 5);
+
+        // A trailing delimiter is kept in every suffix.
+        let tokens = tokenizer.tokenize("a/b/c/");
+        let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(terms, ["a/b/c/", "b/c/", "c/"]);
+        assert_eq!(tokens[0].end_offset, 6);
+
+        // Skipping drops the longest suffixes but keeps positions.
+        let skipped = ReversePathHierarchyTokenizer::new('/').with_skip(1);
+        let tokens = skipped.tokenize("/a/b/c/");
+        let terms: Vec<&str> = tokens.iter().map(|t| t.term.as_str()).collect();
+        assert_eq!(terms, ["/a/b/", "a/b/", "b/"]);
+        assert_eq!(tokens[0].position, 0);
+        assert_eq!(tokens[0].end_offset, 5);
+
+        // Replacing the separator rewrites each suffix.
+        let replaced = ReversePathHierarchyTokenizer::new('/').with_replacement('\\');
+        let terms: Vec<String> = replaced
+            .tokenize("a/b/c")
+            .into_iter()
+            .map(|t| t.term)
+            .collect();
+        assert_eq!(terms, ["a\\b\\c", "b\\c", "c"]);
+    }
+
+    #[test]
+    fn reverse_path_hierarchy_tokenizer_edge_cases() {
+        let tokenizer = ReversePathHierarchyTokenizer::new('/');
+        assert_eq!(terms(&tokenizer, "abc"), ["abc"]);
+        assert_eq!(terms(&tokenizer, "/"), ["/"]);
+        assert_eq!(terms(&tokenizer, "//"), ["//", "/"]);
+        assert!(terms(&tokenizer, "").is_empty());
+
+        // Skipping past the available suffixes yields nothing.
+        let skip1 = ReversePathHierarchyTokenizer::new('/').with_skip(1);
+        assert!(terms(&skip1, "/").is_empty());
+        assert_eq!(terms(&skip1, "//"), ["/"]);
+        let skip2 = ReversePathHierarchyTokenizer::new('/').with_skip(2);
+        assert_eq!(terms(&skip2, "/a/b/c/"), ["/a/", "a/"]);
     }
 }
