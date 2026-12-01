@@ -110,7 +110,9 @@ impl ArabicStemFilter {
 impl TokenFilter for ArabicStemFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         for token in &mut tokens {
-            token.term = ArabicStemmer::stem_str(&token.term);
+            if !token.keyword {
+                token.term = ArabicStemmer::stem_str(&token.term);
+            }
         }
         tokens
     }
@@ -170,7 +172,9 @@ impl PersianStemFilter {
 impl TokenFilter for PersianStemFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         for token in &mut tokens {
-            token.term = PersianStemmer::stem_str(&token.term);
+            if !token.keyword {
+                token.term = PersianStemmer::stem_str(&token.term);
+            }
         }
         tokens
     }
@@ -273,7 +277,9 @@ impl SoraniStemFilter {
 impl TokenFilter for SoraniStemFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         for token in &mut tokens {
-            token.term = SoraniStemmer::stem_str(&token.term);
+            if !token.keyword {
+                token.term = SoraniStemmer::stem_str(&token.term);
+            }
         }
         tokens
     }
@@ -394,7 +400,9 @@ impl HindiStemFilter {
 impl TokenFilter for HindiStemFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         for token in &mut tokens {
-            token.term = HindiStemmer::stem_str(&token.term);
+            if !token.keyword {
+                token.term = HindiStemmer::stem_str(&token.term);
+            }
         }
         tokens
     }
@@ -566,7 +574,9 @@ impl BengaliStemFilter {
 impl TokenFilter for BengaliStemFilter {
     fn filter(&self, mut tokens: Vec<Token>) -> Vec<Token> {
         for token in &mut tokens {
-            token.term = BengaliStemmer::stem_str(&token.term);
+            if !token.keyword {
+                token.term = BengaliStemmer::stem_str(&token.term);
+            }
         }
         tokens
     }

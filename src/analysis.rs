@@ -6,6 +6,8 @@ pub mod analyzer;
 pub mod char_filter;
 pub mod compound;
 pub mod hyphenation;
+pub mod indic;
+pub mod languages;
 pub mod normalization;
 pub mod pattern;
 pub mod porter_stemmer;
@@ -30,6 +32,11 @@ pub use compound::{
 pub use hyphenation::{
     ExceptionItem, Hyphen, Hyphenation, HyphenationCompoundWordTokenFilter, HyphenationTree,
     PatternParser, TernaryTree,
+};
+pub use indic::{IndicNormalizationFilter, IndicNormalizer};
+pub use languages::{
+    ArabicAnalyzer, BengaliAnalyzer, HindiAnalyzer, PersianAnalyzer, SoraniAnalyzer,
+    arabic_stopwords, bengali_stopwords, hindi_stopwords, persian_stopwords, sorani_stopwords,
 };
 pub use normalization::{
     ArabicNormalizationFilter, ArabicNormalizer, BengaliNormalizationFilter, BengaliNormalizer,
