@@ -5,12 +5,13 @@ use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
     AutomatonQuery, BooleanQuery, BoostQuery, ConstantScoreQuery, DEFAULT_EF_SEARCH,
-    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery,
-    GroupingSearch, IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnFloatVectorQuery,
-    LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur,
-    PhraseQuery, PrefixQuery, Query, QueryParser, RegexpQuery, Sort, SortField, SpanNearQuery,
-    SpanNotQuery, SpanOrQuery, SpanTermQuery, SynonymQuery, TermInSetQuery, TermQuery,
-    TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector,
+    DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery, FieldMaskingSpanQuery,
+    FloatPointRangeQuery, FuzzyQuery, GroupingSearch, IndexSearcher, IntervalQuery, Intervals,
+    JoinScoreMode, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
+    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser,
+    RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery, TermInSetQuery,
+    TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector,
     TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
@@ -913,6 +914,94 @@ fn span_or_and_not_compose() {
         searcher.search(&without_fox, 10).unwrap().doc_ids(),
         vec![0]
     );
+}
+
+#[test]
+fn span_containing_and_within_compare_nested_spans() {
+    let searcher = build_searcher();
+
+    // "quick brown" is a single two-position span, and only in Doc A.
+    let phrase = || {
+        Box::new(SpanNearQuery::new(vec![
+            Box::new(SpanTermQuery::new("body", "quick")) as Box<dyn SpanQuery>,
+            Box::new(SpanTermQuery::new("body", "brown")),
+        ])) as Box<dyn SpanQuery>
+    };
+    let term = |text: &str| Box::new(SpanTermQuery::new("body", text)) as Box<dyn SpanQuery>;
+    let docs = |query: &dyn Query| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // The phrase covers "quick", so the containing query keeps Doc A.
+    let containing = SpanContainingQuery::new(phrase(), term("quick"));
+    assert_eq!(docs(&containing), vec![0]);
+
+    // Asking whether "quick" contains the phrase is false: the candidate span is
+    // the narrower one and cannot cover the phrase.
+    let reversed = SpanContainingQuery::new(term("quick"), phrase());
+    assert!(docs(&reversed).is_empty());
+
+    // SpanWithin returns the contained spans instead of the containing ones.
+    let within = SpanWithinQuery::new(phrase(), term("quick"));
+    assert_eq!(docs(&within), vec![0]);
+    let reversed_within = SpanWithinQuery::new(term("quick"), phrase());
+    assert!(docs(&reversed_within).is_empty());
+
+    // Doc C repeats "quick" but never forms the phrase, so it never qualifies.
+    let bare_quick = SpanTermQuery::new("body", "quick");
+    assert_eq!(docs(&bare_quick), vec![0, 2]);
+}
+
+#[test]
+fn span_first_keeps_spans_near_the_start() {
+    let searcher = build_searcher();
+    let docs = |query: &dyn Query| {
+        let mut found = searcher.search(query, 10).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // "the" occupies position 0 in Docs A and B, so its span ends at 1.
+    let first_the = SpanFirstQuery::new(Box::new(SpanTermQuery::new("body", "the")), 1);
+    assert_eq!(first_the.end(), 1);
+    assert_eq!(docs(&first_the), vec![0, 1]);
+
+    // A bound of zero admits nothing.
+    let too_tight = SpanFirstQuery::new(Box::new(SpanTermQuery::new("body", "the")), 0);
+    assert!(docs(&too_tight).is_empty());
+
+    // Doc A's "quick" starts at position 1 and so ends at 2, escaping a bound of
+    // 1; Doc C's first "quick" occupies position 0 and survives.
+    let first_quick = SpanFirstQuery::new(Box::new(SpanTermQuery::new("body", "quick")), 1);
+    assert_eq!(docs(&first_quick), vec![2]);
+}
+
+#[test]
+fn field_masking_span_reports_a_different_field() {
+    let searcher = build_searcher();
+
+    // The masked query keeps "quick"'s spans but reports "title" as its field,
+    // so length normalization reads the title norms instead of the body norms.
+    let masked = FieldMaskingSpanQuery::new(Box::new(SpanTermQuery::new("body", "quick")), "title");
+    assert_eq!(masked.field(), "title");
+    assert!(masked.describe().contains("field=title"));
+
+    let mut docs = searcher.search(&masked, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+
+    // Masking composes: the outer mask is the field the query reports over.
+    let nested = FieldMaskingSpanQuery::new(
+        Box::new(FieldMaskingSpanQuery::new(
+            Box::new(SpanTermQuery::new("body", "quick")),
+            "inner",
+        )),
+        "outer",
+    );
+    assert_eq!(nested.field(), "outer");
+    assert_eq!(searcher.count(&nested).unwrap(), 2);
 }
 
 #[test]

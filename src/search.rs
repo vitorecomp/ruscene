@@ -48,7 +48,10 @@ pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
 pub use similarity::{BM25Similarity, BooleanSimilarity, ClassicSimilarity, Similarity};
 pub use sort::{Sort, SortField};
-pub use spans::{Span, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery};
+pub use spans::{
+    FieldMaskingSpanQuery, Span, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
+};
 pub use spell::{
     DirectSpellChecker, JaroWinklerDistance, LevenshteinDistance, LuceneLevenshteinDistance,
     NGramDistance, StringDistance,

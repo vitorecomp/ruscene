@@ -41,6 +41,14 @@ impl Span {
     pub fn overlaps(&self, other: &Span) -> bool {
         self.start < other.end && other.start < self.end
     }
+
+    /// Whether this span covers every position of `other`.
+    ///
+    /// A span always contains itself; every other containment is strict on at
+    /// least one side.
+    pub fn contains(&self, other: &Span) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
 }
 
 /// A query whose matches are positional spans.
@@ -384,5 +392,216 @@ impl SpanQuery for SpanNotQuery {
             .into_iter()
             .filter(|span| !excluded.iter().any(|other| span.overlaps(other)))
             .collect())
+    }
+}
+
+/// Matches spans from `big` that contain a span from `little`.
+///
+/// Lucene's `SpanContainingQuery`; both clauses must be in the same field.
+#[derive(Debug)]
+pub struct SpanContainingQuery {
+    big: Box<dyn SpanQuery>,
+    little: Box<dyn SpanQuery>,
+}
+
+impl SpanContainingQuery {
+    /// Creates a query keeping `big` spans that contain a `little` span.
+    pub fn new(big: Box<dyn SpanQuery>, little: Box<dyn SpanQuery>) -> Self {
+        SpanContainingQuery { big, little }
+    }
+}
+
+impl Query for SpanContainingQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        score_span_query(searcher, self)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "spanContaining({}, {})",
+            self.big.describe(),
+            self.little.describe()
+        )
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        let mut terms = self.big.extract_terms();
+        terms.extend(self.little.extract_terms());
+        terms
+    }
+}
+
+impl SpanQuery for SpanContainingQuery {
+    fn field(&self) -> &str {
+        self.big.field()
+    }
+
+    fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
+        let little = self.little.spans(searcher, doc)?;
+        Ok(self
+            .big
+            .spans(searcher, doc)?
+            .into_iter()
+            .filter(|outer| little.iter().any(|inner| outer.contains(inner)))
+            .collect())
+    }
+}
+
+/// Matches spans from `little` that lie inside a span from `big`.
+///
+/// Lucene's `SpanWithinQuery`: the counterpart of [`SpanContainingQuery`], which
+/// returns the containing spans instead.
+#[derive(Debug)]
+pub struct SpanWithinQuery {
+    big: Box<dyn SpanQuery>,
+    little: Box<dyn SpanQuery>,
+}
+
+impl SpanWithinQuery {
+    /// Creates a query keeping `little` spans that lie within a `big` span.
+    pub fn new(big: Box<dyn SpanQuery>, little: Box<dyn SpanQuery>) -> Self {
+        SpanWithinQuery { big, little }
+    }
+}
+
+impl Query for SpanWithinQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        score_span_query(searcher, self)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "spanWithin({}, {})",
+            self.big.describe(),
+            self.little.describe()
+        )
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        let mut terms = self.big.extract_terms();
+        terms.extend(self.little.extract_terms());
+        terms
+    }
+}
+
+impl SpanQuery for SpanWithinQuery {
+    fn field(&self) -> &str {
+        self.little.field()
+    }
+
+    fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
+        let big = self.big.spans(searcher, doc)?;
+        Ok(self
+            .little
+            .spans(searcher, doc)?
+            .into_iter()
+            .filter(|inner| big.iter().any(|outer| outer.contains(inner)))
+            .collect())
+    }
+}
+
+/// Matches spans that end within the first `end` positions of a field.
+///
+/// Lucene's `SpanFirstQuery`: a span survives when its end position is at most
+/// `end`, so it starts near the beginning of the field.
+#[derive(Debug)]
+pub struct SpanFirstQuery {
+    source: Box<dyn SpanQuery>,
+    end: i32,
+}
+
+impl SpanFirstQuery {
+    /// Creates a query keeping spans whose end position is at most `end`.
+    pub fn new(source: Box<dyn SpanQuery>, end: i32) -> Self {
+        SpanFirstQuery { source, end }
+    }
+
+    /// The exclusive position bound on a span's end.
+    pub fn end(&self) -> i32 {
+        self.end
+    }
+}
+
+impl Query for SpanFirstQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        score_span_query(searcher, self)
+    }
+
+    fn describe(&self) -> String {
+        format!("spanFirst({}, {})", self.source.describe(), self.end)
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.source.extract_terms()
+    }
+}
+
+impl SpanQuery for SpanFirstQuery {
+    fn field(&self) -> &str {
+        self.source.field()
+    }
+
+    fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
+        Ok(self
+            .source
+            .spans(searcher, doc)?
+            .into_iter()
+            .filter(|span| span.end <= self.end)
+            .collect())
+    }
+}
+
+/// Reports a different field name for a wrapped span query's spans.
+///
+/// Lucene's `FieldMaskingSpanQuery`. Span queries joined by
+/// [`SpanNearQuery`] must agree on the field; masking lets a clause drawn from
+/// an identically-shaped field participate, and makes length normalization use
+/// the masked field's norms.
+#[derive(Debug)]
+pub struct FieldMaskingSpanQuery {
+    masked: Box<dyn SpanQuery>,
+    field: String,
+}
+
+impl FieldMaskingSpanQuery {
+    /// Creates a query reporting `masked`'s spans under `field`.
+    pub fn new(masked: Box<dyn SpanQuery>, field: impl Into<String>) -> Self {
+        FieldMaskingSpanQuery {
+            masked,
+            field: field.into(),
+        }
+    }
+
+    /// The span query being masked.
+    pub fn masked(&self) -> &dyn SpanQuery {
+        &*self.masked
+    }
+}
+
+impl Query for FieldMaskingSpanQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        score_span_query(searcher, self)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "fieldMaskingSpan({}, field={})",
+            self.masked.describe(),
+            self.field
+        )
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.masked.extract_terms()
+    }
+}
+
+impl SpanQuery for FieldMaskingSpanQuery {
+    fn field(&self) -> &str {
+        &self.field
+    }
+
+    fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
+        self.masked.spans(searcher, doc)
     }
 }
