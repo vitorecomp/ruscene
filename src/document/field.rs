@@ -7,6 +7,7 @@
 
 use super::field_type::FieldType;
 use crate::index::{DocValuesType, VectorEncoding, VectorSimilarityFunction};
+use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// A single name/value pair belonging to a [`Document`](super::Document).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,6 +271,85 @@ impl Field {
         Ok(values)
     }
 
+    /// Creates a dense vector field of half-precision samples, Lucene's
+    /// `KnnFloat16VectorField`.
+    ///
+    /// `values` are widened `f32`s; each is narrowed to an IEEE-754 half on
+    /// write, so the stored precision is the half one. They are encoded as
+    /// lowercase hex of the little-endian half bytes, a `d`-dimensional vector
+    /// becoming `d * 4` hex characters (see [`Field::encode_vector_half`]). The
+    /// field type records the number of dimensions, the `Float16` encoding and
+    /// the similarity function.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` is empty.
+    pub fn float16_vector(
+        name: impl Into<String>,
+        values: &[f32],
+        similarity: VectorSimilarityFunction,
+    ) -> Self {
+        assert!(
+            !values.is_empty(),
+            "vector must have at least one dimension"
+        );
+        Field::with_type(
+            name,
+            Field::encode_vector_half(values),
+            FieldType::new().set_vector_attributes(
+                values.len(),
+                VectorEncoding::Float16,
+                similarity,
+            ),
+        )
+    }
+
+    /// Encodes a slice of `f32` values as lowercase hex of their little-endian
+    /// half-precision bytes, two bytes per dimension.
+    pub fn encode_vector_half(values: &[f32]) -> String {
+        let mut hex = String::with_capacity(values.len() * 4);
+        for value in values {
+            for byte in f32_to_f16_bits(*value).to_le_bytes() {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+        }
+        hex
+    }
+
+    /// Decodes a hex string produced by [`Field::encode_vector_half`] back into
+    /// `dims` `f32` values.
+    ///
+    /// Returns an error when the string is not exactly `dims * 4` hex characters
+    /// long or contains a non-hex character.
+    pub fn decode_vector_half(hex: &str, dims: usize) -> Result<Vec<f32>, String> {
+        if !hex.len().is_multiple_of(2) {
+            return Err(format!("hex string has odd length {}", hex.len()));
+        }
+        let expected = dims
+            .checked_mul(4)
+            .ok_or_else(|| format!("vector dimension count {dims} is too large"))?;
+        if hex.len() != expected {
+            return Err(format!(
+                "expected {expected} hex characters for {dims} dimensions, found {}",
+                hex.len()
+            ));
+        }
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("hex string contains non-hex characters".to_string());
+        }
+        let mut values = Vec::with_capacity(dims);
+        for start in (0..hex.len()).step_by(4) {
+            let mut half = [0u8; 2];
+            for (offset, slot) in half.iter_mut().enumerate() {
+                let pair_start = start + offset * 2;
+                *slot = u8::from_str_radix(&hex[pair_start..pair_start + 2], 16)
+                    .map_err(|err| format!("invalid hex byte at {pair_start}: {err}"))?;
+            }
+            values.push(f16_bits_to_f32(u16::from_le_bytes(half)));
+        }
+        Ok(values)
+    }
+
     /// Creates a field with an explicit [`FieldType`].
     pub fn with_type(
         name: impl Into<String>,
@@ -340,6 +420,26 @@ mod tests {
         );
         assert!(Field::decode_vector_bytes("01ff", 3).is_err());
         assert!(Field::decode_vector_bytes("zz", 1).is_err());
+    }
+
+    #[test]
+    fn half_vector_hex_is_lowercase_and_round_trips() {
+        // 1.0 is 0x3c00 and -2.0 is 0xc000 in half precision, little-endian.
+        assert_eq!(Field::encode_vector_half(&[1.0]), "003c");
+        assert_eq!(Field::encode_vector_half(&[1.0, -2.0]), "003c00c0");
+        let values = [1.0f32, -2.5, 0.125, 2048.0, -0.0];
+        let encoded = Field::encode_vector_half(&values);
+        assert_eq!(encoded.len(), values.len() * 4);
+        let decoded = Field::decode_vector_half(&encoded, values.len()).unwrap();
+        assert_eq!(decoded, values);
+        assert_eq!(
+            Field::float16_vector("v", &[0.0, 1.0], VectorSimilarityFunction::Euclidean)
+                .field_type()
+                .vector_encoding(),
+            VectorEncoding::Float16
+        );
+        assert!(Field::decode_vector_half("003c", 2).is_err());
+        assert!(Field::decode_vector_half("zzzz", 1).is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::codecs::{
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
 use crate::util::bkd::BKDConfig;
+use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
@@ -561,6 +562,39 @@ impl IndexReader {
         allowed: Option<&BTreeSet<i32>>,
     ) -> Result<Vec<(i32, f32)>> {
         let query: Vec<f32> = query.iter().map(|&sample| f32::from(sample)).collect();
+        self.knn_search_filtered(field, &query, k, ef, allowed)
+    }
+
+    /// The `k` documents nearest a **half-precision** `query` in `field`.
+    ///
+    /// Each sample of `query` is narrowed to a half and widened back, so the
+    /// comparison uses the same half precision the field stores; see
+    /// [`knn_search_filtered`](Self::knn_search_filtered) for the search
+    /// contract.
+    pub fn knn_float16_search(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> Result<Vec<(i32, f32)>> {
+        self.knn_float16_search_filtered(field, query, k, ef, None)
+    }
+
+    /// The `k` documents nearest a **half-precision** `query` in `field` that
+    /// are in `allowed`.
+    pub fn knn_float16_search_filtered(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        allowed: Option<&BTreeSet<i32>>,
+    ) -> Result<Vec<(i32, f32)>> {
+        let query: Vec<f32> = query
+            .iter()
+            .map(|&sample| f16_bits_to_f32(f32_to_f16_bits(sample)))
+            .collect();
         self.knn_search_filtered(field, &query, k, ef, allowed)
     }
 

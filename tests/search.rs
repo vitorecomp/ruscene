@@ -8,12 +8,12 @@ use ruscene::search::{
     ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery,
     FieldExistsQuery, FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch,
     IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery,
-    KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
-    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, QueryRescorer,
-    RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
-    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery, TermInSetQuery,
-    TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector,
-    TotalHitCountCollector, WildcardQuery,
+    KnnFloat16VectorQuery, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
+    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser,
+    QueryRescorer, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery,
+    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
+    SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery,
+    ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -2381,6 +2381,88 @@ fn knn_byte_vector_query_uses_integer_similarity() {
             .unwrap()
             .total_hits,
         0
+    );
+}
+
+#[test]
+fn knn_float16_vector_query_uses_the_field_similarity() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Half samples that are exactly representable, indexed with dot product.
+    let corpus: [[f32; 2]; 4] = [[1.0, 0.0], [0.5, 0.0], [3.0, 0.0], [-1.0, 0.0]];
+    for (index, vector) in corpus.iter().enumerate() {
+        let mut document = Document::new();
+        document.add(Field::float16_vector(
+            "v",
+            vector,
+            VectorSimilarityFunction::DotProduct,
+        ));
+        document.add(Field::string(
+            "tag",
+            if index % 2 == 0 { "keep" } else { "drop" },
+        ));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // The half path compares widened samples with the float arithmetic, so the
+    // ordering and the raw dot-product scores match the float field.
+    let query = vec![1.0f32, 0.0];
+    let top = searcher
+        .search(&KnnFloat16VectorQuery::new("v", query.clone(), 3), 10)
+        .unwrap();
+    assert_eq!(top.doc_ids(), vec![2, 0, 1]);
+    assert!((top.score_docs[0].score - 3.0).abs() < 1e-6);
+    assert!((top.score_docs[1].score - 1.0).abs() < 1e-6);
+    assert!((top.score_docs[2].score - 0.5).abs() < 1e-6);
+
+    // A filter restricts the candidates.
+    let filtered = searcher
+        .search(
+            &KnnFloat16VectorQuery::new("v", query.clone(), 4)
+                .with_filter(TermQuery::new("tag", "keep")),
+            10,
+        )
+        .unwrap();
+    assert_eq!(filtered.doc_ids(), vec![2, 0]);
+
+    // A query sample is narrowed to a half before scoring, so 2049 behaves as
+    // its even neighbour 2048: both docs tie and document order breaks it.
+    let quantized = searcher
+        .search(&KnnFloat16VectorQuery::new("v", vec![2049.0, 0.0], 4), 10)
+        .unwrap();
+    let deferred = searcher
+        .search(&KnnFloat16VectorQuery::new("v", vec![2048.0, 0.0], 4), 10)
+        .unwrap();
+    assert_eq!(quantized.doc_ids(), deferred.doc_ids());
+    assert_eq!(quantized.score_docs, deferred.score_docs);
+
+    // k = 0 and a field with no vectors match nothing.
+    assert_eq!(
+        searcher
+            .search(&KnnFloat16VectorQuery::new("v", vec![1.0, 0.0], 0), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    assert_eq!(
+        searcher
+            .search(
+                &KnnFloat16VectorQuery::new("missing", vec![1.0, 0.0], 3),
+                10
+            )
+            .unwrap()
+            .total_hits,
+        0
+    );
+
+    // A query whose length differs from the field is an error.
+    assert!(
+        searcher
+            .search(&KnnFloat16VectorQuery::new("v", vec![1.0, 0.0, 0.0], 3), 10)
+            .is_err()
     );
 }
 

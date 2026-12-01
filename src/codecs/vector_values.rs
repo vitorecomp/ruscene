@@ -6,11 +6,12 @@
 //! each field's shape and where its vectors live, and a `.vec` **data** file
 //! holds the raw payloads.
 //!
-//! A field's samples are either little-endian `f32` values (`Float32`, four
-//! bytes each) or signed 8-bit integers (`Byte`, one byte each); the
-//! [`VectorEncoding`] recorded in the metadata says which. Byte samples are
-//! exposed internally as the exact integer they represent, so both encodings
-//! flow through the same `f32`-valued API.
+//! A field's samples are little-endian `f32` values (`Float32`, four bytes
+//! each), little-endian half-precision values (`Float16`, two bytes each), or
+//! signed 8-bit integers (`Byte`, one byte each); the [`VectorEncoding`]
+//! recorded in the metadata says which. Byte and half samples are exposed
+//! internally as `f32`, so every encoding flows through the same `f32`-valued
+//! API.
 //!
 //! The layout is this port's own-native serialization, not Lucene's byte
 //! compatible framing. Vectors are addressed by their 0-based ordinal within a
@@ -25,6 +26,7 @@ use std::collections::BTreeMap;
 use crate::error::{Error, Result};
 use crate::index::{VectorEncoding, VectorSimilarityFunction};
 use crate::store::{ByteArrayDataInput, ByteArrayDataOutput, DataInput, DataOutput};
+use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Codec name recorded in the `.vem` header.
 pub const VECTOR_VALUES_CODEC: &str = "RusceneVectors";
@@ -129,6 +131,11 @@ fn write_vector(data: &mut Vec<u8>, field: &FieldVectors, vector: &[f32]) -> Res
         VectorEncoding::Float32 => {
             for value in vector {
                 data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        VectorEncoding::Float16 => {
+            for value in vector {
+                data.extend_from_slice(&f32_to_f16_bits(*value).to_le_bytes());
             }
         }
         VectorEncoding::Byte => {
@@ -277,7 +284,8 @@ impl VectorValuesReader {
     ///
     /// Returns `None` when the field is absent or `doc` has no vector. A byte
     /// field's samples are returned as the exact integer value each `i8`
-    /// represents; use [`encoding`](Self::encoding) to tell the two apart.
+    /// represents and a half field's as their widened `f32`; use
+    /// [`encoding`](Self::encoding) to tell them apart.
     pub fn vector(&self, field_number: i32, doc: i32) -> Option<Vec<f32>> {
         let meta = self.fields.get(&field_number)?;
         let ordinal = meta.docs.binary_search(&doc).ok()?;
@@ -294,6 +302,13 @@ impl VectorValuesReader {
                 .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect(),
             VectorEncoding::Byte => bytes.iter().map(|byte| *byte as i8 as f32).collect(),
+            // `end - start == dims * 2`, so `as_chunks` leaves no remainder.
+            VectorEncoding::Float16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| f16_bits_to_f32(u16::from_le_bytes(*chunk)))
+                .collect(),
         })
     }
 

@@ -2006,6 +2006,117 @@ impl Query for KnnByteVectorQuery {
     }
 }
 
+/// Finds the `k` nearest-neighbour documents to a query **half-precision**
+/// vector.
+///
+/// Lucene's `KnnFloat16VectorQuery`. It behaves exactly like
+/// [`KnnFloatVectorQuery`] — the samples are compared with float arithmetic —
+/// except that the field stores each sample in 16 bits, so a query sample is
+/// narrowed to a half before scoring and the field's stored samples are widened
+/// back on read.
+///
+/// The field must be a dense half-vector field (see
+/// [`Field::float16_vector`](crate::document::Field::float16_vector)). A query
+/// vector whose length does not match the field's dimensions is an error.
+#[derive(Debug)]
+pub struct KnnFloat16VectorQuery {
+    field: String,
+    query_vector: Vec<f32>,
+    k: usize,
+    ef_search: usize,
+    filter: Option<Box<dyn Query>>,
+}
+
+impl KnnFloat16VectorQuery {
+    /// Creates a query for the `k` documents nearest `query_vector` in `field`.
+    pub fn new(field: impl Into<String>, query_vector: Vec<f32>, k: usize) -> Self {
+        KnnFloat16VectorQuery {
+            field: field.into(),
+            query_vector,
+            k,
+            ef_search: DEFAULT_EF_SEARCH,
+            filter: None,
+        }
+    }
+
+    /// Sets the search beam width (`efSearch`) used when a graph is available.
+    pub fn with_ef_search(mut self, ef_search: usize) -> Self {
+        self.ef_search = ef_search;
+        self
+    }
+
+    /// Restricts the search to documents `filter` matches.
+    pub fn with_filter(mut self, filter: impl Query + 'static) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// The filter restricting the candidates, if one was set.
+    pub fn filter(&self) -> Option<&dyn Query> {
+        self.filter.as_deref()
+    }
+
+    /// The field being searched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The query vector.
+    pub fn query_vector(&self) -> &[f32] {
+        &self.query_vector
+    }
+
+    /// The number of neighbours to return.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// The search beam width.
+    pub fn ef_search(&self) -> usize {
+        self.ef_search
+    }
+}
+
+impl Query for KnnFloat16VectorQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        match &self.filter {
+            Some(filter) => {
+                let allowed: BTreeSet<i32> = filter
+                    .matches(searcher)?
+                    .into_iter()
+                    .map(|(doc, _)| doc)
+                    .collect();
+                searcher.reader().knn_float16_search_filtered(
+                    &self.field,
+                    &self.query_vector,
+                    self.k,
+                    self.ef_search,
+                    Some(&allowed),
+                )
+            }
+            None => searcher.reader().knn_float16_search(
+                &self.field,
+                &self.query_vector,
+                self.k,
+                self.ef_search,
+            ),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let filter = match &self.filter {
+            Some(filter) => format!(", filter={}", filter.describe()),
+            None => String::new(),
+        };
+        format!(
+            "KnnFloat16VectorQuery [field={}, k={}, dims={}{filter}]",
+            self.field,
+            self.k,
+            self.query_vector.len()
+        )
+    }
+}
+
 /// Matches no documents.///
 /// Useful as the analyzed form of an empty query, and as a placeholder in
 /// boolean rewrites.

@@ -128,7 +128,7 @@ impl VectorSimilarityFunction {
     /// Panics if `a` and `b` have different lengths.
     pub fn compare_values(&self, encoding: VectorEncoding, a: &[f32], b: &[f32]) -> f32 {
         match encoding {
-            VectorEncoding::Float32 => self.compare(a, b),
+            VectorEncoding::Float32 | VectorEncoding::Float16 => self.compare(a, b),
             VectorEncoding::Byte => {
                 let a: Vec<i8> = a.iter().map(|&value| value as i8).collect();
                 let b: Vec<i8> = b.iter().map(|&value| value as i8).collect();

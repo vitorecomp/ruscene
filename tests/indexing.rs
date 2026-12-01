@@ -1307,6 +1307,48 @@ fn byte_vector_values_round_trip_and_survive_a_merge() {
 }
 
 #[test]
+fn float16_vector_values_round_trip_and_survive_a_merge() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    // Two commits so a merge has something to combine. The first vector is
+    // exactly representable in a half; the second is not, so widening it back
+    // must give the nearest half value rather than the original `f32`.
+    for vector in [[1.0f32, -2.5, 0.125], [0.1, 2049.0, -3.0]] {
+        let mut document = Document::new();
+        document.add(Field::float16_vector(
+            "v",
+            &vector,
+            VectorSimilarityFunction::Euclidean,
+        ));
+        writer.add_document(document).unwrap();
+        writer.commit().unwrap();
+    }
+    assert_eq!(
+        IndexReader::open(Box::new(directory.clone()))
+            .unwrap()
+            .num_segments(),
+        2
+    );
+
+    writer.force_merge().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 1);
+    // The reader hands half samples back widened to `f32`.
+    let values = reader.vector_values("v").expect("a vector field");
+    assert_eq!(values[0], Some(vec![1.0, -2.5, 0.125]));
+    let second = values[1].clone().expect("a vector");
+    // `0.1` is not a half; its two-byte encoding widens to the nearest half.
+    assert!((second[0] - 0.1).abs() < 0.0001);
+    assert_ne!(f32::to_bits(second[0]), f32::to_bits(0.1));
+    // 2049 rounds to the even neighbour 2048.
+    assert_eq!(second[1], 2048.0);
+    assert_eq!(second[2], -3.0);
+}
+
+#[test]
 fn vector_values_round_trip_through_the_index() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

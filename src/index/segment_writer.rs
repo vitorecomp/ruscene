@@ -352,6 +352,11 @@ impl SegmentWriter {
                     Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
                 })?
             }
+            VectorEncoding::Float16 => {
+                Field::decode_vector_half(field.value(), dims).map_err(|reason| {
+                    Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
+                })?
+            }
             VectorEncoding::Byte => Field::decode_vector_bytes(field.value(), dims)
                 .map_err(|reason| {
                     Error::illegal_argument(format!("vector field \"{}\": {reason}", field.name()))
