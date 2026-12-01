@@ -48,6 +48,15 @@ pub trait Codec: fmt::Debug + Send + Sync {
 
     /// The codec name written into a stored fields metadata (`.fdm`) header.
     fn stored_fields_meta_codec(&self) -> &str;
+
+    /// The format name written into a term vectors data (`.tvd`) header.
+    fn term_vectors_format_codec(&self) -> &str;
+
+    /// The codec name written into a term vectors index (`.tvx`) header.
+    fn term_vectors_index_codec(&self) -> &str;
+
+    /// The codec name written into a term vectors metadata (`.tvm`) header.
+    fn term_vectors_meta_codec(&self) -> &str;
 }
 
 /// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
@@ -108,6 +117,18 @@ impl Codec for Lucene90Codec {
     fn stored_fields_meta_codec(&self) -> &str {
         super::lucene90_stored_fields::STORED_FIELDS_META_CODEC
     }
+
+    fn term_vectors_format_codec(&self) -> &str {
+        super::lucene90_term_vectors::TERM_VECTORS_FORMAT_NAME
+    }
+
+    fn term_vectors_index_codec(&self) -> &str {
+        super::lucene90_term_vectors::TERM_VECTORS_INDEX_CODEC
+    }
+
+    fn term_vectors_meta_codec(&self) -> &str {
+        super::lucene90_term_vectors::TERM_VECTORS_META_CODEC
+    }
 }
 
 /// Looks up a codec by its [`name`](Codec::name), Lucene's `Codec.forName`.
@@ -145,6 +166,15 @@ mod tests {
         );
         assert_eq!(codec.stored_fields_index_codec(), "Lucene90FieldsIndexIdx");
         assert_eq!(codec.stored_fields_meta_codec(), "Lucene90FieldsIndexMeta");
+        assert_eq!(codec.term_vectors_format_codec(), "Lucene90TermVectorsData");
+        assert_eq!(
+            codec.term_vectors_index_codec(),
+            "Lucene90TermVectorsIndexIdx"
+        );
+        assert_eq!(
+            codec.term_vectors_meta_codec(),
+            "Lucene90TermVectorsIndexMeta"
+        );
     }
 
     #[test]

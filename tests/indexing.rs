@@ -2,8 +2,8 @@
 //! them back with an `IndexReader`.
 
 use ruscene::codecs::{
-    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, lucene90_stored_fields, read_footer,
-    read_index_header,
+    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, lucene90_stored_fields,
+    lucene90_term_vectors, read_footer, read_index_header,
 };
 use ruscene::document::{Document, Field};
 use ruscene::index::{
@@ -2157,4 +2157,120 @@ fn stored_fields_files_are_byte_for_byte_lucene90() {
     assert_eq!(reader.stored_field(0, "note"), Some("first"));
     assert_eq!(reader.stored_field(1, "title"), Some("Two"));
     assert_eq!(reader.stored_field(1, "note"), None);
+}
+
+/// The term vectors files written by a real commit are Lucene's
+/// `Lucene90TermVectorsFormat` layout byte-for-byte: the
+/// `Lucene90TermVectorsData` / `Lucene90TermVectorsIndexIdx` /
+/// `Lucene90TermVectorsIndexMeta` headers, the chunked documents with their
+/// packed field and term metadata, and the monotonic chunk index.
+#[test]
+fn term_vectors_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text_with_vectors("body", "the quick fox fox"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text_with_vectors("body", "the lazy dog"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let tvd = read_file(".tvd");
+    let tvx = read_file(".tvx");
+    let tvm = read_file(".tvm");
+
+    // The three headers name the codecs, carry version 0 and share one id.
+    let tvd_header = read_index_header(&mut ByteArrayDataInput::new(tvd.clone())).unwrap();
+    let tvx_header = read_index_header(&mut ByteArrayDataInput::new(tvx.clone())).unwrap();
+    let tvm_header = read_index_header(&mut ByteArrayDataInput::new(tvm.clone())).unwrap();
+    assert_eq!(&tvd_header[5..28], b"Lucene90TermVectorsData");
+    assert_eq!(&tvx_header[5..32], b"Lucene90TermVectorsIndexIdx");
+    assert_eq!(&tvm_header[5..33], b"Lucene90TermVectorsIndexMeta");
+    assert_eq!(&tvd_header[28..32], &0i32.to_be_bytes());
+    assert_eq!(&tvx_header[32..36], &0i32.to_be_bytes());
+    assert_eq!(&tvm_header[33..37], &0i32.to_be_bytes());
+    assert_eq!(&tvd_header[32..48], &tvx_header[36..52]);
+    assert_eq!(&tvd_header[32..48], &tvm_header[37..53]);
+
+    // The bytes below were captured from Lucene 10.6.0 indexing the same two
+    // documents. Only the random segment id and (hence) the footer CRC differ,
+    // so every byte between the header and footer must match.
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    let oracle_tvd = decode(
+        "3fd76c17174c7563656e6539305465726d566563746f72734461746100000000f6ed483a153de5afa5\
+         2be49c6b4243d200000500010100010000010102010f01040375900380059490f006666f78717569636b\
+         746865646f676c617a79746865c02893e800000000000000007512dd76",
+    );
+    let oracle_tvx = decode(
+        "3fd76c171b4c7563656e6539305465726d566563746f7273496e64657849647800000000f6ed483a153d\
+         e5afa52be49c6b4243d200c02893e800000000000000000c73095b",
+    );
+    let oracle_tvm = decode(
+        "3fd76c171c4c7563656e6539305465726d566563746f7273496e6465784d65746100000000f6ed483a153d\
+         e5afa52be49c6b4243d200028020020000000a000000020000003500000000000000000000000000000000\
+         0000400000000000000000003500000000000000310000000000000000003c420000000000000000003500\
+         0000000000006000000000000000010102c02893e80000000000000000338bfe82",
+    );
+    fn body(bytes: &[u8]) -> Vec<u8> {
+        let header = read_index_header(&mut ByteArrayDataInput::new(bytes.to_vec())).unwrap();
+        bytes[header.len()..bytes.len() - FOOTER_LENGTH as usize].to_vec()
+    }
+    assert_eq!(body(&tvd), body(&oracle_tvd));
+    assert_eq!(body(&tvx), body(&oracle_tvx));
+    assert_eq!(body(&tvm), body(&oracle_tvm));
+
+    // And ruscene reads the bytes a real Lucene commit produced.
+    let vectors = lucene90_term_vectors::read(&oracle_tvd, &oracle_tvx, &oracle_tvm).unwrap();
+    let docs = &vectors[&0];
+    assert_eq!(docs.len(), 2);
+    let expected = |terms: &[(&str, i32, &[i32])]| {
+        terms
+            .iter()
+            .map(|(term, freq, positions)| ruscene::codecs::TermVectorTerm {
+                term: term.to_string(),
+                freq: *freq,
+                positions: positions.to_vec(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        docs[0].terms,
+        expected(&[("fox", 2, &[2, 3]), ("quick", 1, &[1]), ("the", 1, &[0])])
+    );
+    assert_eq!(
+        docs[1].terms,
+        expected(&[("dog", 1, &[2]), ("lazy", 1, &[1]), ("the", 1, &[0])])
+    );
+
+    // And the vectors come back through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let vector = reader.term_vector(0, "body").expect("term vector stored");
+    let fox = vector
+        .terms
+        .iter()
+        .find(|term| term.term == "fox")
+        .expect("fox term");
+    assert_eq!(fox.freq, 2);
+    assert_eq!(fox.positions, vec![2, 3]);
+    assert_eq!(reader.term_vector(1, "body").unwrap().len(), 3);
 }

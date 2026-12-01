@@ -111,7 +111,7 @@ Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
 per-segment formats, and the first concrete codec, `codecs::Lucene90Codec`, is
 registered under Lucene's own name.
 
-Four formats are ported to Lucene's exact byte layout and covered by
+Five formats are ported to Lucene's exact byte layout and covered by
 byte-for-byte tests that compare a real commit's files against the documented
 layout:
 
@@ -130,13 +130,19 @@ layout:
   `Lucene90StoredFieldsFastData`/`Lucene90FieldsIndexIdx`/`Lucene90FieldsIndexMeta`):
   chunked documents compressed with LZ4 against a preset dictionary
   (`codecs::lucene90_stored_fields`, built on `util::lz4`), the packed
-  per-document integer arrays, and the two `DirectMonotonic` chunk indexes.
+  per-document integer arrays, and the two `DirectMonotonic` chunk indexes;
+- term vectors (`.tvd`/`.tvx`/`.tvm`,
+  `Lucene90TermVectorsData`/`Lucene90TermVectorsIndexIdx`/`Lucene90TermVectorsIndexMeta`):
+  chunked documents with their distinct field numbers, per-field flags and
+  packed term metadata, the LZ4-compressed term suffixes
+  (`codecs::lucene90_term_vectors`, built on `util::lz4` and
+  `util::block_packed`), and the monotonic chunk index.
 
-The remaining per-segment formats (postings, terms dictionary, term vectors and
-points) are still ruscene-native layouts — they read back what ruscene wrote,
-and are covered by round-trip tests, but they are not yet byte-compatible with
-Lucene's own files. Each follows the pattern established by the four above: port
-it to Lucene's layout, register its codec names on `Lucene90Codec`, and add a
+The remaining per-segment formats (postings, terms dictionary and points) are
+still ruscene-native layouts — they read back what ruscene wrote, and are
+covered by round-trip tests, but they are not yet byte-compatible with Lucene's
+own files. Each follows the pattern established by the five above: port it to
+Lucene's layout, register its codec names on `Lucene90Codec`, and add a
 byte-for-byte test.
 
 ## Testing

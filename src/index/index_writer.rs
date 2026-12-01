@@ -3,7 +3,7 @@
 //! On [`commit`](IndexWriter::commit) the buffered documents are flushed as a
 //! new segment: its field infos (`.fnm`), postings (`.pst`), norms
 //! (`.nvd`/`.nvm`), doc values (`.dvd`/`.dvm`/`.dvp`), stored fields
-//! (`.fdt`/`.fdx`/`.fdm`)
+//! (`.fdt`/`.fdx`/`.fdm`), term vectors (`.tvd`/`.tvx`/`.tvm`)
 //! and segment info (`.si`) are written, and a fresh `segments_N` commit point
 //! lists every live segment. Deletions buffered with
 //! [`delete_documents`](IndexWriter::delete_documents) are applied as a live
@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
     POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, live_docs, lucene90_doc_values,
-    lucene90_stored_fields, norms, points, postings, term_vectors, vector_index, vector_values,
-    write_compound_file, write_footer, write_index_header,
+    lucene90_stored_fields, lucene90_term_vectors, norms, points, postings, vector_index,
+    vector_values, write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -568,16 +568,7 @@ impl IndexWriter {
         files.insert(norms_meta_file);
 
         if !data.term_vectors.is_empty() {
-            let term_vectors_file = format!("{name}.tvd");
-            write_index_file(
-                &*self.directory,
-                &term_vectors_file,
-                term_vectors::TERM_VECTORS_CODEC,
-                term_vectors::TERM_VECTORS_VERSION,
-                &id,
-                |out| term_vectors::write(out, &data.term_vectors),
-            )?;
-            files.insert(term_vectors_file);
+            files.extend(write_term_vectors(&*self.directory, name, &id, data)?);
         }
 
         if !data.doc_values.is_empty() {
@@ -919,4 +910,35 @@ fn write_stored_fields(
         output.close()?;
     }
     Ok(vec![fdt_file, fdx_file, fdm_file])
+}
+
+/// Writes a segment's term vectors as Lucene's `.tvd` / `.tvx` / `.tvm` trio.
+///
+/// The `.tvd` / `.tvx` pointers are absolute file pointers, so all three files
+/// are built together, exactly as `Lucene90CompressingTermVectorsWriter` does.
+/// Returns the names of the files that were written.
+fn write_term_vectors(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<Vec<String>> {
+    let tvd_file = format!("{name}.tvd");
+    let tvx_file = format!("{name}.tvx");
+    let tvm_file = format!("{name}.tvm");
+
+    let files = lucene90_term_vectors::write_all(id, &data.term_vectors)?;
+    // Each header is already part of the buffer, so append the footer and close.
+    for (file_name, bytes) in [
+        (&tvd_file, &files.tvd),
+        (&tvx_file, &files.tvx),
+        (&tvm_file, &files.tvm),
+    ] {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(file_name, IOContext::DEFAULT)?);
+        output.write_bytes(bytes)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    Ok(vec![tvd_file, tvx_file, tvm_file])
 }

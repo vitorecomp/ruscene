@@ -250,6 +250,15 @@ impl<'a> BlockPackedReaderIterator<'a> {
         self.ord
     }
 
+    /// The byte position just past the last block this iterator decoded.
+    ///
+    /// After every value has been consumed this is the length of the encoded
+    /// stream, which lets a caller advance a cursor past one stream and on to
+    /// the next.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
     /// Reads the next value, or `None` at the end of the stream.
     ///
     /// # Errors

@@ -12,7 +12,7 @@ use crate::codecs::{
     TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
     VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
     VectorValuesReader, check_footer, check_index_header, compound_entries_file_name, live_docs,
-    lucene90_doc_values, lucene90_stored_fields, norms, retrieve_checksum, term_vectors,
+    lucene90_doc_values, lucene90_stored_fields, lucene90_term_vectors, norms, retrieve_checksum,
 };
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
@@ -269,20 +269,30 @@ impl SegmentReader {
             .iter()
             .any(FieldInfo::has_term_vectors)
         {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.tvd"), IOContext::DEFAULT)?,
-            );
-            check_index_header(
-                &mut input,
-                term_vectors::TERM_VECTORS_CODEC,
-                term_vectors::TERM_VECTORS_VERSION,
-                term_vectors::TERM_VECTORS_VERSION,
+            // The `.tvd` chunk pointers and `.tvx` offsets are absolute file
+            // pointers, so all three files are read whole (headers included).
+            let tvd = read_verified_file(
+                directory,
+                &format!("{name}.tvd"),
+                lucene90_term_vectors::TERM_VECTORS_FORMAT_NAME,
+                lucene90_term_vectors::TERM_VECTORS_VERSION,
                 id,
-                "",
             )?;
-            let vectors = term_vectors::read(&mut input)?;
-            check_footer(&mut input)?;
-            vectors
+            let tvx = read_verified_file(
+                directory,
+                &format!("{name}.tvx"),
+                lucene90_term_vectors::TERM_VECTORS_INDEX_CODEC,
+                lucene90_term_vectors::TERM_VECTORS_INDEX_VERSION,
+                id,
+            )?;
+            let tvm = read_verified_file(
+                directory,
+                &format!("{name}.tvm"),
+                lucene90_term_vectors::TERM_VECTORS_META_CODEC,
+                lucene90_term_vectors::TERM_VECTORS_VERSION,
+                id,
+            )?;
+            lucene90_term_vectors::read(&tvd, &tvx, &tvm)?
         } else {
             BTreeMap::new()
         };
