@@ -18,7 +18,7 @@ use super::rectangle::Rectangle;
 use super::xy_rectangle::XYRectangle;
 
 /// The distance logic behind a [`Circle2D`].
-trait DistanceCalculator {
+trait DistanceCalculator: Send + Sync {
     /// Whether the point lies within the circle.
     fn contains(&self, x: f64, y: f64) -> bool;
     /// Whether the segment `a`-`b` passes within the circle's radius.

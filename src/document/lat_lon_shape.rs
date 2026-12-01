@@ -9,11 +9,61 @@
 //!
 //! The doc-value variants of Lucene's factories — `createDocValueField` and the
 //! `LatLonShapeDocValues` it builds — are not ported yet.
+//!
+//! # Queries
+//!
+//! The query factories mirror Lucene's `LatLonShape.newBoxQuery` and friends,
+//! but Lucene's variadic `LatLonGeometry...` argument becomes a slice of
+//! [`GeometryRef`], which is also what lets [`new_geometry_query`] recognise the
+//! bounding box case that has to be split across the dateline.
+//!
+//! Lucene answers a bounding-box query with `LatLonShapeBoundingBoxQuery`, a
+//! variant that compares the encoded integers directly instead of decoding them
+//! to doubles. ruscene routes every geometry, boxes included, through the
+//! generic [`LatLonShapeQuery`]: a difference in how the cell relation is
+//! computed, not in which documents come back.
 
 use super::field::Field;
-use super::shape_field;
-use crate::error::Result;
-use crate::geo::{Line, Polygon, encode_latitude, encode_longitude, tessellate};
+use super::shape_field::{self, QueryRelation};
+use super::spatial_query::LatLonShapeQuery;
+use crate::error::{Error, Result};
+use crate::geo::{
+    Circle, LatLonGeometry, Line, MAX_LON_INCL, MIN_LON_INCL, Point, Polygon, Rectangle,
+    lat_lon_geometry, tessellate,
+};
+use crate::geo::{Geometry, encode_latitude, encode_longitude};
+use crate::search::{BooleanQuery, ConstantScoreQuery, Occur, Query};
+
+/// One geometry to query with, Lucene's `LatLonGeometry...` argument array.
+///
+/// Lucene inspects the runtime type of each geometry to pick a query; Rust has
+/// no such inspection, so the caller says which geometry it is.
+#[derive(Clone, Copy, Debug)]
+pub enum GeometryRef<'a> {
+    /// A latitude/longitude bounding box.
+    Rectangle(&'a Rectangle),
+    /// A latitude/longitude point.
+    Point(&'a Point),
+    /// A linestring.
+    Line(&'a Line),
+    /// A polygon.
+    Polygon(&'a Polygon),
+    /// A distance circle.
+    Circle(&'a Circle),
+}
+
+impl<'a> GeometryRef<'a> {
+    /// The geometry as the trait object the component builder takes.
+    fn as_geometry(self) -> &'a dyn LatLonGeometry {
+        match self {
+            GeometryRef::Rectangle(geometry) => geometry,
+            GeometryRef::Point(geometry) => geometry,
+            GeometryRef::Line(geometry) => geometry,
+            GeometryRef::Polygon(geometry) => geometry,
+            GeometryRef::Circle(geometry) => geometry,
+        }
+    }
+}
 
 /// Indexable fields for a polygon, Lucene's
 /// `LatLonShape.createIndexableFields(String, Polygon, boolean)`.
@@ -71,6 +121,188 @@ pub fn point_indexable_fields(
     Ok(vec![shape_field::flat_triangle_field(
         name, x, y, x, y, x, y,
     )?])
+}
+
+/// Rejects the geometry/relation pairs Lucene's shape query cannot answer.
+///
+/// Lucene's `LatLonShapeQuery.validateGeometries`: a `WITHIN` query has no
+/// meaning for a linestring, because a linestring has no interior to be within.
+fn validate_geometries(relation: QueryRelation, geometries: &[GeometryRef<'_>]) -> Result<()> {
+    if relation == QueryRelation::Within {
+        for geometry in geometries {
+            if matches!(geometry, GeometryRef::Line(_)) {
+                return Err(Error::illegal_argument(format!(
+                    "LatLonShapeQuery does not support {relation:?} queries with line geometries"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// bounding box, Lucene's `LatLonShape.newBoxQuery`.
+///
+/// A `CONTAINS` box that crosses the dateline becomes the intersection of the
+/// two boxes it is the union of, since no single region describes both halves.
+pub fn new_box_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    min_latitude: f64,
+    max_latitude: f64,
+    min_longitude: f64,
+    max_longitude: f64,
+) -> Result<Box<dyn Query>> {
+    let field = field.into();
+    if relation == QueryRelation::Contains && min_longitude > max_longitude {
+        let mut builder = BooleanQuery::new();
+        builder.add(
+            Occur::Must,
+            new_box_query(
+                field.clone(),
+                relation,
+                min_latitude,
+                max_latitude,
+                min_longitude,
+                MAX_LON_INCL,
+            )?,
+        );
+        builder.add(
+            Occur::Must,
+            new_box_query(
+                field,
+                relation,
+                min_latitude,
+                max_latitude,
+                MIN_LON_INCL,
+                max_longitude,
+            )?,
+        );
+        return Ok(Box::new(builder));
+    }
+    let rectangle = Rectangle::new(min_latitude, max_latitude, min_longitude, max_longitude)?;
+    Ok(Box::new(LatLonShapeQuery::from_component(
+        field,
+        relation,
+        rectangle.to_component_2d()?,
+    )?))
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// linestrings, Lucene's `LatLonShape.newLineQuery`.
+pub fn new_line_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    lines: &[&Line],
+) -> Result<Box<dyn Query>> {
+    let geometries: Vec<GeometryRef<'_>> =
+        lines.iter().map(|line| GeometryRef::Line(line)).collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// polygons, Lucene's `LatLonShape.newPolygonQuery`.
+pub fn new_polygon_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    polygons: &[&Polygon],
+) -> Result<Box<dyn Query>> {
+    let geometries: Vec<GeometryRef<'_>> = polygons
+        .iter()
+        .map(|polygon| GeometryRef::Polygon(polygon))
+        .collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// points, Lucene's `LatLonShape.newPointQuery`.
+///
+/// Each point is a `(latitude, longitude)` pair.
+pub fn new_point_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    points: &[(f64, f64)],
+) -> Result<Box<dyn Query>> {
+    let owned: Vec<Point> = points
+        .iter()
+        .map(|&(latitude, longitude)| Point::new(latitude, longitude))
+        .collect::<Result<_>>()?;
+    let geometries: Vec<GeometryRef<'_>> = owned.iter().map(GeometryRef::Point).collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// circles, Lucene's `LatLonShape.newDistanceQuery`.
+pub fn new_distance_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    circles: &[&Circle],
+) -> Result<Box<dyn Query>> {
+    let geometries: Vec<GeometryRef<'_>> = circles
+        .iter()
+        .map(|circle| GeometryRef::Circle(circle))
+        .collect();
+    new_geometry_query(field, relation, &geometries)
+}
+
+/// Creates a query matching indexed shapes that have `relation` with the
+/// geometries, Lucene's `LatLonShape.newGeometryQuery`.
+pub fn new_geometry_query(
+    field: impl Into<String>,
+    relation: QueryRelation,
+    geometries: &[GeometryRef<'_>],
+) -> Result<Box<dyn Query>> {
+    let field = field.into();
+    if geometries.is_empty() {
+        return Err(Error::illegal_argument("geometries must not be empty"));
+    }
+    validate_geometries(relation, geometries)?;
+
+    if let [GeometryRef::Rectangle(rectangle)] = geometries {
+        return new_box_query(
+            field,
+            relation,
+            rectangle.min_lat,
+            rectangle.max_lat,
+            rectangle.min_lon,
+            rectangle.max_lon,
+        );
+    }
+    if geometries.len() > 1 && relation == QueryRelation::Contains {
+        return contains_geometry_query(&field, geometries);
+    }
+
+    let refs: Vec<&dyn LatLonGeometry> = geometries.iter().map(|g| g.as_geometry()).collect();
+    Ok(Box::new(LatLonShapeQuery::from_component(
+        field,
+        relation,
+        lat_lon_geometry(&refs)?,
+    )?))
+}
+
+/// Intersects the `CONTAINS` query of each geometry, Lucene's
+/// `LatLonShape.makeContainsGeometryQuery`.
+fn contains_geometry_query(field: &str, geometries: &[GeometryRef<'_>]) -> Result<Box<dyn Query>> {
+    let mut builder = BooleanQuery::new();
+    for geometry in geometries {
+        let query = match geometry {
+            GeometryRef::Rectangle(rectangle) => new_box_query(
+                field,
+                QueryRelation::Contains,
+                rectangle.min_lat,
+                rectangle.max_lat,
+                rectangle.min_lon,
+                rectangle.max_lon,
+            )?,
+            other => Box::new(LatLonShapeQuery::from_component(
+                field,
+                QueryRelation::Contains,
+                other.as_geometry().to_component_2d()?,
+            )?),
+        };
+        builder.add(Occur::Must, query);
+    }
+    Ok(Box::new(ConstantScoreQuery::new(Box::new(builder))))
 }
 
 #[cfg(test)]
