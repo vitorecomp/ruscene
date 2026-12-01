@@ -32,7 +32,8 @@ pub mod string_helper;
 pub use automaton::{Automaton, LevenshteinAutomata, RunAutomaton};
 pub use bkd::{BKDConfig, BKDReader, BKDWriter};
 pub use block_packed::{
-    BlockPackedReader, BlockPackedReaderIterator, BlockPackedWriter, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
+    BlockPackedReader, BlockPackedReaderIterator, BlockPackedWriter, MAX_BLOCK_SIZE,
+    MIN_BLOCK_SIZE, MonotonicBlockPackedReader, MonotonicBlockPackedWriter,
 };
 pub use byte_block_pool::{Allocator, ByteBlockPool, DirectAllocator};
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
