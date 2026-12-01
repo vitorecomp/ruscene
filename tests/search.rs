@@ -9,8 +9,8 @@ use ruscene::search::{
     FieldExistsQuery, FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch,
     IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery,
     KnnFloat16VectorQuery, KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery,
-    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser,
-    QueryRescorer, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery,
+    MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query,
+    QueryParser, QueryRescorer, RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery,
     SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
     SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery, ToChildBlockJoinQuery,
     ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector, WildcardQuery,
@@ -3194,4 +3194,62 @@ fn language_model_similarities_score_documents() {
         (other_top.score_docs[0].score - top.score_docs[0].score).abs() > 1e-6,
         "the two language models must not agree numerically"
     );
+}
+
+#[test]
+fn point_in_set_query_matches_exact_values() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc ids are positional: int 1, 2, 3; float 1.5, 2.5, 3.5; long 10, 20.
+    for value in [1i32, 2, 3] {
+        let mut document = Document::new();
+        document.add(Field::int_point("rank", value));
+        writer.add_document(document).unwrap();
+    }
+    for value in [1.5f32, 2.5, 3.5] {
+        let mut document = Document::new();
+        document.add(Field::float_point("score", value));
+        writer.add_document(document).unwrap();
+    }
+    for value in [10i64, 20] {
+        let mut document = Document::new();
+        document.add(Field::long_point("big", value));
+        writer.add_document(document).unwrap();
+    }
+    // A field with no points of its own must not leak into the int set.
+    let mut text_document = Document::new();
+    text_document.add(Field::text("body", "rank score big"));
+    writer.add_document(text_document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    let docs = |query: &PointInSetQuery| {
+        let mut found = searcher.search(query, 20).unwrap().doc_ids();
+        found.sort_unstable();
+        found
+    };
+
+    // Two of the three int documents carry a listed value.
+    assert_eq!(docs(&PointInSetQuery::ints("rank", [1, 3])), vec![0, 2]);
+    // A value that is not indexed matches nothing.
+    assert_eq!(docs(&PointInSetQuery::ints("rank", [4])), Vec::<i32>::new());
+    // An empty set matches nothing.
+    assert_eq!(docs(&PointInSetQuery::ints("rank", [])), Vec::<i32>::new());
+
+    assert_eq!(docs(&PointInSetQuery::floats("score", [2.5])), vec![4]);
+    assert_eq!(docs(&PointInSetQuery::longs("big", [10, 20])), vec![6, 7]);
+
+    // A field that holds no points is harmless.
+    assert_eq!(
+        docs(&PointInSetQuery::ints("missing", [1, 2, 3])),
+        Vec::<i32>::new()
+    );
+
+    // The description names the field and the packed values.
+    let described = PointInSetQuery::ints("rank", [1]).describe();
+    assert!(described.starts_with("rank:("), "{described}");
+    assert_eq!(PointInSetQuery::ints("rank", [1]).len(), 1);
+    assert!(PointInSetQuery::ints("rank", [] as [i32; 0]).is_empty());
 }

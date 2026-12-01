@@ -12,7 +12,8 @@ use crate::error::Result;
 use crate::util::Regex;
 use crate::util::automaton::{Automaton, RunAutomaton};
 use crate::util::numeric::{
-    double_to_sortable_long, float_to_sortable_int, int_to_sortable_bytes, long_to_sortable_bytes,
+    double_to_sortable_bytes, double_to_sortable_long, float_to_sortable_bytes,
+    float_to_sortable_int, int_to_sortable_bytes, long_to_sortable_bytes,
 };
 
 use super::{Explanation, IndexSearcher, TermStats};
@@ -1802,6 +1803,143 @@ impl Query for DoublePointRangeQuery {
             max,
             if self.include_max { "]" } else { ")" }
         )
+    }
+}
+
+/// Matches documents whose points field holds one of a set of values.
+///
+/// Lucene's `PointInSetQuery`, the query behind `IntPoint.newSetQuery`,
+/// `LongPoint.newSetQuery`, `FloatPoint.newSetQuery` and
+/// `DoublePoint.newSetQuery`: a document matches when any of its points equals
+/// a value in the set. The set is answered off the BKD points index by visiting
+/// the field's points and keeping the packed values that are present.
+#[derive(Clone, Debug)]
+pub struct PointInSetQuery {
+    field: String,
+    /// Packed points, each `num_dims * bytes_per_dim` bytes.
+    points: BTreeSet<Vec<u8>>,
+}
+
+impl PointInSetQuery {
+    /// Creates a query from already packed points.
+    ///
+    /// Each point must be the field's full `num_dims * bytes_per_dim` packed
+    /// value; a point of any other length never matches.
+    pub fn new<I>(field: impl Into<String>, points: I) -> Self
+    where
+        I: IntoIterator<Item = Vec<u8>>,
+    {
+        PointInSetQuery {
+            field: field.into(),
+            points: points.into_iter().collect(),
+        }
+    }
+
+    /// Creates a query over the given `i32` values, Lucene's
+    /// `IntPoint.newSetQuery`.
+    pub fn ints<I>(field: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = i32>,
+    {
+        PointInSetQuery::new(
+            field,
+            values
+                .into_iter()
+                .map(|value| int_to_sortable_bytes(value).to_vec()),
+        )
+    }
+
+    /// Creates a query over the given `i64` values, Lucene's
+    /// `LongPoint.newSetQuery`.
+    pub fn longs<I>(field: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = i64>,
+    {
+        PointInSetQuery::new(
+            field,
+            values
+                .into_iter()
+                .map(|value| long_to_sortable_bytes(value).to_vec()),
+        )
+    }
+
+    /// Creates a query over the given `f32` values, Lucene's
+    /// `FloatPoint.newSetQuery`.
+    pub fn floats<I>(field: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = f32>,
+    {
+        PointInSetQuery::new(
+            field,
+            values
+                .into_iter()
+                .map(|value| float_to_sortable_bytes(value).to_vec()),
+        )
+    }
+
+    /// Creates a query over the given `f64` values, Lucene's
+    /// `DoublePoint.newSetQuery`.
+    pub fn doubles<I>(field: impl Into<String>, values: I) -> Self
+    where
+        I: IntoIterator<Item = f64>,
+    {
+        PointInSetQuery::new(
+            field,
+            values
+                .into_iter()
+                .map(|value| double_to_sortable_bytes(value).to_vec()),
+        )
+    }
+
+    /// The field being matched.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The number of packed points in the set.
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    /// Whether the set is empty, in which case nothing matches.
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}
+
+impl Query for PointInSetQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        if self.points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = searcher.reader();
+        let Some(config) = reader.points_config(&self.field) else {
+            return Ok(Vec::new());
+        };
+        let width = config.bytes_per_point();
+        let mut results = Vec::new();
+        for (doc, value) in reader.points(&self.field) {
+            if value.len() == width && self.points.contains(&value) {
+                results.push((doc, 1.0));
+            }
+        }
+        results.sort_unstable_by_key(|&(doc, _)| doc);
+        results.dedup_by_key(|(doc, _)| *doc);
+        Ok(results)
+    }
+
+    fn describe(&self) -> String {
+        let points: Vec<String> = self
+            .points
+            .iter()
+            .map(|point| {
+                point
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            })
+            .collect();
+        format!("{}:({})", self.field, points.join(" "))
     }
 }
 

@@ -44,8 +44,8 @@ pub use query::{
     ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery,
     FieldExistsQuery, FloatPointRangeQuery, FuzzyQuery, KnnByteVectorQuery, KnnFloat16VectorQuery,
     KnnFloatVectorQuery, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery,
-    Occur, PhraseQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery, TermInSetQuery, TermQuery,
-    TermRangeQuery, WildcardQuery,
+    Occur, PhraseQuery, PointInSetQuery, PrefixQuery, Query, RegexpQuery, SynonymQuery,
+    TermInSetQuery, TermQuery, TermRangeQuery, WildcardQuery,
 };
 pub use query_parser::QueryParser;
 pub use range_facet::{LongRange, RangeFacetCounts};
