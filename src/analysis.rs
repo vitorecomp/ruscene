@@ -95,8 +95,8 @@ pub use normalization::{
 pub use pattern::{SimplePatternSplitTokenizer, SimplePatternTokenizer};
 pub use phonetic::{
     Caverphone2, ColognePhonetic, DaitchMokotoffSoundex, DaitchMokotoffSoundexFilter,
-    DoubleMetaphone, Encoder, Metaphone, Nysiis, PhoneticFilter, RefinedSoundex, Soundex,
-    encoder_by_name,
+    DoubleMetaphone, DoubleMetaphoneFilter, Encoder, Metaphone, Nysiis, PhoneticFilter,
+    RefinedSoundex, Soundex, encoder_by_name,
 };
 pub use porter_stemmer::stem;
 pub use rslp::{
