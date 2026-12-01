@@ -416,6 +416,22 @@ impl Field {
         Field::with_type(name, value.to_string(), FieldType::inet_address_point())
     }
 
+    /// Creates an indexed binary point, Lucene's `BinaryPoint`.
+    ///
+    /// Each dimension is a run of raw bytes, and every dimension of one point
+    /// must be the same length. The bytes travel as lowercase hex in the field
+    /// value and are decoded into the BKD tree when the field is indexed, so an
+    /// exact, range or set query over [`crate::document::binary_point`] is
+    /// answered off the points index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the point has no dimensions, a dimension is
+    /// empty, or the dimensions disagree on their length.
+    pub fn binary_point(name: impl Into<String>, point: &[&[u8]]) -> Result<Self, Error> {
+        Ok(super::binary_point::point_indexable_fields(name, point)?.remove(0))
+    }
+
     /// Creates a field with an explicit [`FieldType`].
     pub fn with_type(
         name: impl Into<String>,
