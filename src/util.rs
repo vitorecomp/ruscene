@@ -27,6 +27,7 @@ pub mod priority_queue;
 pub mod regex;
 pub mod regexp;
 pub mod small_float;
+pub mod sorter;
 pub mod sparse_bitset;
 pub mod string_helper;
 
@@ -47,4 +48,5 @@ pub use monotonic::{DirectMonotonicMeta, DirectMonotonicReader, DirectMonotonicW
 pub use packed::{DirectReader, DirectWriter};
 pub use priority_queue::BoundedPriorityQueue;
 pub use regex::Regex;
+pub use sorter::{LSBRadixSorter, Sorter};
 pub use sparse_bitset::SparseFixedBitSet;
