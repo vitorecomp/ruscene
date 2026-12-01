@@ -949,6 +949,37 @@ pub fn get_common_prefix(automaton: &Automaton) -> Option<Vec<i32>> {
     Some(prefix)
 }
 
+/// Builds a minimal automaton accepting exactly `strings` (and nothing else).
+///
+/// Lucene's `StringsToAutomaton.build`. A trie is built over the strings' labels
+/// and then minimized, so shared suffixes collapse and the result is the minimal
+/// DFA for the set. Unlike Lucene the input need not be sorted or deduplicated:
+/// inserting into a trie is order independent.
+///
+/// # Errors
+///
+/// Propagates the [`minimize`] state-cap error.
+pub fn from_strings(strings: &[&str]) -> Result<Automaton> {
+    let mut automaton = Automaton::new();
+    for string in strings {
+        let mut state = 0i32;
+        for character in string.chars() {
+            let label = character as i32;
+            state = match automaton.step(state, label) {
+                Some(next) => next,
+                None => {
+                    let next = automaton.create_state();
+                    automaton.add_transition(state, next, label, label);
+                    automaton.finish_state(state);
+                    next
+                }
+            };
+        }
+        automaton.set_accept(state, true);
+    }
+    minimize(&automaton)
+}
+
 /// Runs an [`Automaton`] over a sequence of code point labels.
 #[derive(Clone, Debug)]
 pub struct RunAutomaton {
@@ -1397,5 +1428,35 @@ mod tests {
         assert_eq!(get_common_prefix(&epsilon), Some(Vec::new()));
         // An empty language has no prefix at all.
         assert_eq!(get_common_prefix(&Automaton::new()), None);
+    }
+
+    #[test]
+    fn from_strings_builds_a_minimal_automaton() {
+        let automaton = from_strings(&["cat", "car", "cart"]).unwrap();
+        assert!(automaton.is_deterministic());
+        assert!(
+            same_language(&from_strings(&["cat", "car", "cart"]).unwrap(), &automaton).unwrap()
+        );
+        for word in ["cat", "car", "cart"] {
+            let labels: Vec<i32> = word.chars().map(|c| c as i32).collect();
+            assert!(accepts(&automaton, &labels), "{word} should be accepted");
+        }
+        for other in ["ca", "cats", "cab", "carts", ""] {
+            let labels: Vec<i32> = other.chars().map(|c| c as i32).collect();
+            assert!(!accepts(&automaton, &labels), "{other} should be rejected");
+        }
+
+        // Shared suffixes collapse: {"aa", "ba"} reduce to three states.
+        let shared = from_strings(&["aa", "ba"]).unwrap();
+        assert_eq!(shared.num_states(), 3);
+        assert!(accepts(&shared, &[97, 97]));
+        assert!(accepts(&shared, &[98, 97]));
+        assert!(!accepts(&shared, &[97]));
+
+        // The empty string alone is a single accepting start state.
+        let epsilon = from_strings(&[""]).unwrap();
+        assert_eq!(epsilon.num_states(), 1);
+        assert!(accepts(&epsilon, &[]));
+        assert!(!accepts(&epsilon, &[97]));
     }
 }
