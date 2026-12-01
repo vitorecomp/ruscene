@@ -8,6 +8,7 @@ pub mod compound;
 pub mod hyphenation;
 pub mod indic;
 pub mod languages;
+pub mod light_stemmers;
 pub mod normalization;
 pub mod pattern;
 pub mod porter_stemmer;
@@ -37,6 +38,12 @@ pub use indic::{IndicNormalizationFilter, IndicNormalizer};
 pub use languages::{
     ArabicAnalyzer, BengaliAnalyzer, HindiAnalyzer, PersianAnalyzer, SoraniAnalyzer,
     arabic_stopwords, bengali_stopwords, hindi_stopwords, persian_stopwords, sorani_stopwords,
+};
+pub use light_stemmers::{
+    EnglishMinimalStemFilter, EnglishMinimalStemmer, GermanLightStemFilter, GermanLightStemmer,
+    GermanMinimalStemFilter, GermanMinimalStemmer, PortugueseLightStemFilter,
+    PortugueseLightStemmer, RussianLightStemFilter, RussianLightStemmer, SpanishLightStemFilter,
+    SpanishLightStemmer, SwedishLightStemFilter, SwedishLightStemmer,
 };
 pub use normalization::{
     ArabicNormalizationFilter, ArabicNormalizer, BengaliNormalizationFilter, BengaliNormalizer,
