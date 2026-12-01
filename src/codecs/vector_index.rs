@@ -406,6 +406,22 @@ impl VectorIndexReader {
         ef: usize,
         distance: &impl Fn(i32) -> f32,
     ) -> Vec<(i32, f32)> {
+        self.search_filtered(field_number, k, ef, distance, &|_| true)
+    }
+
+    /// The `k` nodes nearest the query that `accept` admits.
+    ///
+    /// Identical to [`search`](Self::search), but the level-0 beam keeps only
+    /// nodes `accept` admits while still travelling through rejected nodes to
+    /// reach accepted ones, so a filtered query does not pay a full scan.
+    pub fn search_filtered(
+        &self,
+        field_number: i32,
+        k: usize,
+        ef: usize,
+        distance: &impl Fn(i32) -> f32,
+        accept: &impl Fn(i32) -> bool,
+    ) -> Vec<(i32, f32)> {
         let Some(graph) = self.fields.get(&field_number) else {
             return Vec::new();
         };
@@ -441,7 +457,7 @@ impl VectorIndexReader {
         }
 
         // Beam search at level 0, reusing the shared graph walk.
-        let found = crate::util::hnsw::search_level(
+        let found = crate::util::hnsw::search_level_filtered(
             &[current as u32],
             ef,
             0,
@@ -454,6 +470,7 @@ impl VectorIndexReader {
                     .map(|list| list.iter().map(|&n| n as u32).collect())
                     .unwrap_or_default()
             },
+            &|node: u32| accept(node as i32),
         );
         found
             .into_iter()
@@ -675,5 +692,27 @@ mod tests {
         // k = 0 and an unknown field yield nothing.
         assert!(reader.search(1, 0, 32, &|doc| doc as f32).is_empty());
         assert!(reader.search(42, 3, 32, &|doc| doc as f32).is_empty());
+    }
+
+    #[test]
+    fn search_filtered_keeps_only_accepted_nodes() {
+        // A line of five points; distances are the raw coordinate.
+        let field = FieldVectors {
+            field_number: 0,
+            dims: 1,
+            similarity: VectorSimilarityFunction::Euclidean,
+            vectors: (0..5).map(|doc| (vec![doc as f32], doc)).collect(),
+        };
+        let graph = build_graph(&field, 8, 32);
+        let payload = write_all(std::slice::from_ref(&graph)).unwrap();
+        let reader = VectorIndexReader::open(&payload).unwrap();
+
+        // The walk still travels through the even nodes but only returns the
+        // odd ones, nearest first.
+        let found = reader.search_filtered(0, 3, 32, &|doc| doc as f32, &|doc| doc % 2 == 1);
+        assert_eq!(
+            found.iter().map(|&(doc, _)| doc).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
     }
 }

@@ -1373,15 +1373,20 @@ impl Query for NumericRangeQuery {
 /// otherwise; either way the field's similarity function scores the candidates
 /// and the best `k` documents are returned.
 ///
+/// An optional [`with_filter`](KnnFloatVectorQuery::with_filter) query restricts
+/// the candidates, mirroring Lucene's filtered KNN: the graph is still walked
+/// through excluded documents, but only documents the filter matches are scored.
+///
 /// The field must be a dense vector field (see
 /// [`Field::vector`](crate::document::Field::vector)). A query vector whose
 /// length does not match the field's dimensions is an error.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct KnnFloatVectorQuery {
     field: String,
     query_vector: Vec<f32>,
     k: usize,
     ef_search: usize,
+    filter: Option<Box<dyn Query>>,
 }
 
 /// The default search beam width (`efSearch`) for a graph-backed KNN query.
@@ -1395,6 +1400,7 @@ impl KnnFloatVectorQuery {
             query_vector,
             k,
             ef_search: DEFAULT_EF_SEARCH,
+            filter: None,
         }
     }
 
@@ -1405,6 +1411,22 @@ impl KnnFloatVectorQuery {
     pub fn with_ef_search(mut self, ef_search: usize) -> Self {
         self.ef_search = ef_search;
         self
+    }
+
+    /// Restricts the search to documents `filter` matches.
+    ///
+    /// The filter is evaluated once per search and only matching documents are
+    /// scored, mirroring Lucene's filtered KNN. The graph walk still travels
+    /// through excluded documents, so a selective filter does not degrade to a
+    /// full scan.
+    pub fn with_filter(mut self, filter: impl Query + 'static) -> Self {
+        self.filter = Some(Box::new(filter));
+        self
+    }
+
+    /// The filter restricting the candidates, if one was set.
+    pub fn filter(&self) -> Option<&dyn Query> {
+        self.filter.as_deref()
     }
 
     /// The field being searched.
@@ -1430,14 +1452,39 @@ impl KnnFloatVectorQuery {
 
 impl Query for KnnFloatVectorQuery {
     fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
-        searcher
-            .reader()
-            .knn_search(&self.field, &self.query_vector, self.k, self.ef_search)
+        match &self.filter {
+            Some(filter) => {
+                // Evaluate the filter once, then restrict the vector search to
+                // the documents it matches.
+                let allowed: BTreeSet<i32> = filter
+                    .matches(searcher)?
+                    .into_iter()
+                    .map(|(doc, _)| doc)
+                    .collect();
+                searcher.reader().knn_search_filtered(
+                    &self.field,
+                    &self.query_vector,
+                    self.k,
+                    self.ef_search,
+                    Some(&allowed),
+                )
+            }
+            None => searcher.reader().knn_search(
+                &self.field,
+                &self.query_vector,
+                self.k,
+                self.ef_search,
+            ),
+        }
     }
 
     fn describe(&self) -> String {
+        let filter = match &self.filter {
+            Some(filter) => format!(", filter={}", filter.describe()),
+            None => String::new(),
+        };
         format!(
-            "KnnFloatVectorQuery [field={}, k={}, dims={}]",
+            "KnnFloatVectorQuery [field={}, k={}, dims={}{filter}]",
             self.field,
             self.k,
             self.query_vector.len()

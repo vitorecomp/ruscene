@@ -523,22 +523,39 @@ impl IndexReader {
     }
 
     /// The `k` documents nearest `query` in `field`, in ascending document order.
-    ///
-    /// Each segment is searched through its HNSW graph when the segment has one,
-    /// and by a flat scan of its vectors otherwise, so an index written without a
-    /// graph still answers. `ef` is the search beam width (graph path only).
-    ///
-    /// The result holds global document ids scored by the field's similarity
-    /// function, truncated to the `k` best; a deleted document, or one with no
-    /// vector for the field, is never returned. A non-vector field yields an
-    /// empty result, and a query whose length differs from the field's dimensions
-    /// is an illegal argument.
     pub fn knn_search(
         &self,
         field: &str,
         query: &[f32],
         k: usize,
         ef: usize,
+    ) -> Result<Vec<(i32, f32)>> {
+        self.knn_search_filtered(field, query, k, ef, None)
+    }
+
+    /// The `k` documents nearest `query` in `field` that are in `allowed`.
+    ///
+    /// Each segment is searched through its HNSW graph when the segment has one,
+    /// and by a flat scan of its vectors otherwise, so an index written without a
+    /// graph still answers. `ef` is the search beam width (graph path only).
+    ///
+    /// When `allowed` is `Some`, only documents whose *global* id is in the set
+    /// are scored — but the graph walk still travels through rejected nodes, so a
+    /// filtered query does not fall back to a full scan. `None` admits every
+    /// document.
+    ///
+    /// The result holds global document ids scored by the field's similarity
+    /// function, truncated to the `k` best; a deleted document, a document not in
+    /// `allowed`, or one with no vector for the field is never returned. A
+    /// non-vector field yields an empty result, and a query whose length differs
+    /// from the field's dimensions is an illegal argument.
+    pub fn knn_search_filtered(
+        &self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        allowed: Option<&BTreeSet<i32>>,
     ) -> Result<Vec<(i32, f32)>> {
         if k == 0 {
             return Ok(Vec::new());
@@ -564,6 +581,13 @@ impl IndexReader {
             let vectors = segment.vectors.as_ref();
             let base = segment.doc_base;
 
+            // A global document id is admissible when it is live and, if a
+            // filter is present, allowed.
+            let admits = |local: i32| -> bool {
+                segment.is_live(local as usize)
+                    && allowed.is_none_or(|allowed| allowed.contains(&(base + local)))
+            };
+
             // The graph keys its nodes by segment-local document id; the
             // similarity score is negated to form a distance (lower is closer).
             if let Some(graph) = &segment.graph
@@ -575,17 +599,16 @@ impl IndexReader {
                         None => f32::INFINITY,
                     }
                 };
-                for (local, distance) in graph.search(number, k, ef, &distance) {
-                    if segment.is_live(local as usize) {
-                        scored.push((base + local, -distance));
-                    }
+                let accept = |local: i32| admits(local);
+                for (local, distance) in graph.search_filtered(number, k, ef, &distance, &accept) {
+                    scored.push((base + local, -distance));
                 }
                 continue;
             }
 
-            // Flat fallback: score every live document's vector for the field.
+            // Flat fallback: score every admissible document's vector.
             for local in 0..segment.max_doc() {
-                if !segment.is_live(local as usize) {
+                if !admits(local) {
                     continue;
                 }
                 if let Some(vector) = vectors.and_then(|reader| reader.vector(number, local)) {

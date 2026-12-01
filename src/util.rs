@@ -32,7 +32,7 @@ pub use byte_block_pool::{Allocator, ByteBlockPool, DirectAllocator};
 pub use bytes_ref::{BytesRef, BytesRefBuilder};
 pub use char_ref::{CharsRef, CharsRefBuilder};
 pub use constants::Version;
-pub use hnsw::{HnswBuilder, HnswConfig, HnswGraph, HnswNode, search_level};
+pub use hnsw::{HnswBuilder, HnswConfig, HnswGraph, HnswNode, search_level, search_level_filtered};
 pub use int_ref::{IntsRef, IntsRefBuilder};
 pub use priority_queue::BoundedPriorityQueue;
 pub use regex::Regex;

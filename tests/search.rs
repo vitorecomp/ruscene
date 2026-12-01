@@ -2011,3 +2011,86 @@ fn knn_ef_search_is_configurable() {
     let tuned = query.with_ef_search(20);
     assert_eq!(tuned.ef_search(), 20);
 }
+
+#[test]
+fn knn_filter_restricts_candidates() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in 0..8 {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value as f32, 0.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        let tag = if value % 2 == 0 { "even" } else { "odd" };
+        document.add(Field::string("tag", tag));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Unfiltered, the nearest three to the origin are docs 0, 1 and 2.
+    let all = searcher
+        .search(&KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 3), 10)
+        .unwrap();
+    assert_eq!(all.doc_ids(), vec![0, 1, 2]);
+
+    // Filtering to the odd documents skips the nearer even docs.
+    let odd =
+        KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 3).with_filter(TermQuery::new("tag", "odd"));
+    assert!(odd.filter().is_some());
+    assert!(odd.describe().contains("filter="));
+    let top = searcher.search(&odd, 10).unwrap();
+    assert_eq!(top.doc_ids(), vec![1, 3, 5]);
+
+    // A filter that matches nothing yields no hits.
+    let none = KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 3)
+        .with_filter(TermQuery::new("tag", "absent"));
+    assert_eq!(searcher.search(&none, 10).unwrap().total_hits, 0);
+}
+
+#[test]
+fn knn_filter_spans_segments() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Two segments; only the first carries "keep" documents.
+    for value in 0..3 {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value as f32, 0.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        document.add(Field::string("tag", "keep"));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    for value in 3..6 {
+        let mut document = Document::new();
+        document.add(Field::vector(
+            "v",
+            &[value as f32, 0.0],
+            VectorSimilarityFunction::Euclidean,
+        ));
+        document.add(Field::string("tag", "drop"));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_segments(), 2);
+    let searcher = IndexSearcher::new(reader);
+
+    // Only the first segment's documents survive the filter.
+    let keep =
+        KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 3).with_filter(TermQuery::new("tag", "keep"));
+    assert_eq!(searcher.search(&keep, 10).unwrap().doc_ids(), vec![0, 1, 2]);
+
+    // A filter admitting only the far segment, nearest first.
+    let drop =
+        KnnFloatVectorQuery::new("v", vec![0.0, 0.0], 2).with_filter(TermQuery::new("tag", "drop"));
+    assert_eq!(searcher.search(&drop, 10).unwrap().doc_ids(), vec![3, 4]);
+}

@@ -176,6 +176,23 @@ pub fn search_level(
     distance: &impl Fn(u32) -> f32,
     neighbors: &impl Fn(u32, usize) -> Vec<u32>,
 ) -> Vec<(u32, f32)> {
+    search_level_filtered(entry_points, ef, level, distance, neighbors, &|_| true)
+}
+
+/// Beam-searches one graph level, keeping only nodes `accept` admits.
+///
+/// The walk is identical to [`search_level`], but a node is added to the result
+/// set only when `accept(node)` holds; other nodes are still expanded so the
+/// beam can travel *through* rejected regions to reach accepted ones. The result
+/// therefore holds at most `ef` accepted nodes, closest first.
+pub fn search_level_filtered(
+    entry_points: &[u32],
+    ef: usize,
+    level: usize,
+    distance: &impl Fn(u32) -> f32,
+    neighbors: &impl Fn(u32, usize) -> Vec<u32>,
+    accept: &impl Fn(u32) -> bool,
+) -> Vec<(u32, f32)> {
     let ef = ef.max(1);
     let mut visited: HashSet<u32> = HashSet::new();
     // Min-heap of candidates to expand, max-heap of the best `ef` found.
@@ -189,10 +206,12 @@ pub fn search_level(
                 distance: d,
                 node: entry,
             }));
-            results.push(DistanceNode {
-                distance: d,
-                node: entry,
-            });
+            if accept(entry) {
+                results.push(DistanceNode {
+                    distance: d,
+                    node: entry,
+                });
+            }
         }
     }
     while results.len() > ef {
@@ -218,12 +237,14 @@ pub fn search_level(
                     distance: d,
                     node: neighbor,
                 }));
-                results.push(DistanceNode {
-                    distance: d,
-                    node: neighbor,
-                });
-                if results.len() > ef {
-                    results.pop();
+                if accept(neighbor) {
+                    results.push(DistanceNode {
+                        distance: d,
+                        node: neighbor,
+                    });
+                    if results.len() > ef {
+                        results.pop();
+                    }
                 }
             }
         }
