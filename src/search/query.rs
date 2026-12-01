@@ -2271,6 +2271,222 @@ impl Query for DisjunctionMaxQuery {
     }
 }
 
+/// How a [`BlendedTermQuery`] merges the per-term scores, Lucene's
+/// `BlendedTermQuery.RewriteMethod`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlendedRewrite {
+    /// Sum the per-term scores, so several decent matches can beat one good one.
+    Boolean,
+    /// Take the best score plus `tie` times the rest, so one good match beats
+    /// several average ones.
+    DisjunctionMax {
+        /// The weight given to the non-maximum matches.
+        tie: f32,
+    },
+}
+
+impl BlendedRewrite {
+    /// The default rewrite, Lucene's `DISJUNCTION_MAX_REWRITE` with a tie of
+    /// `0.01`.
+    pub const DEFAULT: BlendedRewrite = BlendedRewrite::DisjunctionMax { tie: 0.01 };
+}
+
+/// One term of a [`BlendedTermQuery`]: its field, its text and its boost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendedTerm {
+    field: String,
+    term: String,
+    boost: f32,
+}
+
+impl BlendedTerm {
+    /// The term's field.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The term's text.
+    pub fn term(&self) -> &str {
+        &self.term
+    }
+
+    /// The term's boost.
+    pub fn boost(&self) -> f32 {
+        self.boost
+    }
+}
+
+/// Builds a [`BlendedTermQuery`].
+///
+/// Lucene's `BlendedTermQuery.Builder`.
+#[derive(Clone, Debug)]
+pub struct BlendedTermQueryBuilder {
+    terms: Vec<BlendedTerm>,
+    rewrite: BlendedRewrite,
+}
+
+impl Default for BlendedTermQueryBuilder {
+    fn default() -> Self {
+        BlendedTermQueryBuilder {
+            terms: Vec::new(),
+            rewrite: BlendedRewrite::DEFAULT,
+        }
+    }
+}
+
+impl BlendedTermQueryBuilder {
+    /// Creates an empty builder using the default rewrite.
+    pub fn new() -> Self {
+        BlendedTermQueryBuilder::default()
+    }
+
+    /// Adds a term with boost `1`.
+    pub fn add(mut self, field: impl Into<String>, term: impl Into<String>) -> Self {
+        self.terms.push(BlendedTerm {
+            field: field.into(),
+            term: term.into(),
+            boost: 1.0,
+        });
+        self
+    }
+
+    /// Adds a term with an explicit boost.
+    pub fn add_weighted(
+        mut self,
+        field: impl Into<String>,
+        term: impl Into<String>,
+        boost: f32,
+    ) -> Self {
+        self.terms.push(BlendedTerm {
+            field: field.into(),
+            term: term.into(),
+            boost,
+        });
+        self
+    }
+
+    /// Selects how the per-term scores are merged.
+    pub fn set_rewrite(mut self, rewrite: BlendedRewrite) -> Self {
+        self.rewrite = rewrite;
+        self
+    }
+
+    /// Builds the query, sorting the terms so equality ignores insertion order.
+    pub fn build(mut self) -> BlendedTermQuery {
+        self.terms
+            .sort_by(|left, right| (&left.field, &left.term).cmp(&(&right.field, &right.term)));
+        BlendedTermQuery {
+            terms: self.terms,
+            rewrite: self.rewrite,
+        }
+    }
+}
+
+/// A query that blends index statistics across several terms, Lucene's
+/// `BlendedTermQuery`.
+///
+/// Every term is scored as if it occurred in as many documents as the *most*
+/// common of the terms — the artificial document frequency is the maximum
+/// across the terms — so synonyms or cross-field terms produce comparable
+/// scores instead of the rarer term winning by default. Each term carries a
+/// boost and the merged score follows the chosen [`BlendedRewrite`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendedTermQuery {
+    terms: Vec<BlendedTerm>,
+    rewrite: BlendedRewrite,
+}
+
+impl BlendedTermQuery {
+    /// Starts building a blended term query.
+    pub fn builder() -> BlendedTermQueryBuilder {
+        BlendedTermQueryBuilder::new()
+    }
+
+    /// The blended terms, sorted by field then text.
+    pub fn terms(&self) -> &[BlendedTerm] {
+        &self.terms
+    }
+
+    /// How the per-term scores are merged.
+    pub fn rewrite(&self) -> &BlendedRewrite {
+        &self.rewrite
+    }
+}
+
+impl Query for BlendedTermQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        if self.terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = searcher.reader();
+        let doc_count = i64::from(reader.max_doc());
+
+        // The artificial document frequency is the largest across the terms, so
+        // the rarest term's idf is pulled down to the commonest term's.
+        let mut artificial_df = 0i64;
+        for term in &self.terms {
+            artificial_df = artificial_df.max(i64::from(reader.doc_freq(&term.field, &term.term)));
+        }
+        if artificial_df == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut best: BTreeMap<i32, f32> = BTreeMap::new();
+        let mut total: BTreeMap<i32, f32> = BTreeMap::new();
+        for term in &self.terms {
+            let average_length = searcher.average_field_length(&term.field);
+            for (doc, freq, _) in reader.postings_detailed(&term.field, &term.term)? {
+                let length = searcher.field_length(doc, &term.field);
+                let score = searcher.similarity().score(
+                    freq as f32,
+                    length,
+                    average_length,
+                    artificial_df,
+                    doc_count,
+                ) * term.boost;
+                best.entry(doc)
+                    .and_modify(|current| *current = current.max(score))
+                    .or_insert(score);
+                *total.entry(doc).or_insert(0.0) += score;
+            }
+        }
+
+        Ok(best
+            .into_iter()
+            .map(|(doc, max)| {
+                let sum = total[&doc];
+                let score = match self.rewrite {
+                    BlendedRewrite::Boolean => sum,
+                    BlendedRewrite::DisjunctionMax { tie } => max + tie * (sum - max),
+                };
+                (doc, score)
+            })
+            .collect())
+    }
+
+    fn describe(&self) -> String {
+        let parts: Vec<String> = self
+            .terms
+            .iter()
+            .map(|term| {
+                if term.boost == 1.0 {
+                    format!("{}:{}", term.field, term.term)
+                } else {
+                    format!("{}:{}^{}", term.field, term.term, term.boost)
+                }
+            })
+            .collect();
+        format!("Blended({})", parts.join(" "))
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.terms
+            .iter()
+            .map(|term| (term.field.clone(), term.term.clone()))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

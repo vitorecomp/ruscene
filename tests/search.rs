@@ -4,16 +4,16 @@ use ruscene::document::{Document, Field};
 use ruscene::facet::{FacetCounts, FacetField};
 use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig, VectorSimilarityFunction};
 use ruscene::search::{
-    AutomatonQuery, BooleanQuery, BoostQuery, CombinedFieldQuery, ConstantScoreQuery,
-    DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery, FieldExistsQuery,
-    FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch, IndexSearcher,
-    IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery, KnnFloatVectorQuery, LongRange,
-    MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery, NumericRangeQuery, Occur, PhraseQuery,
-    PrefixQuery, Query, QueryParser, QueryRescorer, RegexpQuery, Sort, SortField,
-    SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery,
-    SpanTermQuery, SpanWithinQuery, SynonymQuery, TermInSetQuery, TermQuery, TermRangeQuery,
-    ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector, TotalHitCountCollector,
-    WildcardQuery,
+    AutomatonQuery, BlendedRewrite, BlendedTermQuery, BooleanQuery, BoostQuery, CombinedFieldQuery,
+    ConstantScoreQuery, DEFAULT_EF_SEARCH, DisjunctionMaxQuery, DoublePointRangeQuery,
+    FieldExistsQuery, FieldMaskingSpanQuery, FloatPointRangeQuery, FuzzyQuery, GroupingSearch,
+    IndexSearcher, IntervalQuery, Intervals, JoinScoreMode, KnnByteVectorQuery,
+    KnnFloatVectorQuery, LongRange, MatchAllDocsQuery, MatchNoDocsQuery, MultiPhraseQuery,
+    NumericRangeQuery, Occur, PhraseQuery, PrefixQuery, Query, QueryParser, QueryRescorer,
+    RegexpQuery, Sort, SortField, SpanContainingQuery, SpanFirstQuery, SpanNearQuery, SpanNotQuery,
+    SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery, SynonymQuery, TermInSetQuery,
+    TermQuery, TermRangeQuery, ToChildBlockJoinQuery, ToParentBlockJoinQuery, TopScoreCollector,
+    TotalHitCountCollector, WildcardQuery,
 };
 use ruscene::store::RamDirectory;
 
@@ -2985,4 +2985,73 @@ fn two_pass_rescoring_reorders_hits() {
     let windowed = searcher.rescore(&rescorer, &first_pass, 2).unwrap();
     assert_eq!(windowed.doc_ids(), vec![1, 3]);
     assert_eq!(windowed.total_hits, 4);
+}
+
+#[test]
+fn blended_term_query_pulls_down_the_rarer_term() {
+    let searcher = build_searcher();
+
+    // "fox" occurs in two documents, "bear" in one. Blending uses the larger
+    // document frequency for both, so on Doc D — which holds "bear" alone —
+    // the blended score is lower than a plain term query's.
+    let plain = searcher
+        .search(&TermQuery::new("body", "bear"), 10)
+        .unwrap();
+    let blended = BlendedTermQuery::builder()
+        .add("body", "fox")
+        .add("body", "bear")
+        .set_rewrite(BlendedRewrite::Boolean)
+        .build();
+    let blended = searcher.search(&blended, 10).unwrap();
+
+    let plain_d = plain
+        .score_docs
+        .iter()
+        .find(|hit| hit.doc == 3)
+        .unwrap()
+        .score;
+    let blended_d = blended
+        .score_docs
+        .iter()
+        .find(|hit| hit.doc == 3)
+        .unwrap()
+        .score;
+    assert!(blended_d < plain_d);
+}
+
+#[test]
+fn blended_term_query_merges_by_rewrite() {
+    let searcher = build_searcher();
+
+    let boolean = BlendedTermQuery::builder()
+        .add("body", "quick")
+        .add("body", "fox")
+        .set_rewrite(BlendedRewrite::Boolean)
+        .build();
+    let dismax = BlendedTermQuery::builder()
+        .add("body", "quick")
+        .add("body", "fox")
+        .set_rewrite(BlendedRewrite::DisjunctionMax { tie: 0.01 })
+        .build();
+
+    let boolean = searcher.search(&boolean, 10).unwrap();
+    let dismax = searcher.search(&dismax, 10).unwrap();
+
+    // Doc C contains both terms, so summing gives it strictly more than taking
+    // the best plus a small tie-break.
+    let boolean_c = boolean
+        .score_docs
+        .iter()
+        .find(|hit| hit.doc == 2)
+        .unwrap()
+        .score;
+    let dismax_c = dismax
+        .score_docs
+        .iter()
+        .find(|hit| hit.doc == 2)
+        .unwrap()
+        .score;
+    assert!(boolean_c > dismax_c);
+    assert_eq!(boolean.total_hits, dismax.total_hits);
+    assert_eq!(boolean.doc_ids(), dismax.doc_ids());
 }
