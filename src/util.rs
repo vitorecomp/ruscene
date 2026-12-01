@@ -26,6 +26,7 @@ pub mod packed;
 pub mod priority_queue;
 pub mod regex;
 pub mod regexp;
+pub mod rolling_buffer;
 pub mod small_float;
 pub mod sorter;
 pub mod sparse_bitset;
