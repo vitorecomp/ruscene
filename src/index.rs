@@ -13,6 +13,7 @@ pub mod merge_policy;
 pub mod segment_info;
 pub mod segment_infos;
 pub mod segment_writer;
+pub mod vector_similarity;
 
 pub use deletion_policy::{
     IndexDeletionPolicy, KeepLastNCommitsDeletionPolicy, KeepOnlyLastCommitDeletionPolicy,
@@ -33,3 +34,4 @@ pub use segment_infos::{
     find_latest_segments_file, read_latest, segments_file_name, sorted_segments_files,
 };
 pub use segment_writer::{SegmentData, SegmentWriter};
+pub use vector_similarity::VectorSimilarityFunction;

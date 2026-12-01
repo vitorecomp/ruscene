@@ -6,7 +6,7 @@
 //! ([`Field::text`](super::Field::text), [`Field::string`](super::Field::string),
 //! [`Field::stored`](super::Field::stored)) are thin presets over this type.
 
-use crate::index::{DocValuesType, IndexOptions};
+use crate::index::{DocValuesType, IndexOptions, VectorSimilarityFunction};
 
 /// The indexing/storing options attached to a [`Field`](super::Field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub struct FieldType {
     doc_values_type: DocValuesType,
     point_num_dims: usize,
     point_bytes_per_dim: usize,
+    vector_dims: usize,
+    vector_similarity: VectorSimilarityFunction,
 }
 
 impl Default for FieldType {
@@ -41,6 +43,8 @@ impl FieldType {
             doc_values_type: DocValuesType::None,
             point_num_dims: 0,
             point_bytes_per_dim: 0,
+            vector_dims: 0,
+            vector_similarity: VectorSimilarityFunction::Euclidean,
         }
     }
 
@@ -95,6 +99,33 @@ impl FieldType {
     pub const fn set_point_dimensions(mut self, num_dims: usize, bytes_per_dim: usize) -> Self {
         self.point_num_dims = num_dims;
         self.point_bytes_per_dim = bytes_per_dim;
+        self
+    }
+
+    /// Whether the field carries dense vector values.
+    pub const fn has_vector(&self) -> bool {
+        self.vector_dims > 0
+    }
+
+    /// The number of vector dimensions (0 when the field has no vector).
+    pub const fn vector_dimensions(&self) -> usize {
+        self.vector_dims
+    }
+
+    /// How the field's vectors are compared.
+    pub const fn vector_similarity(&self) -> VectorSimilarityFunction {
+        self.vector_similarity
+    }
+
+    /// Sets the vector dimensions and similarity, Lucene's
+    /// `setVectorAttributes`.
+    pub const fn set_vector_dimensions(
+        mut self,
+        dims: usize,
+        similarity: VectorSimilarityFunction,
+    ) -> Self {
+        self.vector_dims = dims;
+        self.vector_similarity = similarity;
         self
     }
 

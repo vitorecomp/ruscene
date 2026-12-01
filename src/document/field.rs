@@ -6,7 +6,7 @@
 //! [`Field::text`], [`Field::string`] and [`Field::stored`].
 
 use super::field_type::FieldType;
-use crate::index::DocValuesType;
+use crate::index::{DocValuesType, VectorSimilarityFunction};
 
 /// A single name/value pair belonging to a [`Document`](super::Document).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +112,80 @@ impl Field {
         )
     }
 
+    /// Creates a dense vector field.
+    ///
+    /// `values` are encoded as lowercase hex of their little-endian IEEE-754
+    /// `f32` bytes, so a `d`-dimensional vector becomes `d * 8` hex characters
+    /// (see [`Field::encode_vector_f32`]). The field type records the number of
+    /// dimensions and the similarity function used to compare vectors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` is empty.
+    pub fn vector(
+        name: impl Into<String>,
+        values: &[f32],
+        similarity: VectorSimilarityFunction,
+    ) -> Self {
+        assert!(
+            !values.is_empty(),
+            "vector must have at least one dimension"
+        );
+        Field::with_type(
+            name,
+            Field::encode_vector_f32(values),
+            FieldType::new().set_vector_dimensions(values.len(), similarity),
+        )
+    }
+
+    /// Encodes a slice of `f32` values as lowercase hex of their little-endian
+    /// IEEE-754 bytes, Lucene's on-disk vector encoding.
+    pub fn encode_vector_f32(values: &[f32]) -> String {
+        let mut hex = String::with_capacity(values.len() * 8);
+        for value in values {
+            for byte in value.to_le_bytes() {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+        }
+        hex
+    }
+
+    /// Decodes a hex string produced by [`Field::encode_vector_f32`] back into
+    /// `dims` `f32` values.
+    ///
+    /// Returns an error when the string is not exactly `dims * 8` lowercase or
+    /// uppercase hex characters long, has an odd length, or contains a
+    /// non-hex character.
+    pub fn decode_vector_f32(hex: &str, dims: usize) -> Result<Vec<f32>, String> {
+        if !hex.len().is_multiple_of(2) {
+            return Err(format!("hex string has odd length {}", hex.len()));
+        }
+        let expected = dims
+            .checked_mul(8)
+            .ok_or_else(|| format!("vector dimension count {dims} is too large"))?;
+        if hex.len() != expected {
+            return Err(format!(
+                "expected {expected} hex characters for {dims} dimensions, found {}",
+                hex.len()
+            ));
+        }
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("hex string contains non-hex characters".to_string());
+        }
+        let bytes = hex.as_bytes();
+        let mut values = Vec::with_capacity(dims);
+        for start in (0..bytes.len()).step_by(8) {
+            let mut word = [0u8; 4];
+            for (offset, slot) in word.iter_mut().enumerate() {
+                let pair_start = start + offset * 2;
+                *slot = u8::from_str_radix(&hex[pair_start..pair_start + 2], 16)
+                    .map_err(|err| format!("invalid hex byte at {pair_start}: {err}"))?;
+            }
+            values.push(f32::from_le_bytes(word));
+        }
+        Ok(values)
+    }
+
     /// Creates a field with an explicit [`FieldType`].
     pub fn with_type(
         name: impl Into<String>,
@@ -157,5 +231,67 @@ mod tests {
         assert!(Field::text("a", "x").field_type().is_tokenized());
         assert!(!Field::string("a", "x").field_type().is_tokenized());
         assert!(Field::stored("a", "x").field_type().is_stored());
+    }
+
+    #[test]
+    fn vector_hex_is_lowercase_little_endian() {
+        assert_eq!(Field::encode_vector_f32(&[1.0]), "0000803f");
+    }
+
+    #[test]
+    fn vector_hex_round_trips_losslessly() {
+        let values = [
+            -1.5f32,
+            f32::NAN,
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::MIN_POSITIVE,
+        ];
+        let encoded = Field::encode_vector_f32(&values);
+        assert_eq!(encoded.len(), values.len() * 8);
+        assert!(
+            encoded
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        );
+
+        let decoded = Field::decode_vector_f32(&encoded, values.len()).unwrap();
+        assert_eq!(decoded.len(), values.len());
+        for (original, round_tripped) in values.iter().zip(&decoded) {
+            assert_eq!(original.to_bits(), round_tripped.to_bits());
+        }
+    }
+
+    #[test]
+    fn decode_rejects_wrong_length() {
+        assert!(Field::decode_vector_f32("0000", 1).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_odd_length() {
+        assert!(Field::decode_vector_f32("000", 1).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_non_hex() {
+        assert!(Field::decode_vector_f32("0000803g", 1).is_err());
+    }
+
+    #[test]
+    fn vector_constructor_sets_type() {
+        let field = Field::vector(
+            "embedding",
+            &[1.0, 2.0, 3.0],
+            VectorSimilarityFunction::Cosine,
+        );
+        assert!(field.field_type().has_vector());
+        assert_eq!(field.field_type().vector_dimensions(), 3);
+        assert_eq!(
+            field.field_type().vector_similarity(),
+            VectorSimilarityFunction::Cosine
+        );
+        assert_eq!(field.value(), Field::encode_vector_f32(&[1.0, 2.0, 3.0]));
     }
 }
