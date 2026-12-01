@@ -3450,3 +3450,59 @@ fn span_multi_term_wrapper_composes_with_other_span_queries() {
     let first = SpanFirstQuery::new(quick_prefix(), 1);
     assert_eq!(searcher.search(&first, 10).unwrap().doc_ids(), vec![2]);
 }
+
+#[test]
+fn span_position_range_query_bounds_both_ends() {
+    use ruscene::search::SpanPositionRangeQuery;
+
+    let searcher = build_searcher();
+    // Doc A's only `fox` sits at position 3, so its span is `[3, 4)`.
+    let fox = || Box::new(SpanTermQuery::new("body", "fox")) as Box<dyn SpanQuery>;
+
+    let query = SpanPositionRangeQuery::new(fox(), 0, 4);
+    let mut docs = searcher.search(&query, 10).unwrap().doc_ids();
+    docs.sort_unstable();
+    assert_eq!(docs, vec![0, 2]);
+    assert_eq!(query.start(), 0);
+    assert_eq!(query.end(), 4);
+    assert_eq!(query.describe(), "spanPosRange(spanTerm(body:fox), 0, 4)");
+
+    // A window that ends at the span's start rejects it.
+    let too_early = SpanPositionRangeQuery::new(fox(), 0, 3);
+    assert_eq!(searcher.search(&too_early, 10).unwrap().total_hits, 0);
+
+    // A window that starts after every span's start rejects them; Doc C's
+    // second `fox` spans `[4, 5)`, so a window starting at 5 is past it.
+    let too_late = SpanPositionRangeQuery::new(fox(), 5, 8);
+    assert_eq!(searcher.search(&too_late, 10).unwrap().total_hits, 0);
+
+    // Both bounds are checked on a multi-position span: Doc A's `quick brown
+    // fox` is `[1, 4)`.
+    let near = || {
+        SpanNearQuery::new(vec![
+            Box::new(SpanTermQuery::new("body", "quick")) as Box<dyn SpanQuery>,
+            Box::new(SpanTermQuery::new("body", "brown")),
+            Box::new(SpanTermQuery::new("body", "fox")),
+        ])
+    };
+    assert_eq!(
+        searcher
+            .search(&SpanPositionRangeQuery::new(Box::new(near()), 1, 4), 10)
+            .unwrap()
+            .doc_ids(),
+        vec![0]
+    );
+    assert_eq!(
+        searcher
+            .search(&SpanPositionRangeQuery::new(Box::new(near()), 2, 4), 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    let inner = SpanPositionRangeQuery::new(Box::new(near()), 1, 4);
+    assert_eq!(
+        inner.spans(&searcher, 0).unwrap(),
+        vec![Span::new(1, 4)],
+        "the surviving span keeps its exact range"
+    );
+}

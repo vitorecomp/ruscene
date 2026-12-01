@@ -69,7 +69,8 @@ pub use similarity::{
 pub use sort::{Sort, SortField};
 pub use spans::{
     FieldMaskingSpanQuery, Span, SpanContainingQuery, SpanFirstQuery, SpanMultiTermQueryWrapper,
-    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanQuery, SpanTermQuery, SpanWithinQuery,
+    SpanNearQuery, SpanNotQuery, SpanOrQuery, SpanPositionRangeQuery, SpanQuery, SpanTermQuery,
+    SpanWithinQuery,
 };
 pub use spell::{
     DirectSpellChecker, JaroWinklerDistance, LevenshteinDistance, LuceneLevenshteinDistance,

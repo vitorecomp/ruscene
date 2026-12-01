@@ -570,8 +570,70 @@ impl SpanQuery for SpanFirstQuery {
     }
 }
 
-/// Reports a different field name for a wrapped span query's spans.
+/// Keeps only the spans that lie inside a position window.
 ///
+/// Lucene's `SpanPositionRangeQuery`, a `SpanPositionCheckQuery` that accepts a
+/// span when its start is at least `start` and its end is at most `end`. Unlike
+/// [`SpanFirstQuery`], which only bounds the end, both sides are checked.
+#[derive(Debug)]
+pub struct SpanPositionRangeQuery {
+    source: Box<dyn SpanQuery>,
+    start: i32,
+    end: i32,
+}
+
+impl SpanPositionRangeQuery {
+    /// Creates a query keeping spans within `[start, end]`.
+    pub fn new(source: Box<dyn SpanQuery>, start: i32, end: i32) -> Self {
+        SpanPositionRangeQuery { source, start, end }
+    }
+
+    /// The minimum permitted span start position.
+    pub const fn start(&self) -> i32 {
+        self.start
+    }
+
+    /// The maximum permitted span end position.
+    pub const fn end(&self) -> i32 {
+        self.end
+    }
+}
+
+impl Query for SpanPositionRangeQuery {
+    fn matches(&self, searcher: &IndexSearcher) -> Result<Vec<(i32, f32)>> {
+        score_span_query(searcher, self)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "spanPosRange({}, {}, {})",
+            self.source.describe(),
+            self.start,
+            self.end
+        )
+    }
+
+    fn extract_terms(&self) -> Vec<(String, String)> {
+        self.source.extract_terms()
+    }
+}
+
+impl SpanQuery for SpanPositionRangeQuery {
+    fn field(&self) -> &str {
+        self.source.field()
+    }
+
+    fn spans(&self, searcher: &IndexSearcher, doc: i32) -> Result<Vec<Span>> {
+        Ok(self
+            .source
+            .spans(searcher, doc)?
+            .into_iter()
+            .filter(|span| span.start >= self.start && span.end <= self.end)
+            .collect())
+    }
+}
+
+/// Reports a different field name for a wrapped span query's spans.
 /// Lucene's `FieldMaskingSpanQuery`. Span queries joined by
 /// [`SpanNearQuery`] must agree on the field; masking lets a clause drawn from
 /// an identically-shaped field participate, and makes length normalization use
