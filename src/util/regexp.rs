@@ -2,14 +2,21 @@
 //! `org.apache.lucene.util.automaton.RegExp`.
 //!
 //! Supported syntax: literal code points, `.` (any one code point), `@` (any
-//! string), character classes `[...]`/`[^...]` with ranges and escapes,
-//! grouping `(...)`, alternation `|`, and the quantifiers `*`, `+`, `?`. A
-//! backslash escapes the following character. A `]` immediately after `[` (or
-//! `[^`) is a literal member, so `[]a]` is the class `{']', 'a'}`; a `-` just
-//! before `]` is a literal hyphen. An empty class such as `[]` is rejected, as
-//! in Lucene. Not yet supported: `{n,m}` repetitions, `&` intersection, `~`
-//! complement, `#` (empty language), and Perl-style classes. This is distinct
-//! from [`crate::util::regex::Regex`], the crate's plain string matcher.
+//! string), `#` (the empty language), character classes `[...]`/`[^...]` with
+//! ranges and escapes, the predefined Perl-style classes `\d`, `\D`, `\s`,
+//! `\S`, `\w`, `\W`, grouping `(...)`, alternation `|`, intersection `&`,
+//! complement `~`, and the quantifiers `*`, `+`, `?` and `{n}`, `{n,}`,
+//! `{n,m}`. A backslash escapes the following character. A `]` immediately
+//! after `[` (or `[^`) is a literal member, so `[]a]` is the class `{']', 'a'}`;
+//! a `-` just before `]` is a literal hyphen. An empty class such as `[]` is
+//! rejected, as in Lucene. This is distinct from [`crate::util::regex::Regex`],
+//! the crate's plain string matcher.
+//!
+//! Operator precedence, loosest first: alternation `|`, intersection `&`,
+//! concatenation, complement `~`, then the postfix quantifiers. As in Lucene,
+//! `#` and `@` and a leading `.`/`&`/`|` are recognised at atom position, and
+//! `{` starts a repetition only when it directly follows an atom (elsewhere it
+//! is a literal brace).
 
 use crate::error::{Error, Result};
 use crate::util::automaton::operations;
@@ -37,6 +44,12 @@ enum Node {
     },
     /// Alternation of two or more branches.
     Union(Vec<Node>),
+    /// Intersection (`&`) of two or more branches.
+    Intersection(Vec<Node>),
+    /// Complement (`~`) of a node: every string the node does not accept.
+    Complement(Box<Node>),
+    /// The empty language (`#`).
+    Empty,
     /// A sequence of two or more parts.
     Concat(Vec<Node>),
     /// `node` repeated between `min` and `max` (unbounded when `max` is `None`).
@@ -83,6 +96,19 @@ fn compile_node(node: &Node) -> Result<Automaton> {
             }
             Ok(accumulated.unwrap_or_else(empty_language))
         }
+        Node::Intersection(branches) => {
+            let mut accumulated: Option<Automaton> = None;
+            for branch in branches {
+                let automaton = compile_node(branch)?;
+                accumulated = Some(match accumulated {
+                    None => automaton,
+                    Some(previous) => operations::intersection(&previous, &automaton)?,
+                });
+            }
+            Ok(accumulated.unwrap_or_else(empty_language))
+        }
+        Node::Complement(node) => operations::complement(&compile_node(node)?),
+        Node::Empty => Ok(empty_language()),
         Node::Concat(parts) => {
             let mut accumulated: Option<Automaton> = None;
             for part in parts {
@@ -100,9 +126,8 @@ fn compile_node(node: &Node) -> Result<Automaton> {
 
 /// Compiles a repetition of `node`.
 fn compile_repeat(node: &Node, min: u32, max: Option<u32>) -> Result<Automaton> {
-    // `{n,m}` is not parsed yet, so `min`/`max` are always in `{0,1}` /
-    // `{None,Some(1)}` here and this bound is unreachable today; it guards the
-    // expansion once `{n,m}` support lands.
+    // A large bound would expand into an unbounded number of concatenations, so
+    // the parser's cap is enforced here as well as at parse time.
     if min > MAX_REPEAT || max.is_some_and(|bound| bound > MAX_REPEAT) {
         return Err(Error::illegal_argument(format!(
             "repetition bound exceeds {MAX_REPEAT}"
@@ -209,6 +234,52 @@ fn complement_ranges(ranges: &[(i32, i32)]) -> Vec<(i32, i32)> {
     complement
 }
 
+/// The code point ranges of the predefined Perl-style class `ch`, exactly as
+/// Lucene's `RegExp.expandPreDefined` encodes them. Returns `None` for a
+/// character that is not one of `\`, `d`, `D`, `s`, `S`, `w`, `W`.
+fn predefined_class(ch: char) -> Option<Vec<(i32, i32)>> {
+    const MIN: i32 = 0;
+    const MAX: i32 = MAX_CODE_POINT;
+    let tab = '\t' as i32;
+    let lf = '\n' as i32;
+    let cr = '\r' as i32;
+    let sp = ' ' as i32;
+    let zero = '0' as i32;
+    let nine = '9' as i32;
+    let upper_a = 'A' as i32;
+    let upper_z = 'Z' as i32;
+    let lower_a = 'a' as i32;
+    let lower_z = 'z' as i32;
+    let underscore = '_' as i32;
+    let ranges = match ch {
+        '\\' => vec![('\\' as i32, '\\' as i32)],
+        'd' => vec![(zero, nine)],
+        'D' => vec![(MIN, zero - 1), (nine + 1, MAX)],
+        's' => vec![(tab, lf), (cr, cr), (sp, sp)],
+        'S' => vec![
+            (MIN, tab - 1),
+            (lf + 1, cr - 1),
+            (cr + 1, sp - 1),
+            (sp + 1, MAX),
+        ],
+        'w' => vec![
+            (zero, nine),
+            (upper_a, upper_z),
+            (underscore, underscore),
+            (lower_a, lower_z),
+        ],
+        'W' => vec![
+            (MIN, zero - 1),
+            (nine + 1, upper_a - 1),
+            (upper_z + 1, underscore - 1),
+            (underscore + 1, lower_a - 1),
+            (lower_z + 1, MAX),
+        ],
+        _ => return None,
+    };
+    Some(ranges)
+}
+
 /// A recursive-descent parser over the pattern's code points.
 struct Parser {
     chars: Vec<char>,
@@ -241,12 +312,12 @@ impl Parser {
         ch
     }
 
-    /// `union := concat ('|' concat)*`
+    /// `union := intersection ('|' intersection)*`
     fn parse_union(&mut self) -> Result<Node> {
-        let mut branches = vec![self.parse_concat()?];
+        let mut branches = vec![self.parse_intersection()?];
         while self.peek() == Some('|') {
             self.next();
-            branches.push(self.parse_concat()?);
+            branches.push(self.parse_intersection()?);
         }
         Ok(if branches.len() == 1 {
             branches.pop().expect("one branch")
@@ -255,11 +326,25 @@ impl Parser {
         })
     }
 
+    /// `intersection := concat ('&' concat)*`
+    fn parse_intersection(&mut self) -> Result<Node> {
+        let mut branches = vec![self.parse_concat()?];
+        while self.peek() == Some('&') {
+            self.next();
+            branches.push(self.parse_concat()?);
+        }
+        Ok(if branches.len() == 1 {
+            branches.pop().expect("one branch")
+        } else {
+            Node::Intersection(branches)
+        })
+    }
+
     /// `concat := repeat*`
     fn parse_concat(&mut self) -> Result<Node> {
         let mut parts = Vec::new();
         while let Some(ch) = self.peek() {
-            if ch == ')' || ch == '|' {
+            if ch == ')' || ch == '|' || ch == '&' {
                 break;
             }
             parts.push(self.parse_repeat()?);
@@ -271,40 +356,114 @@ impl Parser {
         })
     }
 
-    /// `repeat := atom ('*' | '+' | '?')?`
+    /// `repeat := complement ('*' | '+' | '?' | '{' n (',' m?)? '}')*`
+    ///
+    /// Lucene applies quantifiers left to right and allows stacking them (`a**`),
+    /// so this loops until no quantifier follows.
     fn parse_repeat(&mut self) -> Result<Node> {
-        let atom = self.parse_atom()?;
-        let node = match self.peek() {
-            Some('*') => {
-                self.next();
-                Node::Repeat {
-                    node: Box::new(atom),
-                    min: 0,
-                    max: None,
+        let mut node = self.parse_complement()?;
+        loop {
+            node = match self.peek() {
+                Some('*') => {
+                    self.next();
+                    Node::Repeat {
+                        node: Box::new(node),
+                        min: 0,
+                        max: None,
+                    }
                 }
-            }
-            Some('+') => {
-                self.next();
-                Node::Repeat {
-                    node: Box::new(atom),
-                    min: 1,
-                    max: None,
+                Some('+') => {
+                    self.next();
+                    Node::Repeat {
+                        node: Box::new(node),
+                        min: 1,
+                        max: None,
+                    }
                 }
-            }
-            Some('?') => {
-                self.next();
-                Node::Repeat {
-                    node: Box::new(atom),
-                    min: 0,
-                    max: Some(1),
+                Some('?') => {
+                    self.next();
+                    Node::Repeat {
+                        node: Box::new(node),
+                        min: 0,
+                        max: Some(1),
+                    }
                 }
-            }
-            _ => atom,
-        };
+                Some('{') => {
+                    self.next();
+                    self.parse_braces(node)?
+                }
+                _ => break,
+            };
+        }
         Ok(node)
     }
 
-    /// `atom := group | class | '.' | '@' | escape | literal`
+    /// Parses the body of a `{n}`, `{n,}` or `{n,m}` repetition; the opening
+    /// `{` has already been consumed.
+    fn parse_braces(&mut self, node: Node) -> Result<Node> {
+        let start = self.pos;
+        while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+            self.next();
+        }
+        if self.pos == start {
+            return Err(Error::illegal_argument(format!(
+                "integer expected in repetition at position {start}"
+            )));
+        }
+        let min: u32 = self.digits(start)?.parse().map_err(|_| {
+            Error::illegal_argument(format!("repetition bound exceeds {MAX_REPEAT}"))
+        })?;
+        let max = if self.peek() == Some(',') {
+            self.next();
+            let upper = self.pos;
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.next();
+            }
+            if self.pos == upper {
+                None
+            } else {
+                Some(self.digits(upper)?.parse().map_err(|_| {
+                    Error::illegal_argument(format!("repetition bound exceeds {MAX_REPEAT}"))
+                })?)
+            }
+        } else {
+            Some(min)
+        };
+        if self.next() != Some('}') {
+            return Err(Error::illegal_argument(
+                "expected '}' to close a repetition".to_string(),
+            ));
+        }
+        if let Some(upper) = max
+            && min > upper
+        {
+            return Err(Error::illegal_argument(format!(
+                "invalid repetition range {min}..{upper}"
+            )));
+        }
+        Ok(Node::Repeat {
+            node: Box::new(node),
+            min,
+            max,
+        })
+    }
+
+    /// The digits in `self.chars[start..self.pos]` as a string.
+    fn digits(&self, start: usize) -> Result<String> {
+        Ok(self.chars[start..self.pos].iter().collect())
+    }
+
+    /// `complement := '~' complement | atom`
+    fn parse_complement(&mut self) -> Result<Node> {
+        if self.peek() == Some('~') {
+            self.next();
+            Ok(Node::Complement(Box::new(self.parse_complement()?)))
+        } else {
+            self.parse_atom()
+        }
+    }
+
+    /// `atom := group | class | '.' | '@' | '#' | escape | literal`
     fn parse_atom(&mut self) -> Result<Node> {
         match self.next() {
             None => Err(Error::illegal_argument("unexpected end of regex")),
@@ -325,15 +484,34 @@ impl Parser {
             Some('[') => self.parse_class(),
             Some('.') => Ok(Node::AnyChar),
             Some('@') => Ok(Node::AnyString),
-            Some('\\') => self
-                .next()
-                .map(|ch| Node::Char(ch as i32))
-                .ok_or_else(|| Error::illegal_argument("dangling escape in regex")),
+            Some('#') => Ok(Node::Empty),
+            Some('\\') => self.parse_escaped(),
             Some(ch @ ('*' | '+' | '?')) => Err(Error::illegal_argument(format!(
                 "quantifier '{ch}' has nothing to repeat"
             ))),
             Some(ch) => Ok(Node::Char(ch as i32)),
         }
+    }
+
+    /// The body of a `\` escape outside a character class: a predefined class
+    /// (`\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\\`) or a literal escaped character.
+    /// A backslash before any other ASCII letter is a Lucene error.
+    fn parse_escaped(&mut self) -> Result<Node> {
+        let ch = self
+            .next()
+            .ok_or_else(|| Error::illegal_argument("dangling escape in regex"))?;
+        if let Some(ranges) = predefined_class(ch) {
+            return Ok(Node::Class {
+                ranges,
+                negated: false,
+            });
+        }
+        if ch.is_ascii_alphabetic() {
+            return Err(Error::illegal_argument(format!(
+                "invalid character class \\{ch}"
+            )));
+        }
+        Ok(Node::Char(ch as i32))
     }
 
     /// `class := '[' '^'? member+ ']'`, where the first member may be `]`.
@@ -357,6 +535,22 @@ impl Parser {
                 break;
             }
             first_member = false;
+            if first == '\\' {
+                let escaped = self
+                    .next()
+                    .ok_or_else(|| Error::illegal_argument("dangling escape in class"))?;
+                if let Some(sub) = predefined_class(escaped) {
+                    ranges.extend(sub);
+                    continue;
+                }
+                if escaped.is_ascii_alphabetic() {
+                    return Err(Error::illegal_argument(format!(
+                        "invalid character class \\{escaped}"
+                    )));
+                }
+                ranges.push((escaped as i32, escaped as i32));
+                continue;
+            }
             let low = self.class_char(first)?;
             if self.peek() == Some('-') && self.peek_at(1).is_some() && self.peek_at(1) != Some(']')
             {
@@ -487,5 +681,147 @@ mod tests {
     fn deeply_nested_patterns_error_instead_of_overflowing() {
         let pattern = "(".repeat(MAX_DEPTH + 10);
         assert!(compile(&pattern).is_err());
+    }
+
+    #[test]
+    fn bounded_repetitions() {
+        // `{n}` means exactly n.
+        assert!(accepts("a{3}", "aaa"));
+        assert!(!accepts("a{3}", "aa"));
+        assert!(!accepts("a{3}", "aaaa"));
+        // `{n,}` means n or more.
+        assert!(!accepts("a{2,}", "a"));
+        assert!(accepts("a{2,}", "aa"));
+        assert!(accepts("a{2,}", "aaaaa"));
+        // `{n,m}` includes both ends.
+        assert!(!accepts("a{2,4}", "a"));
+        assert!(accepts("a{2,4}", "aa"));
+        assert!(accepts("a{2,4}", "aaa"));
+        assert!(accepts("a{2,4}", "aaaa"));
+        assert!(!accepts("a{2,4}", "aaaaa"));
+        // `{0,1}` is an optional; `{0,}` is a star.
+        assert!(accepts("a{0,1}", ""));
+        assert!(accepts("a{0,1}", "a"));
+        assert!(!accepts("a{0,1}", "aa"));
+        assert!(accepts("a{0,}", ""));
+        assert!(accepts("a{0,}", "aaaa"));
+        // A multi-character atom repeats as a unit.
+        assert!(accepts("(ab){2}", "abab"));
+        assert!(!accepts("(ab){2}", "ab"));
+    }
+
+    #[test]
+    fn repitition_braces_are_literal_without_a_preceding_atom() {
+        // `{` is only an operator after an atom; elsewhere it is a literal.
+        assert!(accepts("{2}", "{2}"));
+        assert!(accepts("{,2}", "{,2}"));
+        // After an atom, a malformed brace group is an error, exactly as Lucene.
+        assert!(compile("a{,2}").is_err());
+    }
+
+    #[test]
+    fn malformed_repetitions_error() {
+        assert!(compile("a{").is_err());
+        assert!(compile("a{}").is_err());
+        assert!(compile("a{,}").is_err());
+        assert!(compile("a{2,1}").is_err());
+        assert!(compile("a{2").is_err());
+    }
+
+    #[test]
+    fn repetition_bound_is_capped() {
+        assert!(compile(&format!("a{{{}}}", MAX_REPEAT)).is_ok());
+        assert!(compile(&format!("a{{{}}}", MAX_REPEAT + 1)).is_err());
+        assert!(compile(&format!("a{{1,{}}}", MAX_REPEAT + 1)).is_err());
+    }
+
+    #[test]
+    fn intersection_binds_tighter_than_union() {
+        // [ab]* & [bc]* accepts only strings made of 'b's.
+        assert!(accepts("[ab]*&[bc]*", ""));
+        assert!(accepts("[ab]*&[bc]*", "b"));
+        assert!(accepts("[ab]*&[bc]*", "bbb"));
+        assert!(!accepts("[ab]*&[bc]*", "a"));
+        assert!(!accepts("[ab]*&[bc]*", "c"));
+        // `|` is looser than `&`: `a|b&b` is `a | (b&b)`.
+        assert!(accepts("a|b&b", "a"));
+        assert!(accepts("a|b&b", "b"));
+        assert!(!accepts("a|b&b", "bb"));
+    }
+
+    #[test]
+    fn complement() {
+        // `~a` accepts every string except "a".
+        assert!(!accepts("~a", "a"));
+        assert!(accepts("~a", ""));
+        assert!(accepts("~a", "b"));
+        assert!(accepts("~a", "aa"));
+        // The complement is taken before the quantifier binds, so `~a*` is
+        // `(~a)*`: zero or more runs, each of which is any string except "a".
+        assert!(accepts("~a*", ""));
+        assert!(accepts("~a*", "b"));
+        assert!(accepts("~a*", "aa"));
+        assert!(!accepts("~a*", "a"));
+        // Parenthesise to complement the whole starred expression.
+        assert!(!accepts("~(a*)", ""));
+        assert!(!accepts("~(a*)", "aaaa"));
+        assert!(accepts("~(a*)", "b"));
+    }
+
+    #[test]
+    fn empty_language() {
+        assert!(!accepts("#", ""));
+        assert!(!accepts("#", "anything"));
+        // Concatenating the empty language with anything is still empty.
+        assert!(!accepts("a#", "a"));
+        assert!(compile("a|#").is_ok());
+        assert!(accepts("a|#", "a"));
+        assert!(!accepts("a|#", "b"));
+    }
+
+    #[test]
+    fn predefined_classes() {
+        assert!(accepts(r"\d", "7"));
+        assert!(!accepts(r"\d", "a"));
+        assert!(accepts(r"\D", "a"));
+        assert!(!accepts(r"\D", "7"));
+        assert!(accepts(r"\w", "_"));
+        assert!(accepts(r"\w", "z"));
+        assert!(accepts(r"\w", "9"));
+        assert!(!accepts(r"\w", "-"));
+        assert!(accepts(r"\W", "-"));
+        assert!(!accepts(r"\W", "z"));
+        assert!(accepts(r"\s", " "));
+        assert!(accepts(r"\s", "\t"));
+        assert!(accepts(r"\s", "\n"));
+        assert!(!accepts(r"\s", "x"));
+        assert!(accepts(r"\S", "x"));
+        assert!(!accepts(r"\S", " "));
+        // Predefined classes also work inside a class, combined with literals.
+        assert!(accepts(r"[\d_]", "5"));
+        assert!(accepts(r"[\d_]", "_"));
+        assert!(!accepts(r"[\d_]", "a"));
+        assert!(accepts(r"[^\d]", "a"));
+        assert!(!accepts(r"[^\d]", "5"));
+        // `\\` is a literal backslash.
+        assert!(accepts(r"\\", "\\"));
+        assert!(accepts(r"[\\]", "\\"));
+    }
+
+    #[test]
+    fn invalid_alphabetic_escapes_error() {
+        assert!(compile(r"\n").is_err());
+        assert!(compile(r"\q").is_err());
+        assert!(compile(r"[\n]").is_err());
+    }
+
+    #[test]
+    fn stacked_quantifiers_apply_left_to_right() {
+        // `a**` is `(a*)*`, still only 'a's.
+        assert!(accepts("a**", ""));
+        assert!(accepts("a**", "aaa"));
+        assert!(!accepts("a**", "b"));
+        assert!(accepts("a?+", "a"));
+        assert!(accepts("a?+", ""));
     }
 }
