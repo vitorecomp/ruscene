@@ -1145,4 +1145,367 @@ mod tests {
     fn terms_dict_floor_matches_lucene() {
         run(&vocab_floor(), 300, (FLOOR_TIM, FLOOR_TIP, FLOOR_TMD));
     }
+
+    #[test]
+    fn trie_reader_recovers_entries() {
+        let mut trie = TrieBuilder::new(
+            b"a",
+            TrieOutput {
+                fp: 10,
+                has_terms: true,
+                floor_data: None,
+            },
+        );
+        trie.append(&TrieBuilder::new(
+            b"b",
+            TrieOutput {
+                fp: 20,
+                has_terms: false,
+                floor_data: Some(vec![1, 2, 3]),
+            },
+        ));
+        trie.append(&TrieBuilder::new(
+            b"cd",
+            TrieOutput {
+                fp: 30,
+                has_terms: true,
+                floor_data: None,
+            },
+        ));
+
+        let mut index = Vec::new();
+        let root_fp = trie.save(&mut index, 0);
+        let reader = TrieReader::new(&index, root_fp);
+
+        let mut got = Vec::new();
+        collect(&reader, reader.root(), &mut Vec::new(), &mut got);
+        let mut expected: Vec<(Vec<u8>, u64, bool)> = trie
+            .entries()
+            .into_iter()
+            .map(|(key, out)| (key, out.fp, out.has_terms))
+            .collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got, expected);
+
+        let b_node = reader.lookup_child(b'b', reader.root()).unwrap();
+        assert_eq!(&reader.floor_data(&b_node).unwrap()[..3], &[1u8, 2, 3][..]);
+    }
+
+    /// Depth-first collects every non-empty entry from a trie.
+    fn collect(
+        reader: &TrieReader<'_>,
+        node: &TrieNode,
+        prefix: &mut Vec<u8>,
+        out: &mut Vec<(Vec<u8>, u64, bool)>,
+    ) {
+        if let Some(fp) = node.output_fp {
+            out.push((prefix.clone(), fp, node.has_terms));
+        }
+        for label in 0..=255u8 {
+            if let Some(child) = reader.lookup_child(label, node) {
+                prefix.push(label);
+                collect(reader, &child, prefix, out);
+                prefix.pop();
+            }
+        }
+    }
+}
+
+/// Reads a little-endian `u64` at `fp`.
+fn read_long_le(data: &[u8], fp: usize) -> u64 {
+    let mut value = 0u64;
+    for i in 0..8 {
+        value |= u64::from(data[fp + i]) << (8 * i);
+    }
+    value
+}
+
+/// The masks for reading 1..=8 little-endian bytes.
+const BYTES_MINUS_1_MASK: [u64; 8] = [
+    0xFF,
+    0xFFFF,
+    0xFFFFFF,
+    0xFFFFFFFF,
+    0xFFFFFFFFFF,
+    0xFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+];
+
+/// A node in the terms-index trie.
+///
+/// Matches `org.apache.lucene.codecs.lucene103.blocktree.TrieReader.Node`.
+#[derive(Clone, Debug, Default)]
+pub struct TrieNode {
+    sign: u32,
+    fp: u64,
+    child_delta_fp: u64,
+    strategy_fp: u64,
+    child_save_strategy: u32,
+    strategy_bytes: usize,
+    children_delta_fp_bytes: usize,
+    min_children_label: u8,
+    /// The label that led to this node from its parent.
+    pub label: u8,
+    /// The `.tim` pointer of the block this node points at, if any.
+    pub output_fp: Option<u64>,
+    /// Whether the pointed-at block contains terms (not only sub-blocks).
+    pub has_terms: bool,
+    floor_data_fp: Option<u64>,
+}
+
+/// Navigates the terms-index trie stored in `.tip`.
+///
+/// Matches `org.apache.lucene.codecs.lucene103.blocktree.TrieReader`.
+pub struct TrieReader<'a> {
+    data: &'a [u8],
+    root: TrieNode,
+}
+
+impl<'a> TrieReader<'a> {
+    /// Loads the trie rooted at `root_fp` within `data`.
+    pub fn new(data: &'a [u8], root_fp: u64) -> Self {
+        let mut reader = TrieReader {
+            data,
+            root: TrieNode::default(),
+        };
+        let root = reader.load(root_fp as usize);
+        reader.root = root;
+        reader
+    }
+
+    /// The root node.
+    pub fn root(&self) -> &TrieNode {
+        &self.root
+    }
+
+    /// The floor data bytes of a node, if it has any.
+    pub fn floor_data(&self, node: &TrieNode) -> Option<&'a [u8]> {
+        node.floor_data_fp.map(|fp| &self.data[fp as usize..])
+    }
+
+    /// Loads the node at `fp`.
+    fn load(&self, fp: usize) -> TrieNode {
+        let term_flags_long = read_long_le(self.data, fp);
+        let term_flags = term_flags_long as u32;
+        let sign = term_flags & 0x03;
+        let mut node = TrieNode {
+            sign,
+            fp: fp as u64,
+            ..Default::default()
+        };
+        match sign {
+            0 => self.load_leaf_node(fp, term_flags, term_flags_long, &mut node),
+            3 => self.load_multi_children_node(fp, term_flags, term_flags_long, &mut node),
+            _ => self.load_single_child_node(fp, term_flags, term_flags_long, &mut node),
+        }
+        node
+    }
+
+    fn load_leaf_node(&self, fp: usize, term: u32, term_long: u64, node: &mut TrieNode) {
+        let fp_bytes_minus_1 = ((term >> 2) & 0x07) as usize;
+        node.output_fp = Some(if fp_bytes_minus_1 <= 6 {
+            (term_long >> 8) & BYTES_MINUS_1_MASK[fp_bytes_minus_1]
+        } else {
+            read_long_le(self.data, fp + 1)
+        });
+        node.has_terms = (term & (1 << 5)) != 0;
+        node.floor_data_fp = if (term & (1 << 6)) != 0 {
+            Some((fp + 2 + fp_bytes_minus_1) as u64)
+        } else {
+            None
+        };
+    }
+
+    fn load_single_child_node(&self, fp: usize, term: u32, term_long: u64, node: &mut TrieNode) {
+        let child_delta_fp_bytes_minus_1 = ((term >> 2) & 0x07) as usize;
+        let l = if child_delta_fp_bytes_minus_1 <= 5 {
+            term_long >> 16
+        } else {
+            read_long_le(self.data, fp + 2)
+        };
+        node.child_delta_fp = l & BYTES_MINUS_1_MASK[child_delta_fp_bytes_minus_1];
+        node.min_children_label = ((term >> 8) & 0xFF) as u8;
+
+        if node.sign == 2 {
+            node.output_fp = None;
+        } else {
+            let encoded_output_fp_bytes_minus_1 = ((term >> 5) & 0x07) as usize;
+            let offset = fp + child_delta_fp_bytes_minus_1 + 3;
+            let encoded_fp = read_long_le(self.data, offset)
+                & BYTES_MINUS_1_MASK[encoded_output_fp_bytes_minus_1];
+            node.output_fp = Some(encoded_fp >> 2);
+            node.has_terms = (encoded_fp & 2) != 0;
+            node.floor_data_fp = if (encoded_fp & 1) != 0 {
+                Some((offset + encoded_output_fp_bytes_minus_1 + 1) as u64)
+            } else {
+                None
+            };
+        }
+    }
+
+    fn load_multi_children_node(&self, fp: usize, term: u32, term_long: u64, node: &mut TrieNode) {
+        node.children_delta_fp_bytes = (((term >> 2) & 0x07) + 1) as usize;
+        node.child_save_strategy = (term >> 9) & 0x03;
+        node.strategy_bytes = (((term >> 11) & 0x1F) + 1) as usize;
+        node.min_children_label = ((term >> 16) & 0xFF) as u8;
+
+        if (term & 0x20) != 0 {
+            let encoded_output_fp_bytes_minus_1 = ((term >> 6) & 0x07) as usize;
+            let l = if encoded_output_fp_bytes_minus_1 <= 4 {
+                term_long >> 24
+            } else {
+                read_long_le(self.data, fp + 3)
+            };
+            let encoded_fp = l & BYTES_MINUS_1_MASK[encoded_output_fp_bytes_minus_1];
+            node.output_fp = Some(encoded_fp >> 2);
+            node.has_terms = (encoded_fp & 2) != 0;
+            if (encoded_fp & 1) != 0 {
+                let offset = fp + 4 + encoded_output_fp_bytes_minus_1;
+                let children_num = (u64::from(self.data[offset]) & 0xFF) + 1;
+                node.strategy_fp = (offset + 1) as u64;
+                node.floor_data_fp = Some(
+                    node.strategy_fp
+                        + node.strategy_bytes as u64
+                        + children_num * node.children_delta_fp_bytes as u64,
+                );
+            } else {
+                node.floor_data_fp = None;
+                node.strategy_fp = (fp + 4 + encoded_output_fp_bytes_minus_1) as u64;
+            }
+        } else {
+            node.output_fp = None;
+            node.strategy_fp = (fp + 3) as u64;
+        }
+    }
+
+    /// Loads the child reached by `target_label`, or `None` if absent.
+    ///
+    /// Matches `TrieReader.lookupChild`.
+    pub fn lookup_child(&self, target_label: u8, parent: &TrieNode) -> Option<TrieNode> {
+        if parent.sign == 0 {
+            return None;
+        }
+        if parent.sign != 3 {
+            if target_label != parent.min_children_label {
+                return None;
+            }
+            let mut child = self.load((parent.fp - parent.child_delta_fp) as usize);
+            child.label = target_label;
+            return Some(child);
+        }
+
+        let strategy_bytes_start_fp = parent.strategy_fp;
+        let min_label = parent.min_children_label;
+        let strategy_bytes = parent.strategy_bytes;
+
+        let position = if target_label == min_label {
+            0i64
+        } else if target_label > min_label {
+            lookup_strategy(
+                parent.child_save_strategy,
+                target_label,
+                self.data,
+                strategy_bytes_start_fp,
+                strategy_bytes,
+                min_label,
+            )
+        } else {
+            -1
+        };
+
+        if position < 0 {
+            return None;
+        }
+
+        let bytes_per_entry = parent.children_delta_fp_bytes;
+        let pos = strategy_bytes_start_fp
+            + strategy_bytes as u64
+            + bytes_per_entry as u64 * position as u64;
+        let delta = read_long_le(self.data, pos as usize) & BYTES_MINUS_1_MASK[bytes_per_entry - 1];
+        let mut child = self.load((parent.fp - delta) as usize);
+        child.label = target_label;
+        Some(child)
+    }
+}
+
+/// Looks up a child's position within a multi-child node's strategy data.
+fn lookup_strategy(
+    strategy: u32,
+    target_label: u8,
+    data: &[u8],
+    offset: u64,
+    strategy_bytes: usize,
+    min_label: u8,
+) -> i64 {
+    match strategy {
+        2 => {
+            // BITS
+            let bit_index = i32::from(target_label) - i32::from(min_label);
+            if bit_index >= (strategy_bytes as i32) << 3 {
+                return -1;
+            }
+            let word_index = bit_index >> 6;
+            let word_fp = offset + (word_index as u64) * 8;
+            let word = read_long_le(data, word_fp as usize);
+            let mask = 1u64 << bit_index;
+            if (word & mask) == 0 {
+                return -1;
+            }
+            let mut pos = 0i64;
+            let mut fp = offset;
+            while fp < word_fp {
+                pos += read_long_le(data, fp as usize).count_ones() as i64;
+                fp += 8;
+            }
+            pos += (word & (mask - 1)).count_ones() as i64;
+            pos
+        }
+        1 => {
+            // ARRAY
+            let mut low = 0i64;
+            let mut high = strategy_bytes as i64 - 1;
+            while low <= high {
+                let mid = (low + high) >> 1;
+                let mid_label = data[offset as usize + mid as usize];
+                if mid_label < target_label {
+                    low = mid + 1;
+                } else if mid_label > target_label {
+                    high = mid - 1;
+                } else {
+                    return mid + 1;
+                }
+            }
+            -1
+        }
+        _ => {
+            // REVERSE_ARRAY
+            let max_label = data[offset as usize];
+            if target_label >= max_label {
+                return if target_label == max_label {
+                    i64::from(max_label) - i64::from(min_label) - strategy_bytes as i64 + 1
+                } else {
+                    -1
+                };
+            }
+            if strategy_bytes == 1 {
+                return i64::from(target_label) - i64::from(min_label);
+            }
+            let mut low = 0i64;
+            let mut high = strategy_bytes as i64 - 2;
+            while low <= high {
+                let mid = (low + high) >> 1;
+                let mid_label = data[offset as usize + 1 + mid as usize];
+                if mid_label < target_label {
+                    low = mid + 1;
+                } else if mid_label > target_label {
+                    high = mid - 1;
+                } else {
+                    return -1;
+                }
+            }
+            i64::from(target_label) - i64::from(min_label) - low
+        }
+    }
 }
