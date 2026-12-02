@@ -2,14 +2,16 @@
 //! them back with an `IndexReader`.
 
 use ruscene::codecs::{
-    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, read_footer, read_index_header,
+    FOOTER_LENGTH, VectorIndexReader, VectorValuesReader, lucene90_stored_fields,
+    lucene90_term_vectors, read_footer, read_index_header,
 };
 use ruscene::document::{Document, Field};
 use ruscene::index::{
-    IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorSimilarityFunction,
+    DocValuesType, IndexReader, IndexWriter, IndexWriterConfig, OpenMode, VectorEncoding,
+    VectorSimilarityFunction,
 };
 use ruscene::search::{IndexSearcher, MatchAllDocsQuery, TermQuery};
-use ruscene::store::{Directory, IOContext, RamDirectory};
+use ruscene::store::{ByteArrayDataInput, Directory, IOContext, RamDirectory};
 use ruscene::util::numeric::{
     int_to_sortable_bytes, long_to_sortable_bytes, sortable_bytes_to_double,
     sortable_bytes_to_float,
@@ -687,8 +689,8 @@ fn corruption_is_detected_when_opening() {
     writer.commit().unwrap();
     writer.close().unwrap();
 
-    // Flip a byte inside the first stored value, leaving the footer intact.
-    let name = "_0.stf";
+    // Flip a byte inside the stored fields body, leaving the footer intact.
+    let name = "_0.fdt";
     let length = directory.file_length(name).unwrap();
     let mut bytes = vec![0u8; length as usize];
     {
@@ -875,14 +877,17 @@ fn compound_files_are_read_transparently() {
         writer.close().unwrap();
     }
 
-    // Bundle every segment's files into a compound and drop the originals.
+    // Bundle every segment's files into a compound and drop the originals. The
+    // segment info and any live docs stay outside the compound, as in Lucene.
     let infos = read_latest(&directory).unwrap().unwrap();
     assert!(!infos.segments().is_empty());
     for info in infos.segments() {
         let files: Vec<String> = info
             .files()
             .iter()
-            .filter(|file| directory.file_exists(file))
+            .filter(|file| {
+                directory.file_exists(file) && !file.ends_with(".si") && !file.ends_with(".liv")
+            })
             .cloned()
             .collect();
         write_compound_file(&directory, info.name(), info.id(), "", &files).unwrap();
@@ -922,8 +927,8 @@ fn writer_can_pack_segments_into_compound_files() {
     let files = directory.list_all().unwrap();
     assert!(files.iter().any(|file| file.ends_with(".cfs")));
     assert!(files.iter().any(|file| file.ends_with(".cfe")));
-    assert!(!files.iter().any(|file| file.ends_with(".pst")));
-    assert!(!files.iter().any(|file| file.ends_with(".stf")));
+    assert!(!files.iter().any(|file| file.ends_with(".doc")));
+    assert!(!files.iter().any(|file| file.ends_with(".fdt")));
 
     let reader = IndexReader::open(Box::new(directory)).unwrap();
     assert_eq!(reader.num_docs(), 2);
@@ -936,6 +941,61 @@ fn writer_can_pack_segments_into_compound_files() {
             .total_hits,
         1
     );
+}
+
+#[test]
+fn commit_writes_lucene_postings_and_terms_files() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "quick brown fox", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let files = directory.list_all().unwrap();
+    for extension in [".doc", ".pos", ".psm", ".tim", ".tip", ".tmd"] {
+        assert!(
+            files.iter().any(|name| name.ends_with(extension)),
+            "missing {extension} among {files:?}"
+        );
+    }
+    // The ruscene-native postings file is gone.
+    assert!(!files.iter().any(|name| name.ends_with(".pst")));
+
+    // And the segment reads back through the new formats.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.postings("body", "fox").unwrap(), vec![0]);
+    assert_eq!(reader.terms("body"), vec!["brown", "fox", "quick"]);
+    assert_eq!(reader.doc_freq("body", "fox"), 1);
+    assert_eq!(reader.total_term_freq("body", "fox"), 1);
+    assert_eq!(
+        reader.postings_detailed("body", "fox").unwrap(),
+        vec![(0, 1, vec![2])]
+    );
+}
+
+#[test]
+fn compressible_terms_round_trip_through_the_pipeline() {
+    // Terms with a shared prefix and long, repetitive suffixes make the
+    // block-tree writer compress its suffix blocks (LZ4 / LowercaseAscii); a
+    // segment written this way must still read back term-for-term.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for i in 0..400 {
+        let mut document = Document::new();
+        document.add(Field::string("word", format!("prefix_{i:08}_suffix")));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 400);
+    assert_eq!(reader.doc_freq("word", "prefix_00000123_suffix"), 1);
+    assert_eq!(
+        reader.postings("word", "prefix_00000123_suffix").unwrap(),
+        vec![123]
+    );
+    assert_eq!(reader.terms("word").len(), 400);
 }
 
 #[test]
@@ -1108,6 +1168,71 @@ fn merged_postings_enum_skips_deleted_documents() {
         streamed.push((doc, freq, positions));
     }
     assert_eq!(streamed, expected);
+}
+
+#[test]
+fn merged_postings_enum_advance_matches_the_scan() {
+    // Two segments of a doc-only field, so the merged cursor advances through
+    // the lazy, skip-list-backed decoder, with deletions skipped in between.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for segment in 0..2 {
+        for i in 0..400 {
+            let mut document = Document::new();
+            document.add(Field::string("tag", "common"));
+            document.add(Field::string("uid", format!("s{segment}_{i:04}")));
+            writer.add_document(document).unwrap();
+        }
+        writer.commit().unwrap();
+    }
+    for i in (0..400).step_by(97) {
+        writer.delete_documents("uid", &format!("s0_{i:04}"));
+        writer.delete_documents("uid", &format!("s1_{i:04}"));
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let expected: Vec<i32> = reader
+        .term_frequencies("tag", "common")
+        .unwrap()
+        .into_iter()
+        .map(|(doc, _)| doc)
+        .collect();
+    assert!(expected.len() < 800, "some documents should be deleted");
+
+    // A straight scan visits every live document.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    let mut streamed = Vec::new();
+    while let Some(doc) = cursor.next_doc().unwrap() {
+        streamed.push(doc);
+    }
+    assert_eq!(streamed, expected);
+
+    // Advancing to each document in turn, plus past the end.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    for &doc in &expected {
+        assert_eq!(cursor.advance(doc).unwrap(), Some(doc));
+    }
+    assert_eq!(cursor.advance(1_000_000).unwrap(), None);
+
+    // A fresh cursor can jump straight to a later document.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    let mid = expected[expected.len() / 2];
+    assert_eq!(cursor.advance(mid).unwrap(), Some(mid));
+
+    // Interleaving `advance` with `next_doc` stays in sync.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    let mut visited = Vec::new();
+    for (i, &doc) in expected.iter().enumerate() {
+        let got = if i % 3 == 0 {
+            cursor.next_doc().unwrap()
+        } else {
+            cursor.advance(doc).unwrap()
+        };
+        visited.push(got.unwrap());
+    }
+    assert_eq!(visited, expected);
 }
 
 #[test]
@@ -1798,4 +1923,641 @@ fn conflicting_doc_values_types_for_one_name_are_rejected() {
     document.add(Field::sorted("value", "one"));
     // A field cannot be numeric and sorted doc values at once.
     assert!(writer.add_document(document).is_err());
+}
+
+/// The live docs file written through a real deletion commit is Lucene's
+/// `.liv` layout byte-for-byte: the `Lucene90LiveDocs` index header, the
+/// base-36 generation suffix, the little-endian live-docs word with bit `1`
+/// meaning live, and the checksummed footer.
+#[test]
+fn live_docs_file_is_byte_for_byte_lucene90() {
+    use ruscene::codecs::check_header;
+    use ruscene::store::{ByteArrayDataInput, DataInput};
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "alpha beta", None);
+    add_document(&mut writer, "Two", "beta gamma", None);
+    add_document(&mut writer, "Three", "gamma delta", None);
+    writer.commit().unwrap();
+    // First deletion pass: del gen 0, so the file is `<segment>.liv`.
+    writer.delete_documents("body", "gamma");
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let live_file = directory
+        .list_all()
+        .unwrap()
+        .into_iter()
+        .find(|name| name.ends_with(".liv"))
+        .expect("a deletion commit writes a .liv file");
+
+    let mut file = directory
+        .open_input(&live_file, IOContext::DEFAULT)
+        .unwrap();
+    let length = file.length() as usize;
+    let mut bytes = vec![0u8; length];
+    file.read_bytes(&mut bytes).unwrap();
+    let mut input = ByteArrayDataInput::new(bytes);
+
+    // IndexHeader: magic, codec name `Lucene90LiveDocs`, version 0.
+    assert_eq!(
+        check_header(&mut input, "Lucene90LiveDocs", 0, 0).unwrap(),
+        0
+    );
+    // Object id (16 bytes) and the base-36 generation suffix ("0" for gen 0).
+    let mut id = [0u8; 16];
+    input.read_bytes(&mut id).unwrap();
+    let suffix_length = input.read_byte().unwrap() as usize;
+    let mut suffix = vec![0u8; suffix_length];
+    input.read_bytes(&mut suffix).unwrap();
+    assert_eq!(suffix, b"0");
+
+    // Bits: three documents, doc 0 live and docs 1 and 2 deleted => word == 1.
+    assert_eq!(input.read_long().unwrap() as u64, 1);
+
+    // The footer is present and checksums (read_footer verifies magic + CRC).
+    let mut footer_input = directory
+        .open_input(&live_file, IOContext::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        read_footer(&mut *footer_input).unwrap().len() as u64,
+        FOOTER_LENGTH
+    );
+}
+
+/// The norms files written by a real commit are Lucene's `.nvd` / `.nvm`
+/// layout byte-for-byte: the `Lucene90NormsData` / `Lucene90NormsMetadata`
+/// index headers, the dense metadata entry, the one-byte-per-value data and the
+/// checksummed footers.
+#[test]
+fn norms_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for (title, body) in [("One", "a b c"), ("Two", "d e"), ("Three", "f")] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        document.add(Field::stored("title", title));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> (String, Vec<u8>) {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        (name, bytes)
+    };
+    let (data_name, data) = read_file(".nvd");
+    let (meta_name, meta) = read_file(".nvm");
+    assert_eq!(
+        data_name.trim_end_matches(".nvd"),
+        meta_name.trim_end_matches(".nvm")
+    );
+
+    let data_header = read_index_header(&mut ByteArrayDataInput::new(data.clone())).unwrap();
+    let meta_header = read_index_header(&mut ByteArrayDataInput::new(meta.clone())).unwrap();
+    assert_eq!(data_header.len(), 4 + 1 + 17 + 4 + 16 + 1);
+    assert_eq!(meta_header.len(), 4 + 1 + 21 + 4 + 16 + 1);
+    // Codec names, exactly as `Lucene90NormsFormat` writes them.
+    assert_eq!(&data_header[5..22], b"Lucene90NormsData");
+    assert_eq!(&meta_header[5..26], b"Lucene90NormsMetadata");
+    // Version 0, big-endian, and the same segment id in both files.
+    assert_eq!(&data_header[22..26], &0i32.to_be_bytes());
+    assert_eq!(&meta_header[26..30], &0i32.to_be_bytes());
+    assert_eq!(&data_header[26..42], &meta_header[30..46]);
+    // Both files end with a checksummed footer.
+    let mut data_input = ByteArrayDataInput::new(data.clone());
+    assert_eq!(
+        read_footer(&mut data_input).unwrap().len() as u64,
+        FOOTER_LENGTH
+    );
+    let mut meta_input = ByteArrayDataInput::new(meta.clone());
+    assert_eq!(
+        read_footer(&mut meta_input).unwrap().len() as u64,
+        FOOTER_LENGTH
+    );
+
+    // The data body is one byte per document, in doc order: lengths 3, 2, 1.
+    let data_body = &data[data_header.len()..data.len() - FOOTER_LENGTH as usize];
+    assert_eq!(data_body, &[3, 2, 1]);
+
+    // The metadata body is a single dense entry followed by the -1 end marker.
+    let meta_body = &meta[meta_header.len()..meta.len() - FOOTER_LENGTH as usize];
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&0i32.to_le_bytes()); // field number 0 (body)
+    expected.extend_from_slice(&(-1i64).to_le_bytes()); // docsWithFieldAddress: dense
+    expected.extend_from_slice(&0i64.to_le_bytes()); // docsWithFieldLength
+    expected.extend_from_slice(&(-1i16).to_le_bytes()); // jumpTableEntryCount
+    expected.push(0xFF); // denseRankPower -1
+    expected.extend_from_slice(&3i32.to_le_bytes()); // numDocsWithField
+    expected.push(1); // bytesPerNorm
+    expected.extend_from_slice(&(data_header.len() as i64).to_le_bytes()); // normsOffset
+    expected.extend_from_slice(&(-1i32).to_le_bytes()); // end of metadata
+    assert_eq!(meta_body, expected.as_slice());
+
+    // And the values are visible through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.norms(0, "body"), Some(3));
+    assert_eq!(reader.norms(1, "body"), Some(2));
+    assert_eq!(reader.norms(2, "body"), Some(1));
+}
+
+/// The doc values files written by a real commit are Lucene's
+/// `Lucene90DocValuesFormat` layout byte-for-byte: the `Lucene90DocValues*`
+/// index headers, the per-field entries in Lucene's field-hash order, the packed
+/// ordinals, the LZ4 term dictionary and the sparse presence set in `.dvp`.
+#[test]
+fn doc_values_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    first.add(Field::numeric("price", 42));
+    first.add(Field::sorted("color", "red"));
+    first.add(Field::binary("blob", "xyz"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "beta"));
+    second.add(Field::numeric("price", -7));
+    second.add(Field::sorted("color", "blue"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let dvd = read_file(".dvd");
+    let dvm = read_file(".dvm");
+    let dvp = read_file(".dvp");
+
+    let dvd_header = read_index_header(&mut ByteArrayDataInput::new(dvd.clone())).unwrap();
+    let dvm_header = read_index_header(&mut ByteArrayDataInput::new(dvm.clone())).unwrap();
+    let dvp_header = read_index_header(&mut ByteArrayDataInput::new(dvp.clone())).unwrap();
+    // Codec names, exactly as `Lucene90DocValuesFormat` writes them.
+    assert_eq!(&dvd_header[5..26], b"Lucene90DocValuesData");
+    assert_eq!(&dvm_header[5..30], b"Lucene90DocValuesMetadata");
+    assert_eq!(&dvp_header[5..26], b"Lucene90DocValuesDISI");
+    // Version 3, big-endian, and one shared segment id.
+    assert_eq!(&dvd_header[26..30], &3i32.to_be_bytes());
+    assert_eq!(&dvm_header[30..34], &3i32.to_be_bytes());
+    assert_eq!(&dvp_header[26..30], &3i32.to_be_bytes());
+    assert_eq!(&dvd_header[30..46], &dvm_header[34..50]);
+    assert_eq!(&dvd_header[30..46], &dvp_header[30..46]);
+    // Every file ends with a checksummed footer.
+    for bytes in [&dvd, &dvm, &dvp] {
+        let mut input = ByteArrayDataInput::new(bytes.clone());
+        assert_eq!(read_footer(&mut input).unwrap().len() as u64, FOOTER_LENGTH);
+    }
+
+    // `.dvd` holds the packed ordinals, the prefix/LZ4 term dictionary and the
+    // values, in the order Lucene writes its fields: `color`, `price`, `blob`.
+    let dvd_body = &dvd[dvd_header.len()..dvd.len() - FOOTER_LENGTH as usize];
+    assert_eq!(
+        dvd_body,
+        &[
+            0x01, // color ordinals: doc 0 -> "red" (1), doc 1 -> "blue" (0)
+            0x04, b'b', b'l', b'u', b'e', // first term, verbatim
+            0x04, // uncompressed length of the "red" block
+            0x40, 0x20, b'r', b'e', b'd', // LZ4 literals: prefix 0, suffix "red"
+            0x01, // price values: (42 - -7) / 49 -> 1, (-7 - -7) / 49 -> 0
+            b'x', b'y', b'z', // blob value
+        ]
+    );
+
+    // `.dvp` holds one IndexedDISI for the sparse `blob` and `color` fields.
+    let dvp_body = &dvp[dvp_header.len()..dvp.len() - FOOTER_LENGTH as usize];
+    assert_eq!(dvp_body, &[0, 0, 0, 0, 0, 0, 0xFF, 0x7F, 0, 0, 0xFF, 0xFF]);
+
+    // `.dvm` is the metadata: the entries in Lucene's field-hash order, then the
+    // -1 end marker. The bytes below were captured from Lucene 10.6.0 indexing
+    // the same two documents.
+    let dvm_body = &dvm[dvm_header.len()..dvm.len() - FOOTER_LENGTH as usize];
+    let expected_dvm = "0200000002ffffffffffffffff0000000000000000ffffff\
+0200000000000000ffffffff01000000000000000001000000000000002f00000000000000\
+0100000000000000ffffffffffffffff021000000000000000000000000000000000000000\
+0000000000040000000400000030000000000000000b000000000000003b00000000000000\
+00000000000000000a0000000000000000000000000000000000000000000000003b000000\
+0000000000000000000000003b0000000000000000000000000000000100000000ffffffff\
+ffffffff0000000000000000ffffff0200000000000000ffffffff01f9ffffffffffffff31\
+000000000000003b000000000000000100000000000000ffffffffffffffff03000000013c\
+0000000000000003000000000000002f000000000000000c00000000000000000009010000\
+000300000003000000ffffffff";
+    let actual_dvm: String = dvm_body.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual_dvm, expected_dvm);
+
+    // And the values come back through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.numeric_doc_value(0, "price"), Some(42));
+    assert_eq!(reader.numeric_doc_value(1, "price"), Some(-7));
+    assert_eq!(reader.sorted_doc_value(0, "color"), Some("red"));
+    assert_eq!(reader.sorted_doc_value(1, "color"), Some("blue"));
+    assert_eq!(reader.binary_doc_value(0, "blob"), Some(&b"xyz"[..]));
+}
+
+/// The stored fields files written by a real commit are Lucene's
+/// `Lucene90StoredFieldsFormat` layout byte-for-byte: the
+/// `Lucene90StoredFieldsFastData` / `Lucene90FieldsIndexIdx` /
+/// `Lucene90FieldsIndexMeta` headers, the chunked documents compressed with LZ4
+/// against a preset dictionary, and the monotonic indexes in `.fdx`.
+#[test]
+fn stored_fields_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text("body", "alpha"));
+    first.add(Field::stored("title", "One"));
+    first.add(Field::stored("note", "first"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "beta"));
+    second.add(Field::stored("title", "Two"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let fdt = read_file(".fdt");
+    let fdx = read_file(".fdx");
+    let fdm = read_file(".fdm");
+
+    // The three headers name the codecs, carry version 1 (fields/metadata) or 0
+    // (index) and share one segment id.
+    let fdt_header = read_index_header(&mut ByteArrayDataInput::new(fdt.clone())).unwrap();
+    let fdx_header = read_index_header(&mut ByteArrayDataInput::new(fdx.clone())).unwrap();
+    let fdm_header = read_index_header(&mut ByteArrayDataInput::new(fdm.clone())).unwrap();
+    assert_eq!(&fdt_header[5..33], b"Lucene90StoredFieldsFastData");
+    assert_eq!(&fdx_header[5..27], b"Lucene90FieldsIndexIdx");
+    assert_eq!(&fdm_header[5..28], b"Lucene90FieldsIndexMeta");
+    assert_eq!(&fdt_header[33..37], &1i32.to_be_bytes());
+    assert_eq!(&fdx_header[27..31], &0i32.to_be_bytes());
+    assert_eq!(&fdm_header[28..32], &1i32.to_be_bytes());
+    assert_eq!(&fdt_header[37..53], &fdm_header[32..48]);
+    assert_eq!(&fdt_header[37..53], &fdx_header[31..47]);
+
+    // The bytes below were captured from Lucene 10.6.0 indexing the same two
+    // documents. Only the random segment id and (hence) the footer CRC differ,
+    // so every byte between the header and footer must match.
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    let oracle_fdt = decode(
+        "3fd76c171c4c7563656e65393053746f7265644669656c64734661737444617461000000016d8788\
+         64666eaa71d0a1443c57ce207600000a080201080c0500020103030303030303030200200803204f6e\
+         206510200566206972207374200803205477106fc02893e800000000000000003c9abe3a",
+    );
+    let oracle_fdx = decode(
+        "3fd76c17164c7563656e6539304669656c6473496e646578496478000000006d878864666eaa71d0a1\
+         443c57ce207600c02893e8000000000000000050ae5bd5",
+    );
+    let oracle_fdm = decode(
+        "3fd76c17174c7563656e6539304669656c6473496e6465784d657461000000016d878864666eaa71d0\
+         a1443c57ce207600808005020000000a00000002000000300000000000000000000000000000000000\
+         00400000000000000000003000000000000000360000000000000000003c4200000000000000000030\
+         000000000000006500000000000000010102c02893e80000000000000000a6a4d4df",
+    );
+    fn body(bytes: &[u8]) -> Vec<u8> {
+        let header = read_index_header(&mut ByteArrayDataInput::new(bytes.to_vec()))
+            .unwrap()
+            .len();
+        bytes[header..bytes.len() - FOOTER_LENGTH as usize].to_vec()
+    }
+    assert_eq!(body(&fdt), body(&oracle_fdt));
+    assert_eq!(body(&fdx), body(&oracle_fdx));
+    assert_eq!(body(&fdm), body(&oracle_fdm));
+
+    // And ruscene reads the bytes a real Lucene commit produced.
+    let fields = [(0, "body"), (1, "title"), (2, "note")];
+    let documents =
+        lucene90_stored_fields::read(&oracle_fdt, &oracle_fdx, &oracle_fdm, &fields).unwrap();
+    assert_eq!(
+        documents,
+        vec![
+            vec![
+                ("title".to_string(), "One".to_string()),
+                ("note".to_string(), "first".to_string()),
+            ],
+            vec![("title".to_string(), "Two".to_string())],
+        ]
+    );
+
+    // And the documents come back through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.stored_field(0, "title"), Some("One"));
+    assert_eq!(reader.stored_field(0, "note"), Some("first"));
+    assert_eq!(reader.stored_field(1, "title"), Some("Two"));
+    assert_eq!(reader.stored_field(1, "note"), None);
+}
+
+/// The term vectors files written by a real commit are Lucene's
+/// `Lucene90TermVectorsFormat` layout byte-for-byte: the
+/// `Lucene90TermVectorsData` / `Lucene90TermVectorsIndexIdx` /
+/// `Lucene90TermVectorsIndexMeta` headers, the chunked documents with their
+/// packed field and term metadata, and the monotonic chunk index.
+#[test]
+fn term_vectors_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut first = Document::new();
+    first.add(Field::text_with_vectors("body", "the quick fox fox"));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text_with_vectors("body", "the lazy dog"));
+    writer.add_document(second).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let tvd = read_file(".tvd");
+    let tvx = read_file(".tvx");
+    let tvm = read_file(".tvm");
+
+    // The three headers name the codecs, carry version 0 and share one id.
+    let tvd_header = read_index_header(&mut ByteArrayDataInput::new(tvd.clone())).unwrap();
+    let tvx_header = read_index_header(&mut ByteArrayDataInput::new(tvx.clone())).unwrap();
+    let tvm_header = read_index_header(&mut ByteArrayDataInput::new(tvm.clone())).unwrap();
+    assert_eq!(&tvd_header[5..28], b"Lucene90TermVectorsData");
+    assert_eq!(&tvx_header[5..32], b"Lucene90TermVectorsIndexIdx");
+    assert_eq!(&tvm_header[5..33], b"Lucene90TermVectorsIndexMeta");
+    assert_eq!(&tvd_header[28..32], &0i32.to_be_bytes());
+    assert_eq!(&tvx_header[32..36], &0i32.to_be_bytes());
+    assert_eq!(&tvm_header[33..37], &0i32.to_be_bytes());
+    assert_eq!(&tvd_header[32..48], &tvx_header[36..52]);
+    assert_eq!(&tvd_header[32..48], &tvm_header[37..53]);
+
+    // The bytes below were captured from Lucene 10.6.0 indexing the same two
+    // documents. Only the random segment id and (hence) the footer CRC differ,
+    // so every byte between the header and footer must match.
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    let oracle_tvd = decode(
+        "3fd76c17174c7563656e6539305465726d566563746f72734461746100000000f6ed483a153de5afa5\
+         2be49c6b4243d200000500010100010000010102010f01040375900380059490f006666f78717569636b\
+         746865646f676c617a79746865c02893e800000000000000007512dd76",
+    );
+    let oracle_tvx = decode(
+        "3fd76c171b4c7563656e6539305465726d566563746f7273496e64657849647800000000f6ed483a153d\
+         e5afa52be49c6b4243d200c02893e800000000000000000c73095b",
+    );
+    let oracle_tvm = decode(
+        "3fd76c171c4c7563656e6539305465726d566563746f7273496e6465784d65746100000000f6ed483a153d\
+         e5afa52be49c6b4243d200028020020000000a000000020000003500000000000000000000000000000000\
+         0000400000000000000000003500000000000000310000000000000000003c420000000000000000003500\
+         0000000000006000000000000000010102c02893e80000000000000000338bfe82",
+    );
+    fn body(bytes: &[u8]) -> Vec<u8> {
+        let header = read_index_header(&mut ByteArrayDataInput::new(bytes.to_vec())).unwrap();
+        bytes[header.len()..bytes.len() - FOOTER_LENGTH as usize].to_vec()
+    }
+    assert_eq!(body(&tvd), body(&oracle_tvd));
+    assert_eq!(body(&tvx), body(&oracle_tvx));
+    assert_eq!(body(&tvm), body(&oracle_tvm));
+
+    // And ruscene reads the bytes a real Lucene commit produced.
+    let vectors = lucene90_term_vectors::read(&oracle_tvd, &oracle_tvx, &oracle_tvm).unwrap();
+    let docs = &vectors[&0];
+    assert_eq!(docs.len(), 2);
+    let expected = |terms: &[(&str, i32, &[i32])]| {
+        terms
+            .iter()
+            .map(|(term, freq, positions)| ruscene::codecs::TermVectorTerm {
+                term: term.to_string(),
+                freq: *freq,
+                positions: positions.to_vec(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        docs[0].terms,
+        expected(&[("fox", 2, &[2, 3]), ("quick", 1, &[1]), ("the", 1, &[0])])
+    );
+    assert_eq!(
+        docs[1].terms,
+        expected(&[("dog", 1, &[2]), ("lazy", 1, &[1]), ("the", 1, &[0])])
+    );
+
+    // And the vectors come back through the reader unchanged.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let vector = reader.term_vector(0, "body").expect("term vector stored");
+    let fox = vector
+        .terms
+        .iter()
+        .find(|term| term.term == "fox")
+        .expect("fox term");
+    assert_eq!(fox.freq, 2);
+    assert_eq!(fox.positions, vec![2, 3]);
+    assert_eq!(reader.term_vector(1, "body").unwrap().len(), 3);
+}
+
+/// The field infos file written by a real commit is Lucene's
+/// `Lucene94FieldInfosFormat` layout byte-for-byte: the `Lucene94FieldInfos`
+/// header at version 2, one entry per field in field-number order carrying its
+/// flags, index options, doc values type, doc-values generation, codec
+/// attributes, and the structured points and vector descriptions.
+#[test]
+fn field_infos_file_is_byte_for_byte_lucene94() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    let mut document = Document::new();
+    document.add(Field::text("body", "the quick fox"));
+    document.add(Field::text_with_vectors("vec", "the lazy dog"));
+    document.add(Field::stored("title", "One"));
+    document.add(Field::string("tag", "alpha"));
+    document.add(Field::numeric("count", 7));
+    document.add(Field::sorted("sorted", "beta"));
+    document.add(Field::int_point("point", 42));
+    document.add(Field::vector(
+        "vector",
+        &[1.0, 2.0, 3.0],
+        VectorSimilarityFunction::Euclidean,
+    ));
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let name = directory
+        .list_all()
+        .unwrap()
+        .into_iter()
+        .find(|name| name.ends_with(".fnm"))
+        .expect("a .fnm file was written");
+    let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+    let mut fnm = vec![0u8; input.length() as usize];
+    input.read_bytes(&mut fnm).unwrap();
+
+    let header = read_index_header(&mut ByteArrayDataInput::new(fnm.clone())).unwrap();
+    assert_eq!(&header[5..23], b"Lucene94FieldInfos");
+    assert_eq!(&header[23..27], &2i32.to_be_bytes());
+
+    // Captured from Lucene 10.6.0 indexing the same eight documents. Only the
+    // random segment id and the footer CRC differ.
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    let oracle = decode(concat!(
+        "3fd76c17124c7563656e6539344669656c64496e666f7300000002eefd5d0aa109a024f6",
+        "c9d02e305e1630000804626f64790000030000ffffffffffffffff021d5065724669656c",
+        "64506f7374696e6773466f726d61742e666f726d6174094c7563656e653130341d506572",
+        "4669656c64506f7374696e6773466f726d61742e73756666697801300000010003766563",
+        "0101030000ffffffffffffffff021d5065724669656c64506f7374696e6773466f726d61",
+        "742e666f726d6174094c7563656e653130341d5065724669656c64506f7374696e677346",
+        "6f726d61742e737566666978013000000100057469746c650200000000ffffffffffffff",
+        "ff0000000100037461670302010000ffffffffffffffff021d5065724669656c64506f73",
+        "74696e6773466f726d61742e666f726d6174094c7563656e653130341d5065724669656c",
+        "64506f7374696e6773466f726d61742e73756666697801300000010005636f756e740400",
+        "000100ffffffffffffffff021e5065724669656c64446f6356616c756573466f726d6174",
+        "2e666f726d6174084c7563656e6539301e5065724669656c64446f6356616c756573466f",
+        "726d61742e73756666697801300000010006736f727465640500000300ffffffffffffff",
+        "ff021e5065724669656c64446f6356616c756573466f726d61742e666f726d6174084c75",
+        "63656e6539301e5065724669656c64446f6356616c756573466f726d61742e7375666669",
+        "7801300000010005706f696e740600000000ffffffffffffffff00010104000100067665",
+        "63746f720700000000ffffffffffffffff021f5065724669656c644b6e6e566563746f72",
+        "73466f726d61742e666f726d6174194c7563656e653939486e7377566563746f7273466f",
+        "726d61741f5065724669656c644b6e6e566563746f7273466f726d61742e737566666978",
+        "013000030100c02893e80000000000000000c65a8b7f",
+    ));
+    assert_eq!(fnm.len(), oracle.len());
+    assert_eq!(
+        &fnm[header.len()..fnm.len() - FOOTER_LENGTH as usize],
+        &oracle[header.len()..oracle.len() - FOOTER_LENGTH as usize]
+    );
+
+    // And ruscene reads the entry list a real Lucene commit produced.
+    let oracle_header = read_index_header(&mut ByteArrayDataInput::new(oracle.clone())).unwrap();
+    let body = oracle[oracle_header.len()..oracle.len() - FOOTER_LENGTH as usize].to_vec();
+    let infos = ruscene::index::FieldInfos::read(&mut ByteArrayDataInput::new(body)).unwrap();
+    assert_eq!(infos.size(), 8);
+    let point = infos.field_info("point").unwrap();
+    assert_eq!(point.points_dimensions(), 1);
+    assert_eq!(point.points_bytes_per_dimension(), 4);
+    let vector = infos.field_info("vector").unwrap();
+    assert_eq!(vector.vector_dimensions(), Some(3));
+    assert_eq!(vector.vector_encoding(), Some(VectorEncoding::Float32));
+    assert_eq!(
+        vector.vector_similarity(),
+        Some(VectorSimilarityFunction::Euclidean)
+    );
+    assert!(infos.field_info("tag").unwrap().omits_norms());
+    assert!(infos.field_info("vec").unwrap().has_term_vectors());
+    assert_eq!(
+        infos.field_info("count").unwrap().doc_values_type(),
+        DocValuesType::Numeric
+    );
+}
+
+#[test]
+fn points_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [10, 20, 30] {
+        let mut document = Document::new();
+        document.add(Field::int_point("num", value));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let kdd = read_file(".kdd");
+    let kdi = read_file(".kdi");
+    let kdm = read_file(".kdm");
+
+    let kdd_header = read_index_header(&mut ByteArrayDataInput::new(kdd.clone())).unwrap();
+    let kdi_header = read_index_header(&mut ByteArrayDataInput::new(kdi.clone())).unwrap();
+    let kdm_header = read_index_header(&mut ByteArrayDataInput::new(kdm.clone())).unwrap();
+    // Codec names, exactly as `Lucene90PointsFormat` writes them.
+    assert_eq!(&kdd_header[5..29], b"Lucene90PointsFormatData");
+    assert_eq!(&kdi_header[5..30], b"Lucene90PointsFormatIndex");
+    assert_eq!(&kdm_header[5..29], b"Lucene90PointsFormatMeta");
+    // Version 1, big-endian, and one shared segment id.
+    assert_eq!(&kdd_header[29..33], &1i32.to_be_bytes());
+    assert_eq!(&kdi_header[30..34], &1i32.to_be_bytes());
+    assert_eq!(&kdm_header[29..33], &1i32.to_be_bytes());
+    assert_eq!(&kdd_header[33..49], &kdi_header[34..50]);
+    assert_eq!(&kdd_header[33..49], &kdm_header[33..49]);
+
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    // Captured from Lucene 10.6.0 indexing the same three points. Only the
+    // random segment id and the footer CRCs differ.
+    let kdd_body = &kdd[kdd_header.len()..kdd.len() - FOOTER_LENGTH as usize];
+    let kdi_body = &kdi[kdi_header.len()..kdi.len() - FOOTER_LENGTH as usize];
+    let kdm_body = &kdm[kdm_header.len()..kdm.len() - FOOTER_LENGTH as usize];
+    assert_eq!(kdd_body, &decode("03fe0003800000000a0114011e01")[..]);
+    assert_eq!(kdi_body, &decode("32")[..]);
+    assert_eq!(
+        kdm_body,
+        &decode(concat!(
+            "000000003fd76c1703424b440000000a0101800404018000000a8000001e",
+            "03030132000000000000003300000000000000ffffffff4400000000000000",
+            "5000000000000000"
+        ))[..]
+    );
 }

@@ -919,7 +919,7 @@ impl ShapeDocValuesQuery {
         }
         if relation == QueryRelation::Contains {
             return Err(Error::illegal_argument(
-                "ShapeDocValuesQuery does not yet support CONTAINS queries",
+                "ShapeDocValuesQuery does not support CONTAINS queries",
             ));
         }
         Ok(ShapeDocValuesQuery {

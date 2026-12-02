@@ -48,6 +48,8 @@ pub struct Posting {
 pub struct FieldPostings {
     /// The field's number.
     pub field_number: i32,
+    /// Whether term frequencies are encoded for this field.
+    pub write_freqs: bool,
     /// Whether positions are encoded for this field.
     pub has_positions: bool,
     /// Whether per-position payloads are encoded for this field.
@@ -504,12 +506,14 @@ mod tests {
         vec![
             FieldPostings {
                 field_number: 0,
+                write_freqs: true,
                 has_positions: true,
                 has_payloads: false,
                 terms: body,
             },
             FieldPostings {
                 field_number: 1,
+                write_freqs: true,
                 has_positions: false,
                 has_payloads: false,
                 terms: tag,
@@ -618,6 +622,7 @@ mod tests {
         // Positions must line up with the frequency.
         let mut field = FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: true,
             has_payloads: false,
             terms: BTreeMap::new(),
@@ -636,6 +641,7 @@ mod tests {
         // Documents must be in ascending order.
         let mut field = FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: false,
             has_payloads: false,
             terms: BTreeMap::new(),
@@ -662,6 +668,7 @@ mod tests {
         // Payloads must line up with the positions.
         let mut field = FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: true,
             has_payloads: true,
             terms: BTreeMap::new(),
@@ -680,6 +687,7 @@ mod tests {
         // A field that does not store payloads rejects them.
         let mut field = FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: true,
             has_payloads: false,
             terms: BTreeMap::new(),
@@ -718,6 +726,7 @@ mod tests {
         );
         let fields = vec![FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: true,
             has_payloads: true,
             terms,

@@ -30,6 +30,17 @@ impl FixedBitSet {
         self.num_bits == 0
     }
 
+    /// The number of 64-bit words needed to hold `num_bits` bits, Lucene's
+    /// `FixedBitSet.bits2words`.
+    pub fn bits2words(num_bits: usize) -> usize {
+        num_bits.div_ceil(64)
+    }
+
+    /// The backing words, least-significant bit of bit `i` first.
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
     /// Returns whether bit `index` is set.
     ///
     /// # Panics

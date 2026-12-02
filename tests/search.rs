@@ -3506,3 +3506,321 @@ fn span_position_range_query_bounds_both_ends() {
         "the surviving span keeps its exact range"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial / boundary tests for the task-1.1 points-backed numeric sort.
+//
+// These are attack vectors only: signed extremes, guard boundaries, missing-key
+// collisions, multi-value under reverse, and descending non-wraparound. They
+// deliberately do NOT re-run the happy-path ordering tests above.
+// ---------------------------------------------------------------------------
+
+/// Vector 1: the signed integral extremes must survive the sign-bit-XOR packing
+/// in both widths. A decoder that read the packed bytes back as a signed integer
+/// (forgetting the XOR on decode) would invert the extremes, so this also pins
+/// that inverted interpretation as the *wrong* one.
+#[test]
+fn adversarial_numeric_sort_signed_extremes_round_trip() {
+    use ruscene::util::numeric::{int_to_sortable_bytes, long_to_sortable_bytes};
+
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Scrambled on purpose: doc 0 = {1,1}, doc 1 = {MAX,MAX}, doc 2 = {-1,-1},
+    // doc 3 = {MIN,MIN}, doc 4 = {0,0}.
+    let corpus = [
+        (1i32, 1i64),
+        (i32::MAX, i64::MAX),
+        (-1, -1),
+        (i32::MIN, i64::MIN),
+        (0, 0),
+    ];
+    for (age, stamp) in corpus {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::int_point("age", age));
+        document.add(Field::long_point("stamp", stamp));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let reader = searcher.reader();
+
+    // The *wrong* interpretation: `from_be_bytes` of the packed (already XORed)
+    // bytes as signed yields -1 for MAX and 0 for MIN — the exact inversion a
+    // missing decode-side XOR would produce.
+    assert_eq!(i32::from_be_bytes(int_to_sortable_bytes(i32::MAX)), -1);
+    assert_eq!(i32::from_be_bytes(int_to_sortable_bytes(i32::MIN)), 0);
+    assert_eq!(i64::from_be_bytes(long_to_sortable_bytes(i64::MAX)), -1);
+    assert_eq!(i64::from_be_bytes(long_to_sortable_bytes(i64::MIN)), 0);
+
+    // The real decoded values must be the true signed values at every extreme.
+    assert_eq!(reader.numeric_sort_value(0, "age"), Some(1));
+    assert_eq!(
+        reader.numeric_sort_value(1, "age"),
+        Some(i64::from(i32::MAX))
+    );
+    assert_eq!(reader.numeric_sort_value(2, "age"), Some(-1));
+    assert_eq!(
+        reader.numeric_sort_value(3, "age"),
+        Some(i64::from(i32::MIN))
+    );
+    assert_eq!(reader.numeric_sort_value(4, "age"), Some(0));
+
+    assert_eq!(reader.numeric_sort_value(0, "stamp"), Some(1));
+    assert_eq!(reader.numeric_sort_value(1, "stamp"), Some(i64::MAX));
+    assert_eq!(reader.numeric_sort_value(2, "stamp"), Some(-1));
+    assert_eq!(reader.numeric_sort_value(3, "stamp"), Some(i64::MIN));
+    assert_eq!(reader.numeric_sort_value(4, "stamp"), Some(0));
+
+    // Ascending: i32::MIN (3), -1 (2), 0 (4), 1 (0), i32::MAX (1).
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("age"))
+            .unwrap()
+            .doc_ids(),
+        vec![3, 2, 4, 0, 1]
+    );
+    // Descending is the exact reverse: i32::MAX first, i32::MIN last.
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("age").reversed())
+            .unwrap()
+            .doc_ids(),
+        vec![1, 0, 4, 2, 3]
+    );
+
+    // The same for the 8-byte width.
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("stamp"))
+            .unwrap()
+            .doc_ids(),
+        vec![3, 2, 4, 0, 1]
+    );
+    assert_eq!(
+        searcher
+            .search_sorted(
+                &MatchAllDocsQuery,
+                10,
+                &Sort::by_numeric("stamp").reversed()
+            )
+            .unwrap()
+            .doc_ids(),
+        vec![1, 0, 4, 2, 3]
+    );
+}
+
+/// Vector 2: the single-dimension / width guard. A multi-dimension points field
+/// must yield `None` (never a partially decoded value), and a points field whose
+/// byte width is neither 4 nor 8 must also yield `None` without panicking.
+#[test]
+fn adversarial_numeric_sort_guard_rejects_multidim_and_odd_width_points() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    // Docs 0-2: a two-dimension lat/lon points field. Latitudes DECREASE with
+    // doc id, so any partially-decoded value would reorder them to [1, 2, 0].
+    for latitude in [30.0f64, 10.0, 20.0] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::lat_lon_point("loc", latitude, 0.0).unwrap());
+        writer.add_document(document).unwrap();
+    }
+
+    // Docs 3-5: a one-dimension 16-byte address field (width != 4,8).
+    for address in ["10.0.0.3", "10.0.0.1", "10.0.0.2"] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::inet_address_point("addr", address.parse().unwrap()));
+        writer.add_document(document).unwrap();
+    }
+
+    // Docs 6-7: a one-dimension 3-byte binary field. A decoder that assumed a
+    // 4-byte width would panic slicing these bytes.
+    for bytes in [[0x00u8, 0x00, 0x00], [0xff, 0xff, 0xff]] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::binary_point("bin", &[&bytes[..]]).unwrap());
+        writer.add_document(document).unwrap();
+    }
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let reader = searcher.reader();
+
+    // The boundary is explicit: these are exactly the shapes the guard rejects.
+    let loc = reader.points_config("loc").unwrap();
+    assert_eq!((loc.num_dims, loc.bytes_per_dim), (2, 4));
+    let addr = reader.points_config("addr").unwrap();
+    assert_eq!((addr.num_dims, addr.bytes_per_dim), (1, 16));
+    let bin = reader.points_config("bin").unwrap();
+    assert_eq!((bin.num_dims, bin.bytes_per_dim), (1, 3));
+
+    // A multi-dimension field yields no sort value at all — not a partial one.
+    assert_eq!(reader.numeric_sort_value(0, "loc"), None);
+    assert_eq!(reader.numeric_sort_value(1, "loc"), None);
+    assert_eq!(reader.numeric_sort_values("loc"), vec![None::<i64>; 8]);
+
+    // Width 16 and width 3 both yield None (and must not panic).
+    assert_eq!(reader.numeric_sort_value(3, "addr"), None);
+    assert_eq!(reader.numeric_sort_value(6, "bin"), None);
+    assert_eq!(reader.numeric_sort_values("addr"), vec![None::<i64>; 8]);
+    assert_eq!(reader.numeric_sort_values("bin"), vec![None::<i64>; 8]);
+
+    // Every value is missing, so the comparator's 0-default keeps document
+    // order. A partially-decoded latitude would have given [1, 2, 0, ...].
+    let sorted = |field: &str| {
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric(field))
+            .unwrap()
+            .doc_ids()
+    };
+    assert_eq!(sorted("loc"), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(sorted("addr"), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(sorted("bin"), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+/// Vector 3: a real zero key must collide with missing keys (both default to
+/// 0), interleaving by ascending doc id. Missing documents must NOT be pushed to
+/// one end.
+#[test]
+fn adversarial_numeric_sort_missing_collides_with_real_zero() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc 0: 1, doc 1: missing, doc 2: 0, doc 3: -1, doc 4: missing.
+    for value in [Some(1i32), None, Some(0), Some(-1), None] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        if let Some(value) = value {
+            document.add(Field::int_point("n", value));
+        }
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let reader = searcher.reader();
+
+    // Missing documents carry no sort value; the real zero does.
+    assert_eq!(reader.numeric_sort_value(1, "n"), None);
+    assert_eq!(reader.numeric_sort_value(2, "n"), Some(0));
+    assert_eq!(reader.numeric_sort_value(4, "n"), None);
+
+    // Ascending: -1 (3), then the key-0 group by doc id (1, 2, 4), then 1 (0).
+    // The missing docs 1 and 4 sit on both sides of the real zero doc 2.
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("n"))
+            .unwrap()
+            .doc_ids(),
+        vec![3, 1, 2, 4, 0]
+    );
+
+    // Descending reverses the value order but keeps the doc-id tie-break
+    // ascending inside the key-0 group: the missing docs are still not last.
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("n").reversed())
+            .unwrap()
+            .doc_ids(),
+        vec![0, 1, 2, 4, 3]
+    );
+}
+
+/// Vector 4: a document with several packed points keys on its MINIMUM in both
+/// directions. Descending must not silently switch to the maximum.
+#[test]
+fn adversarial_numeric_sort_multi_value_min_holds_under_reverse() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+
+    // Doc 0 holds {100, -100} (the high value added first). Doc 1 holds {0}.
+    // Doc 2 holds {50, -100} so its minimum ties with doc 0's.
+    let mut first = Document::new();
+    first.add(Field::text("body", "item"));
+    first.add(Field::int_point("v", 100));
+    first.add(Field::int_point("v", -100));
+    writer.add_document(first).unwrap();
+
+    let mut second = Document::new();
+    second.add(Field::text("body", "item"));
+    second.add(Field::int_point("v", 0));
+    writer.add_document(second).unwrap();
+
+    let mut third = Document::new();
+    third.add(Field::text("body", "item"));
+    third.add(Field::int_point("v", 50));
+    third.add(Field::int_point("v", -100));
+    writer.add_document(third).unwrap();
+
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+    let reader = searcher.reader();
+
+    // Each document's key is its minimum, independent of insertion order.
+    assert_eq!(reader.numeric_sort_value(0, "v"), Some(-100));
+    assert_eq!(reader.numeric_sort_value(1, "v"), Some(0));
+    assert_eq!(reader.numeric_sort_value(2, "v"), Some(-100));
+
+    // Ascending: -100 (doc 0 then doc 2), then 0 (doc 1).
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("v"))
+            .unwrap()
+            .doc_ids(),
+        vec![0, 2, 1]
+    );
+
+    // Descending still keys on the MINIMUM: 0 (1) first, then -100 (0, 2).
+    // Keying on the maximum instead would give {100, 0, 50} -> [0, 2, 1].
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("v").reversed())
+            .unwrap()
+            .doc_ids(),
+        vec![1, 0, 2]
+    );
+}
+
+/// Vector 5: a descending sort over mixed-sign keys must not wrap or invert the
+/// extremes — i64::MAX leads and i64::MIN trails.
+#[test]
+fn adversarial_numeric_sort_descending_extremes_do_not_wrap() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    // Doc 0: i64::MAX, doc 1: i64::MIN, doc 2: -1, doc 3: 1, doc 4: 0.
+    for stamp in [i64::MAX, i64::MIN, -1, 1, 0] {
+        let mut document = Document::new();
+        document.add(Field::text("body", "item"));
+        document.add(Field::long_point("stamp", stamp));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory)).unwrap());
+
+    // Descending: MAX (0), 1 (3), 0 (4), -1 (2), MIN (1). No wrap, no inversion.
+    let descending = searcher
+        .search_sorted(
+            &MatchAllDocsQuery,
+            10,
+            &Sort::by_numeric("stamp").reversed(),
+        )
+        .unwrap()
+        .doc_ids();
+    assert_eq!(descending, vec![0, 3, 4, 2, 1]);
+    assert_eq!(descending[0], 0); // i64::MAX
+    assert_eq!(*descending.last().unwrap(), 1); // i64::MIN
+
+    // Ascending is the exact reverse of that order.
+    assert_eq!(
+        searcher
+            .search_sorted(&MatchAllDocsQuery, 10, &Sort::by_numeric("stamp"))
+            .unwrap()
+            .doc_ids(),
+        vec![1, 2, 4, 3, 0]
+    );
+}

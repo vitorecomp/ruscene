@@ -1,9 +1,11 @@
 //! Writing documents into a [`Directory`], Lucene's `IndexWriter`.
 //!
 //! On [`commit`](IndexWriter::commit) the buffered documents are flushed as a
-//! new segment: its field infos (`.fnm`), postings (`.pst`), norms (`.nrm`),
-//! stored fields (`.stf`) and segment info (`.si`) are written, and a fresh
-//! `segments_N` commit point lists every live segment. Deletions buffered with
+//! new segment: its field infos (`.fnm`), postings (`.pst`), norms
+//! (`.nvd`/`.nvm`), doc values (`.dvd`/`.dvm`/`.dvp`), stored fields
+//! (`.fdt`/`.fdx`/`.fdm`), term vectors (`.tvd`/`.tvx`/`.tvm`)
+//! and segment info (`.si`) are written, and a fresh `segments_N` commit point
+//! lists every live segment. Deletions buffered with
 //! [`delete_documents`](IndexWriter::delete_documents) are applied as a live
 //! docs (`.liv`) bitmap, and [`force_merge`](IndexWriter::force_merge) rewrites
 //! the whole index as a single segment.
@@ -11,15 +13,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, doc_values, live_docs, norms,
-    points, postings, stored_fields, term_vectors, vector_index, vector_values,
+    live_docs, lucene90_doc_values, lucene90_stored_fields, lucene90_term_vectors,
+    lucene103_blocktree, lucene104_postings, norms, points, vector_index, vector_values,
     write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::store::{ChecksumIndexOutput, DataOutput, Directory, IOContext, IndexOutput, Lock};
 use crate::util::constants::{ID_LENGTH, Version};
-use crate::util::string_helper::random_id;
+use crate::util::string_helper::{long_to_base36, random_id};
 
 use super::deletion_policy::{IndexDeletionPolicy, KeepOnlyLastCommitDeletionPolicy};
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
@@ -28,7 +30,7 @@ use super::merge::merge_segments;
 use super::merge_policy::MergePolicy;
 use super::segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION};
 use super::segment_infos::{SegmentInfos, read_latest};
-use super::{IndexReader, SegmentData, SegmentInfo, SegmentWriter};
+use super::{FieldInfo, IndexOptions, IndexReader, SegmentData, SegmentInfo, SegmentWriter};
 
 /// The conventional name of the exclusive lock an [`IndexWriter`] holds.
 pub const WRITE_LOCK_NAME: &str = "write.lock";
@@ -459,11 +461,12 @@ impl IndexWriter {
     fn rewrite_with_deletes(&self, old: &SegmentInfo, live: &[bool]) -> Result<SegmentInfo> {
         let mut segment = old.clone();
         segment.set_del_gen(old.del_gen() + 1);
+        segment.set_del_count(live.iter().filter(|live| !**live).count() as i32);
 
         let live_file = segment
             .live_docs_file()
             .expect("del gen was just incremented to a non-negative value");
-        self.write_live_docs(&live_file, old.id(), live)?;
+        self.write_live_docs(&live_file, old.id(), live, segment.del_gen())?;
 
         let mut files = old.files().clone();
         files.insert(live_file);
@@ -506,112 +509,63 @@ impl IndexWriter {
         )?;
         files.insert(field_infos_file);
 
-        let written = postings::write_all(&data.postings)?;
+        files.extend(write_postings_and_terms(&*self.directory, name, &id, data)?);
 
-        let postings_file = format!("{name}.pst");
-        write_index_file(
+        let norms_data_file = format!("{name}.nvd");
+        let norms_meta_file = format!("{name}.nvm");
+        write_norms(
             &*self.directory,
-            &postings_file,
-            POSTINGS_CODEC,
-            POSTINGS_VERSION,
+            &norms_data_file,
+            &norms_meta_file,
             &id,
-            |out| out.write_bytes(&written.pst),
+            data.max_doc as usize,
+            &data.norms,
         )?;
-        files.insert(postings_file);
-
-        let tim_file = format!("{name}.tim");
-        write_index_file(
-            &*self.directory,
-            &tim_file,
-            TERMS_CODEC,
-            TERMS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.terms.tim),
-        )?;
-        files.insert(tim_file);
-
-        let tmd_file = format!("{name}.tmd");
-        write_index_file(
-            &*self.directory,
-            &tmd_file,
-            TERMS_CODEC,
-            TERMS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.terms.tmd),
-        )?;
-        files.insert(tmd_file);
-
-        let tip_file = format!("{name}.tip");
-        write_index_file(
-            &*self.directory,
-            &tip_file,
-            TERMS_CODEC,
-            TERMS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.terms.tip),
-        )?;
-        files.insert(tip_file);
-
-        let norms_file = format!("{name}.nrm");
-        write_index_file(
-            &*self.directory,
-            &norms_file,
-            norms::NORMS_CODEC,
-            norms::NORMS_VERSION,
-            &id,
-            |out| norms::write(out, &data.norms),
-        )?;
-        files.insert(norms_file);
+        files.insert(norms_data_file);
+        files.insert(norms_meta_file);
 
         if !data.term_vectors.is_empty() {
-            let term_vectors_file = format!("{name}.tvd");
-            write_index_file(
-                &*self.directory,
-                &term_vectors_file,
-                term_vectors::TERM_VECTORS_CODEC,
-                term_vectors::TERM_VECTORS_VERSION,
-                &id,
-                |out| term_vectors::write(out, &data.term_vectors),
-            )?;
-            files.insert(term_vectors_file);
+            files.extend(write_term_vectors(&*self.directory, name, &id, data)?);
         }
 
         if !data.doc_values.is_empty() {
-            let doc_values_file = format!("{name}.dvd");
-            write_index_file(
-                &*self.directory,
-                &doc_values_file,
-                doc_values::DOC_VALUES_CODEC,
-                doc_values::DOC_VALUES_VERSION,
-                &id,
-                |out| doc_values::write(out, &data.doc_values),
-            )?;
-            files.insert(doc_values_file);
+            files.extend(write_doc_values(&*self.directory, name, &id, data)?);
         }
 
         if !data.points.is_empty() {
             let written = points::write_all(&data.points)?;
-            let dim_file = format!("{name}.dim");
+            let data_file = format!("{name}.kdd");
             write_index_file(
                 &*self.directory,
-                &dim_file,
-                points::POINTS_CODEC,
+                &data_file,
+                points::POINTS_DATA_CODEC,
                 points::POINTS_VERSION,
                 &id,
-                |out| out.write_bytes(&written.dim),
+                |out| out.write_bytes(&written.kdd),
             )?;
-            files.insert(dim_file);
+            files.insert(data_file);
 
-            let dii_file = format!("{name}.dii");
+            let index_file = format!("{name}.kdi");
             write_index_file(
                 &*self.directory,
-                &dii_file,
-                points::POINTS_CODEC,
+                &index_file,
+                points::POINTS_INDEX_CODEC,
                 points::POINTS_VERSION,
                 &id,
-                |out| out.write_bytes(&written.dii),
+                |out| out.write_bytes(&written.kdi),
             )?;
-            files.insert(dii_file);
+            files.insert(index_file);
+
+            let meta_file = format!("{name}.kdm");
+            write_index_file(
+                &*self.directory,
+                &meta_file,
+                points::POINTS_META_CODEC,
+                points::POINTS_VERSION,
+                &id,
+                |out| out.write_bytes(&written.kdm),
+            )?;
+            files.insert(meta_file);
         }
 
         if !data.vectors.is_empty() {
@@ -664,21 +618,29 @@ impl IndexWriter {
             files.insert(vex_file);
         }
 
-        let stored_file = format!("{name}.stf");
-        write_index_file(
-            &*self.directory,
-            &stored_file,
-            stored_fields::STORED_FIELDS_CODEC,
-            stored_fields::STORED_FIELDS_VERSION,
-            &id,
-            |out| stored_fields::write(out, &data.stored),
-        )?;
-        files.insert(stored_file);
+        files.extend(write_stored_fields(&*self.directory, name, &id, data)?);
 
         if let Some(live) = live {
             segment.set_del_gen(0);
+            segment.set_del_count(live.iter().filter(|live| !**live).count() as i32);
+        }
+
+        // A segment's files are packed into a compound one, but the live docs
+        // and the segment info are written afterwards and stay outside it: like
+        // Lucene, a compound file never contains `.liv` or `.si`.
+        if self.config.use_compound_file {
+            let written: Vec<String> = files.iter().cloned().collect();
+            let created = write_compound_file(&*self.directory, name, &id, "", &written)?;
+            for file in &written {
+                self.directory.delete_file(file)?;
+            }
+            files = created.into_iter().collect();
+            segment.set_use_compound_file(true);
+        }
+
+        if let Some(live) = live {
             let live_file = segment.live_docs_file().expect("del gen 0 has a file name");
-            self.write_live_docs(&live_file, &id, live)?;
+            self.write_live_docs(&live_file, &id, live, segment.del_gen())?;
             files.insert(live_file);
         }
 
@@ -694,28 +656,30 @@ impl IndexWriter {
             |out| segment.write(out),
         )?;
 
-        if self.config.use_compound_file {
-            let written: Vec<String> = segment.files().iter().cloned().collect();
-            let created = write_compound_file(&*self.directory, name, &id, "", &written)?;
-            for file in &written {
-                self.directory.delete_file(file)?;
-            }
-            segment.set_files(created.into_iter().collect());
-            segment.set_use_compound_file(true);
-        }
-
         Ok(segment)
     }
 
-    fn write_live_docs(&self, name: &str, id: &[u8; ID_LENGTH], live: &[bool]) -> Result<()> {
-        write_index_file(
-            &*self.directory,
-            name,
+    fn write_live_docs(
+        &self,
+        name: &str,
+        id: &[u8; ID_LENGTH],
+        live: &[bool],
+        del_gen: i64,
+    ) -> Result<()> {
+        // The generation goes into the index-header suffix in base 36, matching
+        // `IndexFileNames.fileNameFromGeneration` / `Lucene90LiveDocsFormat`.
+        let mut output =
+            ChecksumIndexOutput::new(self.directory.create_output(name, IOContext::DEFAULT)?);
+        write_index_header(
+            &mut output,
             live_docs::LIVE_DOCS_CODEC,
             live_docs::LIVE_DOCS_VERSION,
             id,
-            |out| live_docs::write(out, live),
-        )
+            &long_to_base36(del_gen),
+        )?;
+        live_docs::write(&mut output, live)?;
+        write_footer(&mut output)?;
+        output.close()
     }
 }
 
@@ -788,6 +752,193 @@ fn delete_index_files(directory: &dyn Directory) -> Result<()> {
     Ok(())
 }
 
+/// Writes a segment's Lucene104 postings (`.doc`/`.pos`/`.pay`/`.psm`) and its
+/// Lucene103 block-tree terms dictionary (`.tim`/`.tip`/`.tmd`), returning the
+/// names of the files created.
+///
+/// The postings writer produces the bodies and each term's body-relative
+/// pointers; the block-tree writer turns those (offset by the postings file
+/// header lengths) into the term dictionary, and every file is framed with its
+/// Lucene index header.
+fn write_postings_and_terms(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<BTreeSet<String>> {
+    let index_header_length = crate::codecs::codec_util::index_header_length;
+    let mut files = BTreeSet::new();
+
+    let doc_header = index_header_length(lucene104_postings::DOC_CODEC, "");
+    let pos_header = index_header_length(lucene104_postings::POS_CODEC, "");
+    let pay_header = index_header_length(lucene104_postings::PAY_CODEC, "");
+    let tim_header = index_header_length(lucene103_blocktree::TIM_CODEC, "");
+    let tip_header = index_header_length(lucene103_blocktree::TIP_CODEC, "");
+    let tmd_header = index_header_length(lucene103_blocktree::TMD_CODEC, "");
+
+    let has_positions = data.postings.iter().any(|field| field.has_positions);
+    let has_payloads = data.postings.iter().any(|field| field.has_payloads);
+
+    let written = lucene104_postings::write_all(
+        &data.postings,
+        [doc_header, pos_header, pay_header],
+        &data.norms,
+    )?;
+
+    let mut field_terms = Vec::with_capacity(data.postings.len());
+    for field in &data.postings {
+        let Some(field_written) = written.terms.get(&field.field_number) else {
+            continue;
+        };
+        if field_written.is_empty() {
+            continue;
+        }
+        let info = data.field_infos.field_info_by_number(field.field_number);
+        let index_options = info.map_or(IndexOptions::Docs, FieldInfo::index_options);
+        let has_field_payloads = info.is_some_and(FieldInfo::has_payloads);
+        let terms = field_written
+            .iter()
+            .map(|(term, metadata)| lucene103_blocktree::Term {
+                bytes: term.as_bytes().to_vec(),
+                state: lucene103_blocktree::TermState {
+                    doc_start_fp: doc_header + metadata.doc_start_fp,
+                    pos_start_fp: pos_header + metadata.pos_start_fp,
+                    pay_start_fp: pay_header + metadata.pay_start_fp,
+                    doc_freq: metadata.doc_freq,
+                    total_term_freq: metadata.total_term_freq,
+                    singleton_doc_id: metadata.singleton_doc_id,
+                    last_pos_block_offset: metadata.last_pos_block_offset,
+                },
+            })
+            .collect();
+        field_terms.push(lucene103_blocktree::FieldTerms {
+            field_number: field.field_number,
+            index_options,
+            has_payloads: has_field_payloads,
+            terms,
+            doc_count: docs_seen(field),
+            min_term: field_written.keys().next().unwrap().as_bytes().to_vec(),
+            max_term: field_written
+                .keys()
+                .next_back()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        });
+    }
+    let terms =
+        lucene103_blocktree::write_terms(&field_terms, [tim_header, tip_header, tmd_header])?;
+
+    let doc_file = format!("{name}.doc");
+    write_index_file(
+        directory,
+        &doc_file,
+        lucene104_postings::DOC_CODEC,
+        lucene104_postings::POSTINGS_VERSION,
+        id,
+        |out| out.write_bytes(&written.doc),
+    )?;
+    files.insert(doc_file);
+
+    if has_positions {
+        let pos_file = format!("{name}.pos");
+        write_index_file(
+            directory,
+            &pos_file,
+            lucene104_postings::POS_CODEC,
+            lucene104_postings::POSTINGS_VERSION,
+            id,
+            |out| out.write_bytes(&written.pos),
+        )?;
+        files.insert(pos_file);
+    }
+    if has_payloads {
+        let pay_file = format!("{name}.pay");
+        write_index_file(
+            directory,
+            &pay_file,
+            lucene104_postings::PAY_CODEC,
+            lucene104_postings::POSTINGS_VERSION,
+            id,
+            |out| out.write_bytes(&written.pay),
+        )?;
+        files.insert(pay_file);
+    }
+
+    let meta_file = format!("{name}.psm");
+    write_index_file(
+        directory,
+        &meta_file,
+        lucene104_postings::META_CODEC,
+        lucene104_postings::POSTINGS_VERSION,
+        id,
+        |out| out.write_bytes(&written.meta),
+    )?;
+    files.insert(meta_file);
+
+    let tim_file = format!("{name}.tim");
+    write_index_file(
+        directory,
+        &tim_file,
+        lucene103_blocktree::TIM_CODEC,
+        lucene103_blocktree::TERMS_VERSION,
+        id,
+        |out| out.write_bytes(&terms.tim),
+    )?;
+    files.insert(tim_file);
+
+    let tip_file = format!("{name}.tip");
+    write_index_file(
+        directory,
+        &tip_file,
+        lucene103_blocktree::TIP_CODEC,
+        lucene103_blocktree::TERMS_VERSION,
+        id,
+        |out| out.write_bytes(&terms.tip),
+    )?;
+    files.insert(tip_file);
+
+    // The `.tmd` carries the postings terms header and the block-size vint
+    // between its own header and the block-tree field metadata.
+    let tmd_file = format!("{name}.tmd");
+    {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(&tmd_file, IOContext::DEFAULT)?);
+        write_index_header(
+            &mut output,
+            lucene103_blocktree::TMD_CODEC,
+            lucene103_blocktree::TERMS_VERSION,
+            id,
+            "",
+        )?;
+        write_index_header(
+            &mut output,
+            lucene104_postings::TERMS_CODEC,
+            lucene104_postings::POSTINGS_VERSION,
+            id,
+            "",
+        )?;
+        output.write_vint(lucene104_postings::POSTINGS_BLOCK_SIZE as i32)?;
+        output.write_bytes(&terms.tmd)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    files.insert(tmd_file);
+
+    Ok(files)
+}
+
+/// The number of documents that contain at least one term of `field`.
+fn docs_seen(field: &crate::codecs::FieldPostings) -> i32 {
+    let mut docs = BTreeSet::new();
+    for postings in field.terms.values() {
+        for posting in postings {
+            docs.insert(posting.doc);
+        }
+    }
+    docs.len() as i32
+}
+
 fn write_index_file(
     directory: &dyn Directory,
     name: &str,
@@ -801,4 +952,155 @@ fn write_index_file(
     body(&mut output)?;
     write_footer(&mut output)?;
     output.close()
+}
+
+/// Writes a segment's norms as Lucene's `.nvd` (data) / `.nvm` (metadata) pair.
+///
+/// The metadata entries hold absolute `.nvd` file pointers, so both files are
+/// opened and written together, exactly as `Lucene90NormsConsumer` does.
+fn write_norms(
+    directory: &dyn Directory,
+    data_name: &str,
+    meta_name: &str,
+    id: &[u8; ID_LENGTH],
+    max_doc: usize,
+    norms: &BTreeMap<i32, Vec<u8>>,
+) -> Result<()> {
+    let mut data =
+        ChecksumIndexOutput::new(directory.create_output(data_name, IOContext::DEFAULT)?);
+    write_index_header(
+        &mut data,
+        norms::NORMS_DATA_CODEC,
+        norms::NORMS_VERSION,
+        id,
+        "",
+    )?;
+
+    let mut meta =
+        ChecksumIndexOutput::new(directory.create_output(meta_name, IOContext::DEFAULT)?);
+    write_index_header(
+        &mut meta,
+        norms::NORMS_METADATA_CODEC,
+        norms::NORMS_VERSION,
+        id,
+        "",
+    )?;
+
+    norms::write(&mut data, &mut meta, max_doc, norms)?;
+    write_footer(&mut meta)?;
+    write_footer(&mut data)?;
+    meta.close()?;
+    data.close()
+}
+
+/// Writes a segment's doc values as Lucene's `.dvd` / `.dvm` / `.dvp` trio.
+///
+/// The metadata entries hold absolute `.dvd` / `.dvp` file pointers, so all
+/// three files are built together, exactly as `Lucene90DocValuesConsumer` does.
+/// Returns the names of the files that were written.
+fn write_doc_values(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<Vec<String>> {
+    let dvd_file = format!("{name}.dvd");
+    let dvm_file = format!("{name}.dvm");
+    let dvp_file = format!("{name}.dvp");
+
+    // Lucene writes the entries in its per-field hash order, not by field
+    // number, so the `.dvm` bytes match only if the order does too.
+    let fields: Vec<(i32, &str)> = data
+        .field_infos
+        .as_slice()
+        .iter()
+        .map(|info| (info.number(), info.name()))
+        .collect();
+    let order: Vec<i32> = lucene90_doc_values::lucene_field_order(&fields)
+        .into_iter()
+        .filter(|number| data.doc_values.contains_key(number))
+        .collect();
+    let files =
+        lucene90_doc_values::write_all(id, data.max_doc as usize, &data.doc_values, &order)?;
+    // Each header is already part of the buffer, so append the footer and close.
+    for (file_name, bytes) in [
+        (&dvd_file, &files.dvd),
+        (&dvm_file, &files.dvm),
+        (&dvp_file, &files.dvp),
+    ] {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(file_name, IOContext::DEFAULT)?);
+        output.write_bytes(bytes)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    Ok(vec![dvd_file, dvm_file, dvp_file])
+}
+
+/// Writes a segment's stored fields as Lucene's `.fdt` / `.fdx` / `.fdm` trio.
+///
+/// The `.fdt` / `.fdx` pointers are absolute file pointers, so all three files
+/// are built together, exactly as `Lucene90CompressingStoredFieldsWriter` does.
+/// Returns the names of the files that were written.
+fn write_stored_fields(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<Vec<String>> {
+    let fdt_file = format!("{name}.fdt");
+    let fdx_file = format!("{name}.fdx");
+    let fdm_file = format!("{name}.fdm");
+
+    let fields: Vec<(i32, &str)> = data
+        .field_infos
+        .as_slice()
+        .iter()
+        .map(|info| (info.number(), info.name()))
+        .collect();
+    let files = lucene90_stored_fields::write_all(id, &data.stored, &fields)?;
+    // Each header is already part of the buffer, so append the footer and close.
+    for (file_name, bytes) in [
+        (&fdt_file, &files.fdt),
+        (&fdx_file, &files.fdx),
+        (&fdm_file, &files.fdm),
+    ] {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(file_name, IOContext::DEFAULT)?);
+        output.write_bytes(bytes)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    Ok(vec![fdt_file, fdx_file, fdm_file])
+}
+
+/// Writes a segment's term vectors as Lucene's `.tvd` / `.tvx` / `.tvm` trio.
+///
+/// The `.tvd` / `.tvx` pointers are absolute file pointers, so all three files
+/// are built together, exactly as `Lucene90CompressingTermVectorsWriter` does.
+/// Returns the names of the files that were written.
+fn write_term_vectors(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<Vec<String>> {
+    let tvd_file = format!("{name}.tvd");
+    let tvx_file = format!("{name}.tvx");
+    let tvm_file = format!("{name}.tvm");
+
+    let files = lucene90_term_vectors::write_all(id, &data.term_vectors)?;
+    // Each header is already part of the buffer, so append the footer and close.
+    for (file_name, bytes) in [
+        (&tvd_file, &files.tvd),
+        (&tvx_file, &files.tvx),
+        (&tvm_file, &files.tvm),
+    ] {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(file_name, IOContext::DEFAULT)?);
+        output.write_bytes(bytes)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    Ok(vec![tvd_file, tvx_file, tvm_file])
 }

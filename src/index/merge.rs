@@ -60,6 +60,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
         };
 
         if info.is_indexed() {
+            let write_freqs = info.index_options().subsumes(IndexOptions::DocsAndFreqs);
             let has_positions = info
                 .index_options()
                 .subsumes(IndexOptions::DocsAndFreqsAndPositions);
@@ -80,6 +81,7 @@ pub fn merge_segments(reader: &IndexReader) -> Result<SegmentData> {
             }
             postings.push(FieldPostings {
                 field_number: number,
+                write_freqs,
                 has_positions,
                 has_payloads: info.has_payloads(),
                 terms,

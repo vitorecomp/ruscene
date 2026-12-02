@@ -1,32 +1,51 @@
 //! Opening and reading an index, Lucene's `IndexReader`.
 //!
 //! The reader opens the latest `segments_N` commit, loads every segment's field
-//! infos, stored fields, norms and postings term dictionary, and exposes
-//! document- and term-level lookups over a global document id space.
+//! infos, stored fields, norms, doc values and postings term dictionary, and
+//! exposes document- and term-level lookups over a global document id space.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    CompoundDirectory, DOC_VALUES_CODEC, DOC_VALUES_VERSION, DocValuesColumn, FOOTER_LENGTH,
-    POINTS_CODEC, POINTS_VERSION, POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, Posting,
-    PostingsEnum, PostingsReader, TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader,
-    VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION,
-    VectorIndexReader, VectorValuesReader, check_footer, check_index_header,
-    compound_entries_file_name, doc_values, live_docs, norms, stored_fields, term_vectors,
+    BLOCK_TREE_VERSION, BlockTreeFieldOptions, BlockTreeTermsReader, CompoundDirectory, DOC_CODEC,
+    DocValuesColumn, FOOTER_LENGTH, FieldPostingsOptions, Lucene104PostingsEnum,
+    Lucene104PostingsReader, PAY_CODEC, POINTS_META_CODEC, POINTS_VERSION, POS_CODEC, PointsReader,
+    Posting, TIM_CODEC, TIP_CODEC, TMD_CODEC, TermVector, VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION,
+    VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader, VectorValuesReader,
+    check_footer, check_index_header, compound_entries_file_name, live_docs, lucene90_doc_values,
+    lucene90_stored_fields, lucene90_term_vectors, lucene104_postings, norms, retrieve_checksum,
 };
 use crate::error::{Error, Result};
-use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
+use crate::store::{
+    ByteArrayDataInput, ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput,
+};
 use crate::util::bkd::{BKDConfig, IntersectVisitor};
 use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
+use crate::util::string_helper::long_to_base36;
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
 use super::{FieldInfo, FieldInfos, Relation, SegmentInfo, SegmentInfos, VectorEncoding};
 
-/// Reads a terms file's payload bytes, verifying its header and CRC footer.
-fn read_terms_payload(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
-    read_framed_payload(directory, name, id, TERMS_CODEC, TERMS_VERSION)
+/// Reads a block-tree `.tmd` payload and skips the postings terms header and
+/// the block-size vint that Lucene writes right after the `.tmd` header.
+///
+/// The returned bytes start at the block-tree field count, which is what
+/// [`BlockTreeTermsReader::open`] expects.
+fn read_block_tree_meta(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
+    let payload = read_framed_payload(directory, name, id, TMD_CODEC, BLOCK_TREE_VERSION)?;
+    let mut input = ByteArrayDataInput::from_slice(&payload);
+    check_index_header(
+        &mut input,
+        lucene104_postings::TERMS_CODEC,
+        lucene104_postings::POSTINGS_VERSION,
+        lucene104_postings::POSTINGS_VERSION,
+        id,
+        "",
+    )?;
+    let _block_size = input.read_vint()?;
+    Ok(payload[input.position()..].to_vec())
 }
 
 /// Reads a codec file's payload bytes, verifying its header and CRC footer.
@@ -48,6 +67,94 @@ fn read_framed_payload(
     input.read_bytes(&mut payload)?;
     check_footer(&mut input)?;
     Ok(payload)
+}
+
+/// Reads a whole file, header and footer included.
+///
+/// Points metadata records absolute file pointers, so the `.kdd` and `.kdi`
+/// files must be kept whole for those pointers to resolve.
+fn read_whole_file(directory: &dyn Directory, name: &str) -> Result<Vec<u8>> {
+    let mut input = directory.open_input(name, IOContext::DEFAULT)?;
+    let length = input.length();
+    let mut bytes = vec![0u8; length as usize];
+    input.read_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads a doc values data file whole, verifying its header and CRC footer.
+///
+/// Unlike [`read_framed_payload`], the returned buffer keeps the index header
+/// because the `.dvm` entries hold absolute file pointers into `.dvd` / `.dvp`.
+fn read_doc_values_payload(
+    directory: &dyn Directory,
+    name: &str,
+    codec: &str,
+    id: &[u8],
+) -> Result<Vec<u8>> {
+    let mut input = directory.open_input(name, IOContext::DEFAULT)?;
+    check_index_header(
+        &mut *input,
+        codec,
+        lucene90_doc_values::DOC_VALUES_VERSION,
+        lucene90_doc_values::DOC_VALUES_VERSION,
+        id,
+        "",
+    )?;
+    retrieve_checksum(&mut *input)?;
+    let length = input.length() as usize;
+    input.seek(0)?;
+    let mut bytes = vec![0u8; length];
+    input.read_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads a codec file whole, verifying its index header and CRC footer.
+///
+/// Unlike [`read_framed_payload`], the header bytes are kept, because a stored
+/// fields chunk pointer is absolute from the start of its file.
+fn read_verified_file(
+    directory: &dyn Directory,
+    name: &str,
+    codec: &str,
+    version: i32,
+    id: &[u8],
+) -> Result<Vec<u8>> {
+    // First pass: check the header and the checksum over header plus body.
+    let mut checksum = ChecksumIndexInput::new(directory.open_input(name, IOContext::DEFAULT)?);
+    check_index_header(&mut checksum, codec, version, version, id, "")?;
+    let length = checksum.length() as usize;
+    let header = checksum.file_pointer() as usize;
+    let remaining = length
+        .checked_sub(FOOTER_LENGTH as usize)
+        .and_then(|body| body.checked_sub(header))
+        .ok_or_else(|| Error::corrupt(format!("{name} is shorter than its footer")))?;
+    let mut scratch = vec![0u8; remaining];
+    checksum.read_bytes(&mut scratch)?;
+    check_footer(&mut checksum)?;
+
+    // Second pass: return every byte, header included.
+    let mut input = directory.open_input(name, IOContext::DEFAULT)?;
+    let mut bytes = vec![0u8; length];
+    input.read_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads a codec file whole like [`read_verified_file`], or returns an empty
+/// buffer when the file does not exist.
+///
+/// Lucene only creates `.pos`/`.pay` when the segment has positions/payloads,
+/// so their absence is expected.
+fn read_optional_verified_file(
+    directory: &dyn Directory,
+    name: &str,
+    codec: &str,
+    version: i32,
+    id: &[u8],
+) -> Result<Vec<u8>> {
+    if !directory.file_exists(name) {
+        return Ok(Vec::new());
+    }
+    read_verified_file(directory, name, codec, version, id)
 }
 
 /// Adapts one segment's tree walk to the reader's global document space.
@@ -83,8 +190,8 @@ impl<V: IntersectVisitor> IntersectVisitor for SegmentIntersectVisitor<'_, V> {
 struct SegmentReader {
     info: SegmentInfo,
     field_infos: FieldInfos,
-    postings: PostingsReader,
-    terms: TermsDictReader,
+    postings: Lucene104PostingsReader,
+    terms: BlockTreeTermsReader,
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermVector>>,
@@ -119,59 +226,142 @@ impl SegmentReader {
         };
 
         let stored = {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.stf"), IOContext::DEFAULT)?,
-            );
-            check_index_header(
-                &mut input,
-                stored_fields::STORED_FIELDS_CODEC,
-                stored_fields::STORED_FIELDS_VERSION,
-                stored_fields::STORED_FIELDS_VERSION,
+            let fields: Vec<(i32, &str)> = field_infos
+                .as_slice()
+                .iter()
+                .map(|info| (info.number(), info.name()))
+                .collect();
+            let fdt = read_verified_file(
+                directory,
+                &format!("{name}.fdt"),
+                lucene90_stored_fields::STORED_FIELDS_FORMAT_NAME,
+                lucene90_stored_fields::STORED_FIELDS_VERSION,
                 id,
-                "",
             )?;
-            let documents = stored_fields::read(&mut input)?;
-            check_footer(&mut input)?;
-            documents
+            let fdx = read_verified_file(
+                directory,
+                &format!("{name}.fdx"),
+                lucene90_stored_fields::STORED_FIELDS_INDEX_CODEC,
+                lucene90_stored_fields::STORED_FIELDS_INDEX_VERSION,
+                id,
+            )?;
+            let fdm = read_verified_file(
+                directory,
+                &format!("{name}.fdm"),
+                lucene90_stored_fields::STORED_FIELDS_META_CODEC,
+                lucene90_stored_fields::STORED_FIELDS_VERSION,
+                id,
+            )?;
+            lucene90_stored_fields::read(&fdt, &fdx, &fdm, &fields)?
         };
 
         let norms = {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.nrm"), IOContext::DEFAULT)?,
+            let mut meta = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.nvm"), IOContext::DEFAULT)?,
             );
             check_index_header(
-                &mut input,
-                norms::NORMS_CODEC,
+                &mut meta,
+                norms::NORMS_METADATA_CODEC,
                 norms::NORMS_VERSION,
                 norms::NORMS_VERSION,
                 id,
                 "",
             )?;
-            let values = norms::read(&mut input)?;
-            check_footer(&mut input)?;
+
+            // The metadata addresses are absolute pointers into the `.nvd`, so
+            // the whole data file is read into memory and indexed by offset.
+            let mut data_input =
+                directory.open_input(&format!("{name}.nvd"), IOContext::DEFAULT)?;
+            check_index_header(
+                &mut *data_input,
+                norms::NORMS_DATA_CODEC,
+                norms::NORMS_VERSION,
+                norms::NORMS_VERSION,
+                id,
+                "",
+            )?;
+            retrieve_checksum(&mut *data_input)?;
+            let mut data = vec![0u8; data_input.length() as usize];
+            data_input.seek(0)?;
+            data_input.read_bytes(&mut data)?;
+
+            let values = norms::read(&data, &mut meta, info.max_doc() as usize)?;
+            check_footer(&mut meta)?;
             values
         };
 
         let postings = {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.pst"), IOContext::DEFAULT)?,
-            );
-            check_index_header(
-                &mut input,
-                POSTINGS_CODEC,
-                POSTINGS_VERSION,
-                POSTINGS_VERSION,
+            let doc = read_verified_file(
+                directory,
+                &format!("{name}.doc"),
+                DOC_CODEC,
+                lucene104_postings::POSTINGS_VERSION,
                 id,
-                "",
             )?;
-            PostingsReader::open(Box::new(input))?
+            let pos = read_optional_verified_file(
+                directory,
+                &format!("{name}.pos"),
+                POS_CODEC,
+                lucene104_postings::POSTINGS_VERSION,
+                id,
+            )?;
+            let pay = read_optional_verified_file(
+                directory,
+                &format!("{name}.pay"),
+                PAY_CODEC,
+                lucene104_postings::POSTINGS_VERSION,
+                id,
+            )?;
+            let fields = field_infos
+                .as_slice()
+                .iter()
+                .filter(|info| info.is_indexed())
+                .map(|info| {
+                    (
+                        info.number(),
+                        FieldPostingsOptions {
+                            index_options: info.index_options(),
+                            has_payloads: info.has_payloads(),
+                        },
+                    )
+                })
+                .collect();
+            Lucene104PostingsReader::new(doc, pos, pay, fields)
         };
 
         let terms = {
-            let tim = read_terms_payload(directory, &format!("{name}.tim"), id)?;
-            let tmd = read_terms_payload(directory, &format!("{name}.tmd"), id)?;
-            let tip = read_terms_payload(directory, &format!("{name}.tip"), id)?;
-            TermsDictReader::open(tim, &tmd, &tip)?
+            let tim = read_framed_payload(
+                directory,
+                &format!("{name}.tim"),
+                id,
+                TIM_CODEC,
+                BLOCK_TREE_VERSION,
+            )?;
+            let tip = read_framed_payload(
+                directory,
+                &format!("{name}.tip"),
+                id,
+                TIP_CODEC,
+                BLOCK_TREE_VERSION,
+            )?;
+            let tmd = read_block_tree_meta(directory, &format!("{name}.tmd"), id)?;
+            let options = field_infos
+                .as_slice()
+                .iter()
+                .filter(|info| info.is_indexed())
+                .map(|info| {
+                    (
+                        info.number(),
+                        BlockTreeFieldOptions {
+                            index_options: info.index_options(),
+                            has_payloads: info.has_payloads(),
+                        },
+                    )
+                })
+                .collect();
+            let tim_header = crate::codecs::codec_util::index_header_length(TIM_CODEC, "");
+            let tip_header = crate::codecs::codec_util::index_header_length(TIP_CODEC, "");
+            BlockTreeTermsReader::open(tim, tim_header, tip, tip_header, &tmd, options)?
         };
 
         let term_vectors = if field_infos
@@ -179,20 +369,30 @@ impl SegmentReader {
             .iter()
             .any(FieldInfo::has_term_vectors)
         {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.tvd"), IOContext::DEFAULT)?,
-            );
-            check_index_header(
-                &mut input,
-                term_vectors::TERM_VECTORS_CODEC,
-                term_vectors::TERM_VECTORS_VERSION,
-                term_vectors::TERM_VECTORS_VERSION,
+            // The `.tvd` chunk pointers and `.tvx` offsets are absolute file
+            // pointers, so all three files are read whole (headers included).
+            let tvd = read_verified_file(
+                directory,
+                &format!("{name}.tvd"),
+                lucene90_term_vectors::TERM_VECTORS_FORMAT_NAME,
+                lucene90_term_vectors::TERM_VECTORS_VERSION,
                 id,
-                "",
             )?;
-            let vectors = term_vectors::read(&mut input)?;
-            check_footer(&mut input)?;
-            vectors
+            let tvx = read_verified_file(
+                directory,
+                &format!("{name}.tvx"),
+                lucene90_term_vectors::TERM_VECTORS_INDEX_CODEC,
+                lucene90_term_vectors::TERM_VECTORS_INDEX_VERSION,
+                id,
+            )?;
+            let tvm = read_verified_file(
+                directory,
+                &format!("{name}.tvm"),
+                lucene90_term_vectors::TERM_VECTORS_META_CODEC,
+                lucene90_term_vectors::TERM_VECTORS_VERSION,
+                id,
+            )?;
+            lucene90_term_vectors::read(&tvd, &tvx, &tvm)?
         } else {
             BTreeMap::new()
         };
@@ -202,40 +402,50 @@ impl SegmentReader {
             .iter()
             .any(|info| info.doc_values_type() != crate::index::DocValuesType::None)
         {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.dvd"), IOContext::DEFAULT)?,
+            // The doc values metadata holds absolute `.dvd` / `.dvp` pointers, so
+            // both data files are read whole and indexed by offset.
+            let mut meta = ChecksumIndexInput::new(
+                directory.open_input(&format!("{name}.dvm"), IOContext::DEFAULT)?,
             );
             check_index_header(
-                &mut input,
-                DOC_VALUES_CODEC,
-                DOC_VALUES_VERSION,
-                DOC_VALUES_VERSION,
+                &mut meta,
+                lucene90_doc_values::DOC_VALUES_METADATA_CODEC,
+                lucene90_doc_values::DOC_VALUES_VERSION,
+                lucene90_doc_values::DOC_VALUES_VERSION,
                 id,
                 "",
             )?;
-            let columns = doc_values::read(&mut input)?;
-            check_footer(&mut input)?;
+            let data = read_doc_values_payload(
+                directory,
+                &format!("{name}.dvd"),
+                lucene90_doc_values::DOC_VALUES_DATA_CODEC,
+                id,
+            )?;
+            let disi = read_doc_values_payload(
+                directory,
+                &format!("{name}.dvp"),
+                lucene90_doc_values::DOC_VALUES_DISI_CODEC,
+                id,
+            )?;
+            let columns =
+                lucene90_doc_values::read(&data, &disi, &mut meta, info.max_doc() as usize)?;
+            check_footer(&mut meta)?;
             columns
         } else {
             BTreeMap::new()
         };
 
-        let points = if directory.file_exists(&format!("{name}.dii")) {
-            let dii = read_framed_payload(
+        let points = if directory.file_exists(&format!("{name}.kdm")) {
+            let kdm = read_framed_payload(
                 directory,
-                &format!("{name}.dii"),
+                &format!("{name}.kdm"),
                 id,
-                POINTS_CODEC,
+                POINTS_META_CODEC,
                 POINTS_VERSION,
             )?;
-            let dim = read_framed_payload(
-                directory,
-                &format!("{name}.dim"),
-                id,
-                POINTS_CODEC,
-                POINTS_VERSION,
-            )?;
-            Some(PointsReader::open(&dii, &dim)?)
+            let kdi = read_whole_file(directory, &format!("{name}.kdi"))?;
+            let kdd = read_whole_file(directory, &format!("{name}.kdd"))?;
+            Some(PointsReader::open(&kdi, &kdd, &kdm)?)
         } else {
             None
         };
@@ -283,9 +493,9 @@ impl SegmentReader {
                     live_docs::LIVE_DOCS_VERSION,
                     live_docs::LIVE_DOCS_VERSION,
                     id,
-                    "",
+                    &long_to_base36(info.del_gen()),
                 )?;
-                let live = live_docs::read(&mut input)?;
+                let live = live_docs::read(&mut input, info.max_doc() as usize)?;
                 check_footer(&mut input)?;
                 if live.len() != info.max_doc() as usize {
                     return Err(crate::error::Error::corrupt(format!(
@@ -908,7 +1118,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for posting in &segment.postings.postings(number, term_info)? {
+            for posting in &segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     docs.push(segment.doc_base + posting.doc);
                 }
@@ -929,7 +1139,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for posting in &segment.postings.postings(number, term_info)? {
+            for posting in &segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     entries.push((segment.doc_base + posting.doc, posting.freq));
                 }
@@ -950,7 +1160,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for posting in segment.postings.postings(number, term_info)? {
+            for posting in segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     entries.push((
                         segment.doc_base + posting.doc,
@@ -980,7 +1190,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for mut posting in segment.postings.postings(number, term_info)? {
+            for mut posting in segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     posting.doc += segment.doc_base;
                     entries.push(posting);
@@ -1019,7 +1229,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            let Ok(postings) = segment.postings.postings(number, term_info) else {
+            let Ok(postings) = segment.postings.postings(number, &term_info) else {
                 continue;
             };
             for posting in postings {
@@ -1240,7 +1450,7 @@ impl IndexReader {
                 continue;
             };
             segments.push(SegmentCursor {
-                cursor: segment.postings.postings_enum(number, term_info)?,
+                cursor: segment.postings.postings_enum(number, &term_info)?,
                 doc_base: segment.doc_base,
                 live: &segment.live,
                 current: None,
@@ -1304,7 +1514,7 @@ pub struct MergedPostingsEnum<'a> {
 
 /// One segment's contribution to a [`MergedPostingsEnum`].
 struct SegmentCursor<'a> {
-    cursor: PostingsEnum,
+    cursor: Lucene104PostingsEnum<'a>,
     doc_base: i32,
     live: &'a [bool],
     /// The segment's next live document as a global id, or `None` at its end.
@@ -1322,6 +1532,23 @@ impl SegmentCursor<'_> {
         }
         self.current = None;
         Ok(())
+    }
+
+    /// Advances this segment to its first live document `>= global_target`.
+    fn advance_to(&mut self, mut global_target: i32) -> Result<()> {
+        loop {
+            match self.cursor.advance(global_target - self.doc_base)? {
+                Some(local) if self.live.get(local as usize).copied().unwrap_or(false) => {
+                    self.current = Some(self.doc_base + local);
+                    return Ok(());
+                }
+                Some(local) => global_target = self.doc_base + local + 1,
+                None => {
+                    self.current = None;
+                    return Ok(());
+                }
+            }
+        }
     }
 }
 
@@ -1373,6 +1600,22 @@ impl MergedPostingsEnum<'_> {
         } else {
             self.started = true;
         }
+        self.pick_min();
+        Ok(self.doc)
+    }
+
+    /// Advances to the first live document `>= target`, or `None` at the end.
+    ///
+    /// Only the segments still behind `target` are advanced; the rest keep their
+    /// pending document, so the result is the smallest live document at or after
+    /// `target`.
+    pub fn advance(&mut self, target: i32) -> Result<Option<i32>> {
+        for segment in &mut self.segments {
+            if segment.current.is_some_and(|doc| doc < target) {
+                segment.advance_to(target)?;
+            }
+        }
+        self.started = true;
         self.pick_min();
         Ok(self.doc)
     }
