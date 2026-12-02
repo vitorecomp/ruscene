@@ -108,10 +108,10 @@ The analysis, phonetics, suggesters, geo and document areas all have oracles in
 The codec *framing* follows Lucene: every file is wrapped in a versioned header
 and a CRC32 footer by `codecs::codec_util`, and the compound-file container is
 Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
-per-segment formats, and the first concrete codec, `codecs::Lucene90Codec`, is
+per-segment formats, and the first concrete codec, `codecs::Lucene104Codec`, is
 registered under Lucene's own name.
 
-Nine formats are ported to Lucene's exact byte layout and covered by
+Eleven formats are ported to Lucene's exact byte layout and covered by
 byte-for-byte tests that compare a real commit's files against the documented
 layout:
 
@@ -158,10 +158,20 @@ layout:
   Lucene103 block tree, with its shared-prefix blocks, the `.tip` trie and its
   floor splits, the run-length-coded term statistics, the LZ4 and
   `LowercaseAsciiCompression` suffix blobs, and each term's postings term state
-  (byte pointers into `.doc`/`.pos`/`.pay`).
+  (byte pointers into `.doc`/`.pos`/`.pay`);
+- segment info (`.si`, `Lucene90SegmentInfo`): the writer version and minimum
+  contributing version, the document count, the compound and block flags, the
+  diagnostics and codec attributes, and the file set;
+- commit point (`segments_N`, codec `segments`, format version 11): the commit
+  Lucene version, index-created major, version, name counter, the minimum
+  segment version, and one entry per segment (name, id, codec, deletion
+  generation and count, the field-infos and doc-values generations, and the
+  per-commit id), plus the commit user data.
 
-The remaining gap is the segment-level `segments_N`/`.si` files, which follow
-Lucene's shape but are not compared byte-for-byte.
+Both segment-level files are read back by Lucene 10.6's own
+`SegmentInfos.readLatestCommit`, so a ruscene commit's metadata is
+interchangeable with Lucene's; their byte-for-byte tests pin the payload to
+goldens taken from `tools/index/SegmentInfoOracle.java`.
 
 ## Testing
 

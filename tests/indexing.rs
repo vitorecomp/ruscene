@@ -877,14 +877,17 @@ fn compound_files_are_read_transparently() {
         writer.close().unwrap();
     }
 
-    // Bundle every segment's files into a compound and drop the originals.
+    // Bundle every segment's files into a compound and drop the originals. The
+    // segment info and any live docs stay outside the compound, as in Lucene.
     let infos = read_latest(&directory).unwrap().unwrap();
     assert!(!infos.segments().is_empty());
     for info in infos.segments() {
         let files: Vec<String> = info
             .files()
             .iter()
-            .filter(|file| directory.file_exists(file))
+            .filter(|file| {
+                directory.file_exists(file) && !file.ends_with(".si") && !file.ends_with(".liv")
+            })
             .cloned()
             .collect();
         write_compound_file(&directory, info.name(), info.id(), "", &files).unwrap();

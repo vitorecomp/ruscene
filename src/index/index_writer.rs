@@ -461,6 +461,7 @@ impl IndexWriter {
     fn rewrite_with_deletes(&self, old: &SegmentInfo, live: &[bool]) -> Result<SegmentInfo> {
         let mut segment = old.clone();
         segment.set_del_gen(old.del_gen() + 1);
+        segment.set_del_count(live.iter().filter(|live| !**live).count() as i32);
 
         let live_file = segment
             .live_docs_file()
@@ -621,6 +622,23 @@ impl IndexWriter {
 
         if let Some(live) = live {
             segment.set_del_gen(0);
+            segment.set_del_count(live.iter().filter(|live| !**live).count() as i32);
+        }
+
+        // A segment's files are packed into a compound one, but the live docs
+        // and the segment info are written afterwards and stay outside it: like
+        // Lucene, a compound file never contains `.liv` or `.si`.
+        if self.config.use_compound_file {
+            let written: Vec<String> = files.iter().cloned().collect();
+            let created = write_compound_file(&*self.directory, name, &id, "", &written)?;
+            for file in &written {
+                self.directory.delete_file(file)?;
+            }
+            files = created.into_iter().collect();
+            segment.set_use_compound_file(true);
+        }
+
+        if let Some(live) = live {
             let live_file = segment.live_docs_file().expect("del gen 0 has a file name");
             self.write_live_docs(&live_file, &id, live, segment.del_gen())?;
             files.insert(live_file);
@@ -637,16 +655,6 @@ impl IndexWriter {
             &id,
             |out| segment.write(out),
         )?;
-
-        if self.config.use_compound_file {
-            let written: Vec<String> = segment.files().iter().cloned().collect();
-            let created = write_compound_file(&*self.directory, name, &id, "", &written)?;
-            for file in &written {
-                self.directory.delete_file(file)?;
-            }
-            segment.set_files(created.into_iter().collect());
-            segment.set_use_compound_file(true);
-        }
 
         Ok(segment)
     }

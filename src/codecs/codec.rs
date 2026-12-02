@@ -5,9 +5,10 @@
 //! header of the files it owns (through [`super::codec_util`]); the [`Codec`]
 //! is the registry that ties those names to a single index format version.
 //!
-//! [`Lucene90Codec`] is the first concrete codec. It names the format the same
-//! way Lucene's `Lucene90Codec` does, so a file it writes is recognisable
-//! byte-for-byte by a Lucene reader.
+//! [`Lucene104Codec`] is the first concrete codec. It carries the per-format
+//! codec names the indexed files write into their headers, and its own name
+//! (`Lucene104`) is the one `segments_N` records for each segment, so the files
+//! it writes are recognisable byte-for-byte by a Lucene 10.6 reader.
 
 use std::fmt;
 
@@ -62,25 +63,24 @@ pub trait Codec: fmt::Debug + Send + Sync {
     fn field_infos_codec(&self) -> &str;
 }
 
-/// Lucene's `Lucene90Codec`, the default codec for Lucene 9.0 indexes.
+/// Lucene's `Lucene104Codec`, the default codec for Lucene 10.4+ indexes.
 ///
-/// Only the identity and the live docs format are modelled so far; the
-/// remaining per-format accessors are added as each format is ported to its
-/// Lucene byte layout.
+/// The name is what `segments_N` records for a segment, and the per-format
+/// accessors return the codec name each format writes into its own file headers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Lucene90Codec;
+pub struct Lucene104Codec;
 
-impl Lucene90Codec {
+impl Lucene104Codec {
     /// The codec name (`Codec.getName`).
-    pub const NAME: &'static str = "Lucene90";
+    pub const NAME: &'static str = "Lucene104";
 
     /// Creates the codec.
     pub fn new() -> Self {
-        Lucene90Codec
+        Lucene104Codec
     }
 }
 
-impl Codec for Lucene90Codec {
+impl Codec for Lucene104Codec {
     fn name(&self) -> &str {
         Self::NAME
     }
@@ -144,7 +144,7 @@ impl Codec for Lucene90Codec {
 /// names a codec the current build does not provide.
 pub fn by_name(name: &str) -> Option<Box<dyn Codec>> {
     match name {
-        Lucene90Codec::NAME => Some(Box::new(Lucene90Codec)),
+        Lucene104Codec::NAME => Some(Box::new(Lucene104Codec)),
         _ => None,
     }
 }
@@ -154,9 +154,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lucene90_codec_names_match_lucene() {
-        let codec = Lucene90Codec;
-        assert_eq!(codec.name(), "Lucene90");
+    fn lucene104_codec_names_match_lucene() {
+        let codec = Lucene104Codec;
+        assert_eq!(codec.name(), "Lucene104");
         // The per-format header names are the ones Lucene's formats write.
         assert_eq!(codec.live_docs_codec(), "Lucene90LiveDocs");
         assert_eq!(codec.norms_data_codec(), "Lucene90NormsData");
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn registry_resolves_known_names() {
-        assert!(by_name("Lucene90").is_some());
+        assert!(by_name("Lucene104").is_some());
         assert!(by_name("RusceneLiveDocs").is_none());
         assert!(by_name("Lucene").is_none());
     }

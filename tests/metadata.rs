@@ -4,14 +4,16 @@
 use ruscene::codecs::{
     FOOTER_LENGTH, check_footer, check_index_header, write_footer, write_index_header,
 };
-use ruscene::index::{DocValuesType, FieldInfo, FieldInfos, IndexOptions, SegmentInfo};
+use ruscene::index::{
+    DocValuesType, FieldInfo, FieldInfos, IndexOptions, SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION,
+    SegmentInfo,
+};
 use ruscene::store::{
     ChecksumIndexInput, ChecksumIndexOutput, Directory, IOContext, IndexOutput, RamDirectory,
 };
 use ruscene::util::constants::ID_LENGTH;
 
 const FIELD_INFOS_CODEC: &str = "RusceneFieldInfos";
-const SEGMENT_INFO_CODEC: &str = "RusceneSegmentInfo";
 
 fn sample_field_infos() -> FieldInfos {
     let mut title = FieldInfo::new("title", 0, IndexOptions::DocsAndFreqsAndPositions);
@@ -75,7 +77,14 @@ fn segment_info_survives_a_codec_framed_roundtrip() {
                 .create_output("_0.si", IOContext::DEFAULT)
                 .unwrap(),
         );
-        write_index_header(&mut output, SEGMENT_INFO_CODEC, 1, &id, "seg").unwrap();
+        write_index_header(
+            &mut output,
+            SEGMENT_INFO_CODEC,
+            SEGMENT_INFO_VERSION,
+            &id,
+            "seg",
+        )
+        .unwrap();
         info.write(&mut output).unwrap();
         write_footer(&mut output).unwrap();
         output.close().unwrap();
@@ -83,10 +92,24 @@ fn segment_info_survives_a_codec_framed_roundtrip() {
 
     let mut input =
         ChecksumIndexInput::new(directory.open_input("_0.si", IOContext::DEFAULT).unwrap());
-    check_index_header(&mut input, SEGMENT_INFO_CODEC, 1, 1, &id, "seg").unwrap();
-    let read = SegmentInfo::read(&mut input).unwrap();
+    check_index_header(
+        &mut input,
+        SEGMENT_INFO_CODEC,
+        SEGMENT_INFO_VERSION,
+        SEGMENT_INFO_VERSION,
+        &id,
+        "seg",
+    )
+    .unwrap();
+    let mut read = SegmentInfo::read(&mut input).unwrap();
     check_footer(&mut input).unwrap();
 
+    // Name, id and the per-commit fields live outside the `.si` payload.
+    read.set_name(info.name());
+    read.set_id(*info.id());
+    read.set_sci_id(*info.sci_id());
+    read.set_del_gen(info.del_gen());
+    read.set_del_count(info.del_count());
     assert_eq!(read, info);
 }
 

@@ -40,8 +40,11 @@ impl Version {
     /// Lucene 10.0.0.
     pub const LUCENE_10_0_0: Version = Version::new(10, 0, 0);
 
+    /// Lucene 10.6.0, the release this port mirrors.
+    pub const LUCENE_10_6_0: Version = Version::new(10, 6, 0);
+
     /// The version this port currently mirrors.
-    pub const LATEST: Version = Version::LUCENE_10_0_0;
+    pub const LATEST: Version = Version::LUCENE_10_6_0;
 
     /// Encodes the version the way Lucene does.
     pub const fn encode(self) -> i32 {

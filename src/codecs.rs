@@ -8,7 +8,7 @@
 //! term dictionary.
 //!
 //! Formats ported to Lucene's exact byte layout advertise their codec through
-//! [`codec::Lucene90Codec`]: [`live_docs`] (`.liv`), [`norms`]
+//! [`codec::Lucene104Codec`]: [`live_docs`] (`.liv`), [`norms`]
 //! (`.nvd`/`.nvm`), both built on the [`indexed_disi`] doc-set encoding,
 //! [`lucene90_doc_values`] (`.dvd`/`.dvm`/`.dvp`), which shares
 //! [`doc_values::DocValuesColumn`] as its in-memory model, and
@@ -35,7 +35,7 @@ pub mod terms_dict;
 pub mod vector_index;
 pub mod vector_values;
 
-pub use codec::{Codec, Lucene90Codec, by_name as codec_by_name};
+pub use codec::{Codec, Lucene104Codec, by_name as codec_by_name};
 pub use codec_util::{
     CODEC_MAGIC, FOOTER_LENGTH, FOOTER_MAGIC, check_footer, check_header, check_index_header,
     footer_length, read_footer, read_index_header, retrieve_checksum, write_footer, write_header,
