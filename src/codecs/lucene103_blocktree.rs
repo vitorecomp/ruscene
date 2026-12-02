@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::index::IndexOptions;
 use crate::store::ByteArrayDataOutput;
 use crate::store::data_output::DataOutput;
+use std::collections::BTreeMap;
 
 /// Minimum number of entries in a block (`DEFAULT_MIN_BLOCK_SIZE`).
 pub const MIN_ITEMS_IN_BLOCK: usize = 25;
@@ -1420,6 +1421,155 @@ fn scan_block(
     Ok(None)
 }
 
+/// A reader for the block-tree terms dictionary (`.tim`/`.tip`/`.tmd`).
+///
+/// Opening parses the field metadata; term lookups go through the trie
+/// ([`seek_exact`]) and full iteration through [`read_field`].
+pub struct BlockTreeTermsReader {
+    tim: Vec<u8>,
+    tim_header_length: u64,
+    tip: Vec<u8>,
+    tip_header_length: u64,
+    fields: BTreeMap<i32, FieldMetadata>,
+    options: BTreeMap<i32, FieldOptions>,
+}
+
+/// The per-field information a reader needs from the field infos.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldOptions {
+    /// The field's index options, which select freqs/positions.
+    pub index_options: IndexOptions,
+    /// Whether the field stores per-position payloads.
+    pub has_payloads: bool,
+}
+
+impl BlockTreeTermsReader {
+    /// Parses a `.tmd` body and prepares to read the matching `.tim`/`.tip`.
+    pub fn open(
+        tim: Vec<u8>,
+        tim_header_length: u64,
+        tip: Vec<u8>,
+        tip_header_length: u64,
+        tmd: &[u8],
+        options: BTreeMap<i32, FieldOptions>,
+    ) -> Result<Self> {
+        let mut cursor = 0usize;
+        let num_fields = read_vint(tmd, &mut cursor) as i32;
+        if num_fields < 0 {
+            return Err(Error::corrupt("negative terms field count"));
+        }
+        let mut fields = BTreeMap::new();
+        for _ in 0..num_fields {
+            let field_number = read_vint(tmd, &mut cursor) as i32;
+            let opts = options.get(&field_number).copied().ok_or_else(|| {
+                Error::corrupt(format!("block tree: no options for field {field_number}"))
+            })?;
+            let num_terms = read_vlong(tmd, &mut cursor) as i64;
+            let sum_total_term_freq = read_vlong(tmd, &mut cursor) as i64;
+            let sum_doc_freq = if opts.index_options == IndexOptions::Docs {
+                sum_total_term_freq
+            } else {
+                read_vlong(tmd, &mut cursor) as i64
+            };
+            let doc_count = read_vint(tmd, &mut cursor) as i32;
+            let min_term = read_bytes_ref(tmd, &mut cursor);
+            let max_term = read_bytes_ref(tmd, &mut cursor);
+            let index_start = read_vlong(tmd, &mut cursor);
+            let root_fp = read_vlong(tmd, &mut cursor);
+            let index_end = read_vlong(tmd, &mut cursor);
+            fields.insert(
+                field_number,
+                FieldMetadata {
+                    field_number,
+                    num_terms,
+                    sum_total_term_freq,
+                    sum_doc_freq,
+                    doc_count,
+                    min_term,
+                    max_term,
+                    index_start,
+                    root_fp,
+                    index_end,
+                    root_block_fp: 0,
+                },
+            );
+        }
+        Ok(BlockTreeTermsReader {
+            tim,
+            tim_header_length,
+            tip,
+            tip_header_length,
+            fields,
+            options,
+        })
+    }
+
+    /// The number of terms indexed for `field_number`.
+    pub fn num_terms(&self, field_number: i32) -> Option<u64> {
+        self.fields.get(&field_number).map(|m| m.num_terms as u64)
+    }
+
+    /// The smallest and largest terms of `field_number`.
+    pub fn term_range(&self, field_number: i32) -> Option<(&[u8], &[u8])> {
+        self.fields
+            .get(&field_number)
+            .map(|m| (m.min_term.as_slice(), m.max_term.as_slice()))
+    }
+
+    /// Loads the trie for `field_number`, returning it and the root block fp.
+    fn trie(&self, field_number: i32) -> Result<Option<(TrieReader<'_>, u64)>> {
+        let Some(meta) = self.fields.get(&field_number) else {
+            return Ok(None);
+        };
+        let trie_fp = (meta.index_start - self.tip_header_length) + meta.root_fp;
+        let trie = TrieReader::new(&self.tip, trie_fp);
+        let root_fp = match trie.root().output_fp {
+            Some(fp) => fp - self.tim_header_length,
+            None => return Ok(None),
+        };
+        Ok(Some((trie, root_fp)))
+    }
+
+    /// Looks up one term's dictionary entry, or `None` when it is absent.
+    pub fn term_info(&self, field_number: i32, term: &[u8]) -> Result<Option<TermState>> {
+        let Some(meta) = self.fields.get(&field_number) else {
+            return Ok(None);
+        };
+        let Some(opts) = self.options.get(&field_number) else {
+            return Ok(None);
+        };
+        let trie_fp = (meta.index_start - self.tip_header_length) + meta.root_fp;
+        seek_exact(
+            &self.tim,
+            self.tim_header_length,
+            &self.tip,
+            trie_fp,
+            opts.index_options,
+            opts.has_payloads,
+            term,
+        )
+    }
+
+    /// Reads every `(term, state)` of `field_number`, in term order.
+    pub fn terms(&self, field_number: i32) -> Result<Vec<(Vec<u8>, TermState)>> {
+        let Some(opts) = self.options.get(&field_number).copied() else {
+            return Ok(Vec::new());
+        };
+        let Some((_trie, root_fp)) = self.trie(field_number)? else {
+            return Ok(Vec::new());
+        };
+        read_field(&self.tim, opts.index_options, opts.has_payloads, root_fp)
+    }
+}
+
+/// Reads a length-prefixed byte string (`readBytesRef`).
+fn read_bytes_ref(data: &[u8], cursor: &mut usize) -> Vec<u8> {
+    let length = read_vint(data, cursor) as usize;
+    let bytes = data[*cursor..*cursor + length].to_vec();
+    *cursor += length;
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,6 +1854,80 @@ mod tests {
                     None,
                     "missing {missing:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn block_tree_reader_lookup_matches_field_terms() {
+        for with_positions in [false, true] {
+            for (vocab, docs) in [(&vocab_ab()[..], 260i32), (&vocab_floor()[..], 300)] {
+                let postings = corpus_from(vocab, docs, with_positions);
+                let files = lucene104_postings::write_all(
+                    std::slice::from_ref(&postings),
+                    [63, 63, 63],
+                    true,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let expected = field_terms(&postings, &files.terms[&0], docs);
+                let terms = write_terms(std::slice::from_ref(&expected), [55, 56, 55]).unwrap();
+
+                let mut options = BTreeMap::new();
+                options.insert(
+                    0,
+                    FieldOptions {
+                        index_options: expected.index_options,
+                        has_payloads: false,
+                    },
+                );
+                let reader = BlockTreeTermsReader::open(
+                    terms.tim.clone(),
+                    55,
+                    terms.tip.clone(),
+                    56,
+                    &terms.tmd,
+                    options,
+                )
+                .unwrap();
+
+                assert_eq!(reader.num_terms(0), Some(vocab.len() as u64));
+                assert_eq!(
+                    reader.term_range(0),
+                    Some((
+                        vocab.first().unwrap().as_bytes(),
+                        vocab.last().unwrap().as_bytes()
+                    ))
+                );
+
+                // Full iteration recovers every term, in order, with the same
+                // state the caller supplied.
+                let all = reader.terms(0).unwrap();
+                let write_positions = expected
+                    .index_options
+                    .subsumes(IndexOptions::DocsAndFreqsAndPositions);
+                let want: Vec<(Vec<u8>, TermState)> = expected
+                    .terms
+                    .iter()
+                    .map(|t| {
+                        let mut state = t.state;
+                        if !write_positions {
+                            state.pos_start_fp = 0;
+                        }
+                        if !write_positions || !postings.has_payloads {
+                            state.pay_start_fp = 0;
+                        }
+                        (t.bytes.clone(), state)
+                    })
+                    .collect();
+                assert_eq!(all, want);
+
+                // Point lookups match too, and absent terms return `None`.
+                for (term, state) in &want {
+                    assert_eq!(reader.term_info(0, term).unwrap(), Some(*state), "{term:?}");
+                }
+                assert_eq!(reader.term_info(0, b"not-a-term").unwrap(), None);
+                assert_eq!(reader.num_terms(7), None);
             }
         }
     }
