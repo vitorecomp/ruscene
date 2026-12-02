@@ -441,6 +441,12 @@ impl SegmentWriter {
                 .find(|info| info.number() == number)
                 .is_some_and(|info| info.has_payloads())
         };
+        let write_freqs_for = |number: i32| {
+            self.infos
+                .iter()
+                .find(|info| info.number() == number)
+                .is_some_and(|info| info.index_options().subsumes(IndexOptions::DocsAndFreqs))
+        };
 
         let mut norms = std::mem::take(&mut self.norms);
         for bytes in norms.values_mut() {
@@ -451,6 +457,7 @@ impl SegmentWriter {
             .into_iter()
             .map(|(field_number, terms)| FieldPostings {
                 field_number,
+                write_freqs: write_freqs_for(field_number),
                 has_positions: has_positions_for(field_number),
                 has_payloads: has_payloads_for(field_number),
                 terms,

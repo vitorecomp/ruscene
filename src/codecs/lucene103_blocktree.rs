@@ -1711,6 +1711,7 @@ mod tests {
         terms.insert("b".to_string(), b);
         FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: true,
             has_payloads: true,
             terms,
@@ -1728,7 +1729,6 @@ mod tests {
         let files = lucene104_postings::write_all(
             std::slice::from_ref(&postings),
             [63, 63, 63],
-            true,
             &BTreeMap::new(),
         )
         .unwrap();
@@ -1792,6 +1792,7 @@ mod tests {
         }
         FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: with_positions,
             has_payloads: false,
             terms,
@@ -1850,7 +1851,6 @@ mod tests {
         let files = lucene104_postings::write_all(
             std::slice::from_ref(&postings),
             [63, 63, 63],
-            true,
             &BTreeMap::new(),
         )
         .unwrap();
@@ -1928,7 +1928,6 @@ mod tests {
                 let files = lucene104_postings::write_all(
                     std::slice::from_ref(&postings),
                     [63, 63, 63],
-                    true,
                     &BTreeMap::new(),
                 )
                 .unwrap();
@@ -1967,7 +1966,6 @@ mod tests {
                 let files = lucene104_postings::write_all(
                     std::slice::from_ref(&postings),
                     [63, 63, 63],
-                    true,
                     &BTreeMap::new(),
                 )
                 .unwrap();
@@ -2033,7 +2031,6 @@ mod tests {
                 let files = lucene104_postings::write_all(
                     std::slice::from_ref(&postings),
                     [63, 63, 63],
-                    true,
                     &BTreeMap::new(),
                 )
                 .unwrap();

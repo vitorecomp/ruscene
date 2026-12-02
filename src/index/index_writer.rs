@@ -768,17 +768,12 @@ fn write_postings_and_terms(
     let tip_header = index_header_length(lucene103_blocktree::TIP_CODEC, "");
     let tmd_header = index_header_length(lucene103_blocktree::TMD_CODEC, "");
 
-    let write_freqs =
-        data.field_infos.as_slice().iter().any(|info| {
-            info.is_indexed() && info.index_options().subsumes(IndexOptions::DocsAndFreqs)
-        });
     let has_positions = data.postings.iter().any(|field| field.has_positions);
     let has_payloads = data.postings.iter().any(|field| field.has_payloads);
 
     let written = lucene104_postings::write_all(
         &data.postings,
         [doc_header, pos_header, pay_header],
-        write_freqs,
         &data.norms,
     )?;
 

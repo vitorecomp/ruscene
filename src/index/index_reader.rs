@@ -26,9 +26,7 @@ use crate::util::string_helper::long_to_base36;
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
-use super::{
-    FieldInfo, FieldInfos, IndexOptions, Relation, SegmentInfo, SegmentInfos, VectorEncoding,
-};
+use super::{FieldInfo, FieldInfos, Relation, SegmentInfo, SegmentInfos, VectorEncoding};
 
 /// Reads a block-tree `.tmd` payload and skips the postings terms header and
 /// the block-size vint that Lucene writes right after the `.tmd` header.
@@ -292,10 +290,6 @@ impl SegmentReader {
             values
         };
 
-        let write_freqs = field_infos.as_slice().iter().any(|info| {
-            info.is_indexed() && info.index_options().subsumes(IndexOptions::DocsAndFreqs)
-        });
-
         let postings = {
             let doc = read_verified_file(
                 directory,
@@ -332,7 +326,7 @@ impl SegmentReader {
                     )
                 })
                 .collect();
-            Lucene104PostingsReader::new(doc, pos, pay, write_freqs, fields)
+            Lucene104PostingsReader::new(doc, pos, pay, fields)
         };
 
         let terms = {

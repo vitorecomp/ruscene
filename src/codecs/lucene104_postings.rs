@@ -102,10 +102,9 @@ pub struct PostingsFiles {
 pub fn write_all(
     fields: &[FieldPostings],
     header_lengths: [u64; 3],
-    write_freqs: bool,
     norms: &BTreeMap<i32, Vec<u8>>,
 ) -> Result<PostingsFiles> {
-    let mut writer = PostingsWriter::new(write_freqs);
+    let mut writer = PostingsWriter::new();
     let mut terms = BTreeMap::new();
     for field in fields {
         let field_terms = writer.write_field(field, norms)?;
@@ -318,13 +317,13 @@ struct PostingsWriter {
 }
 
 impl PostingsWriter {
-    fn new(write_freqs: bool) -> Self {
+    fn new() -> Self {
         PostingsWriter {
             doc: ByteArrayDataOutput::new(),
             pos: ByteArrayDataOutput::new(),
             pay: ByteArrayDataOutput::new(),
             stats: ImpactStats::default(),
-            write_freqs,
+            write_freqs: false,
             doc_deltas: [0; POSTINGS_BLOCK_SIZE],
             freqs: [0; POSTINGS_BLOCK_SIZE],
             doc_buffer_upto: 0,
@@ -360,6 +359,7 @@ impl PostingsWriter {
         field: &FieldPostings,
         norms: &BTreeMap<i32, Vec<u8>>,
     ) -> Result<BTreeMap<String, TermPostingsMetadata>> {
+        self.write_freqs = field.write_freqs;
         self.has_positions = field.has_positions;
         self.has_payloads = field.has_payloads;
         let field_norms = norms.get(&field.field_number).map(Vec::as_slice);
@@ -881,28 +881,24 @@ pub struct Lucene104PostingsReader {
     doc: Vec<u8>,
     pos: Vec<u8>,
     pay: Vec<u8>,
-    write_freqs: bool,
     fields: BTreeMap<i32, FieldPostingsOptions>,
 }
 
 impl Lucene104PostingsReader {
     /// Creates a reader over the three postings bodies.
     ///
-    /// `write_freqs` is whether the segment wrote term frequencies at all
-    /// (`state.fieldInfos.hasFreq()`); `fields` maps each indexed field to its
-    /// options.
+    /// `fields` maps each indexed field to its options; whether a field wrote
+    /// term frequencies is derived from its index options, as in Lucene.
     pub fn new(
         doc: Vec<u8>,
         pos: Vec<u8>,
         pay: Vec<u8>,
-        write_freqs: bool,
         fields: BTreeMap<i32, FieldPostingsOptions>,
     ) -> Self {
         Lucene104PostingsReader {
             doc,
             pos,
             pay,
-            write_freqs,
             fields,
         }
     }
@@ -931,6 +927,7 @@ impl Lucene104PostingsReader {
             .index_options
             .subsumes(IndexOptions::DocsAndFreqsAndPositions);
         let has_payloads = has_positions && options.has_payloads;
+        let write_freqs = options.index_options.subsumes(IndexOptions::DocsAndFreqs);
         let metadata = TermPostingsMetadata {
             doc_start_fp: state.doc_start_fp,
             pos_start_fp: state.pos_start_fp,
@@ -944,7 +941,7 @@ impl Lucene104PostingsReader {
             &metadata,
             has_positions,
             has_payloads,
-            self.write_freqs,
+            write_freqs,
             &self.doc,
             &self.pos,
             &self.pay,
@@ -1400,6 +1397,7 @@ mod tests {
         terms.insert("x".to_string(), x);
         FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: with_positions,
             has_payloads: false,
             terms,
@@ -1415,7 +1413,7 @@ mod tests {
 
     #[test]
     fn docs_and_freqs_match_lucene() {
-        let files = write_all(&[corpus(false)], [63, 63, 63], true, &BTreeMap::new()).unwrap();
+        let files = write_all(&[corpus(false)], [63, 63, 63], &BTreeMap::new()).unwrap();
         assert_eq!(files.doc, decode(DOC_BODY), "doc");
         assert_eq!(files.meta, decode(META_NO_POS), "psm");
         let a = &files.terms[&0]["a"];
@@ -1427,7 +1425,7 @@ mod tests {
 
     #[test]
     fn docs_freqs_and_positions_match_lucene() {
-        let files = write_all(&[corpus(true)], [63, 63, 63], true, &BTreeMap::new()).unwrap();
+        let files = write_all(&[corpus(true)], [63, 63, 63], &BTreeMap::new()).unwrap();
         assert_eq!(files.doc, decode(DOC_BODY), "doc");
         assert_eq!(files.pos, decode(POS_BODY), "pos");
         assert_eq!(files.meta, decode(META_POS), "psm");
@@ -1477,6 +1475,7 @@ mod tests {
         terms.insert("b".to_string(), b);
         FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions: true,
             has_payloads: true,
             terms,
@@ -1493,7 +1492,7 @@ mod tests {
 
     #[test]
     fn payloads_match_lucene() {
-        let files = write_all(&[payload_corpus()], [63, 63, 63], true, &BTreeMap::new()).unwrap();
+        let files = write_all(&[payload_corpus()], [63, 63, 63], &BTreeMap::new()).unwrap();
         assert_bytes(&files.doc, PAY_DOC, "doc");
         assert_bytes(&files.pos, PAY_POS, "pos");
         assert_bytes(&files.pay, PAY_PAY, "pay");
@@ -1502,7 +1501,7 @@ mod tests {
 
     #[test]
     fn payload_round_trip() {
-        assert_round_trip(&payload_corpus(), &BTreeMap::new(), true);
+        assert_round_trip(&payload_corpus(), &BTreeMap::new());
     }
 
     /// Builds a single-field corpus whose document `d` produces `tokens(d)`, plus
@@ -1542,6 +1541,7 @@ mod tests {
         }
         let field = FieldPostings {
             field_number: 0,
+            write_freqs: true,
             has_positions,
             has_payloads: false,
             terms,
@@ -1560,7 +1560,7 @@ mod tests {
     #[test]
     fn full_block_consecutive_matches_lucene() {
         let (field, norms) = build_corpus(300, false, &|_| vec!["a".to_string()]);
-        let files = write_all(&[field], [63, 63, 63], true, &norms).unwrap();
+        let files = write_all(&[field], [63, 63, 63], &norms).unwrap();
         assert_eq!(files.doc, decode(DENSE_DOC), "doc");
         assert_eq!(files.meta, decode(DENSE_PSM), "psm");
         assert_eq!(files.terms[&0]["a"].doc_freq, 300);
@@ -1575,7 +1575,7 @@ mod tests {
         let (field, norms) = build_corpus(520, false, &|d| {
             vec![if d % 2 == 0 { "a" } else { "b" }.to_string()]
         });
-        let files = write_all(&[field], [63, 63, 63], true, &norms).unwrap();
+        let files = write_all(&[field], [63, 63, 63], &norms).unwrap();
         assert_eq!(files.doc, decode(STRIDE2_DOC), "doc");
         assert_eq!(files.meta, decode(STRIDE2_PSM), "psm");
     }
@@ -1596,7 +1596,7 @@ mod tests {
                 .to_string(),
             ]
         });
-        let files = write_all(&[field], [63, 63, 63], true, &norms).unwrap();
+        let files = write_all(&[field], [63, 63, 63], &norms).unwrap();
         assert_bytes(&files.doc, STRIDE3_DOC, "doc");
         assert_eq!(files.meta, decode(STRIDE3_PSM), "psm");
     }
@@ -1613,7 +1613,7 @@ mod tests {
             toks.extend(std::iter::repeat_n("pad".to_string(), 3 - k));
             toks
         });
-        let files = write_all(&[field], [63, 63, 63], true, &norms).unwrap();
+        let files = write_all(&[field], [63, 63, 63], &norms).unwrap();
         assert_eq!(files.doc, decode(FREQ_DOC), "doc");
         assert_eq!(files.meta, decode(FREQ_PSM), "psm");
     }
@@ -1626,7 +1626,7 @@ mod tests {
     #[test]
     fn full_block_positions_match_lucene() {
         let (field, norms) = build_corpus(300, true, &|_| vec!["a".to_string()]);
-        let files = write_all(&[field], [63, 63, 63], true, &norms).unwrap();
+        let files = write_all(&[field], [63, 63, 63], &norms).unwrap();
         assert_eq!(files.doc, decode(POS_DOC), "doc");
         assert_eq!(files.pos, decode(POS_POS), "pos");
         assert_eq!(files.meta, decode(POS_PSM), "psm");
@@ -1639,7 +1639,7 @@ mod tests {
     #[test]
     fn level1_skip_matches_lucene() {
         let (field, norms) = build_corpus(8192, false, &|_| vec!["a".to_string()]);
-        let files = write_all(&[field], [63, 63, 63], true, &norms).unwrap();
+        let files = write_all(&[field], [63, 63, 63], &norms).unwrap();
         assert_bytes(&files.doc, LEVEL1_DOC, "doc");
         assert_eq!(files.meta, decode(LEVEL1_PSM), "psm");
         assert_eq!(files.terms[&0]["a"].doc_freq, 8192);
@@ -1647,21 +1647,15 @@ mod tests {
     }
 
     /// Writes `field`, reads every term back, and checks the round trip.
-    fn assert_round_trip(field: &FieldPostings, norms: &BTreeMap<i32, Vec<u8>>, write_freqs: bool) {
-        let files = write_all(
-            std::slice::from_ref(field),
-            [63, 63, 63],
-            write_freqs,
-            norms,
-        )
-        .unwrap();
+    fn assert_round_trip(field: &FieldPostings, norms: &BTreeMap<i32, Vec<u8>>) {
+        let files = write_all(std::slice::from_ref(field), [63, 63, 63], norms).unwrap();
         for (term, postings) in &field.terms {
             let metadata = &files.terms[&field.field_number][term];
             let got = read_term(
                 metadata,
                 field.has_positions,
                 field.has_payloads,
-                write_freqs,
+                field.write_freqs,
                 &files.doc,
                 &files.pos,
                 &files.pay,
@@ -1670,7 +1664,7 @@ mod tests {
             assert_eq!(got.len(), postings.len(), "term {term} doc count");
             for (got, expected) in got.iter().zip(postings) {
                 assert_eq!(got.doc, expected.doc, "term {term} doc");
-                if write_freqs {
+                if field.write_freqs {
                     assert_eq!(got.freq, expected.freq, "term {term} freq");
                 }
                 if field.has_positions {
@@ -1686,12 +1680,12 @@ mod tests {
     #[test]
     fn writer_reader_round_trip() {
         let (field, norms) = build_corpus(300, false, &|_| vec!["a".to_string()]);
-        assert_round_trip(&field, &norms, true);
+        assert_round_trip(&field, &norms);
 
         let (field, norms) = build_corpus(520, false, &|d| {
             vec![if d % 2 == 0 { "a" } else { "b" }.to_string()]
         });
-        assert_round_trip(&field, &norms, true);
+        assert_round_trip(&field, &norms);
 
         let (field, norms) = build_corpus(771, false, &|d| {
             vec![
@@ -1703,7 +1697,7 @@ mod tests {
                 .to_string(),
             ]
         });
-        assert_round_trip(&field, &norms, true);
+        assert_round_trip(&field, &norms);
 
         let (field, norms) = build_corpus(300, false, &|d| {
             let k = d % 3 + 1;
@@ -1711,19 +1705,19 @@ mod tests {
             toks.extend(std::iter::repeat_n("pad".to_string(), 3 - k));
             toks
         });
-        assert_round_trip(&field, &norms, true);
+        assert_round_trip(&field, &norms);
 
         let (field, norms) = build_corpus(300, true, &|_| vec!["a".to_string()]);
-        assert_round_trip(&field, &norms, true);
+        assert_round_trip(&field, &norms);
 
         let (field, norms) = build_corpus(8192, false, &|_| vec!["a".to_string()]);
-        assert_round_trip(&field, &norms, true);
+        assert_round_trip(&field, &norms);
     }
 
     #[test]
     fn writer_reader_round_trip_small_corpus() {
-        assert_round_trip(&corpus(true), &BTreeMap::new(), true);
-        assert_round_trip(&corpus(false), &BTreeMap::new(), true);
+        assert_round_trip(&corpus(true), &BTreeMap::new());
+        assert_round_trip(&corpus(false), &BTreeMap::new());
     }
 
     /// Builds a term state from a writer's body-relative metadata.
@@ -1742,13 +1736,8 @@ mod tests {
     #[test]
     fn postings_reader_decodes_terms_and_payloads() {
         for field in [corpus(true), corpus(false), payload_corpus()] {
-            let files = write_all(
-                std::slice::from_ref(&field),
-                [63, 63, 63],
-                true,
-                &BTreeMap::new(),
-            )
-            .unwrap();
+            let files =
+                write_all(std::slice::from_ref(&field), [63, 63, 63], &BTreeMap::new()).unwrap();
             let mut options = BTreeMap::new();
             options.insert(
                 field.field_number,
@@ -1765,7 +1754,6 @@ mod tests {
                 files.doc.clone(),
                 files.pos.clone(),
                 files.pay.clone(),
-                true,
                 options,
             );
             assert_eq!(
