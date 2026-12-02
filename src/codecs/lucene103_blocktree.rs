@@ -1151,7 +1151,9 @@ fn read_block(
         ..Default::default()
     };
 
-    for i in 0..ent_count {
+    let mut absolute = true;
+
+    for _ in 0..ent_count {
         let (suffix_length, is_sub_block) = if is_leaf {
             (read_vint(&suffix_lengths, &mut len_cursor) as usize, false)
         } else {
@@ -1185,11 +1187,12 @@ fn read_block(
             tim,
             &mut meta_cursor,
             &mut state,
-            i == 0,
+            absolute,
             write_positions,
             has_payloads,
         );
         out.push((term, state));
+        absolute = false;
     }
 
     if !is_last_in_floor {
@@ -1253,6 +1256,168 @@ fn decode_term(
             state.last_pos_block_offset = read_vlong(tim, cursor) as i64;
         }
     }
+}
+
+/// Seeks `target` in a field's terms dictionary, returning its postings state.
+///
+/// Walks the `.tip` trie from the root, descending while a child node has an
+/// output block, then scans that block for the exact term (following floor
+/// siblings). `tim_header_length` converts the trie's absolute `.tim` pointers
+/// into offsets within the `.tim` body.
+pub fn seek_exact(
+    tim: &[u8],
+    tim_header_length: u64,
+    tip: &[u8],
+    root_fp: u64,
+    index_options: IndexOptions,
+    has_payloads: bool,
+    target: &[u8],
+) -> Result<Option<TermState>> {
+    let trie = TrieReader::new(tip, root_fp);
+    let mut node = trie.root().clone();
+    let mut frame_fp = match node.output_fp {
+        Some(fp) => fp - tim_header_length,
+        None => return Ok(None),
+    };
+    let mut prefix_len = 0usize;
+    for (i, &label) in target.iter().enumerate() {
+        let child = match trie.lookup_child(label, &node) {
+            Some(child) => child,
+            None => break,
+        };
+        if let Some(fp) = child.output_fp {
+            frame_fp = fp - tim_header_length;
+            prefix_len = i + 1;
+        }
+        node = child;
+    }
+    let prefix = &target[..prefix_len.min(target.len())];
+    scan_block(
+        tim,
+        frame_fp as usize,
+        prefix,
+        target,
+        index_options,
+        has_payloads,
+    )
+}
+
+/// Scans one block (and its floor siblings) for `target`.
+fn scan_block(
+    tim: &[u8],
+    fp: usize,
+    prefix: &[u8],
+    target: &[u8],
+    index_options: IndexOptions,
+    has_payloads: bool,
+) -> Result<Option<TermState>> {
+    let has_freqs = index_options != IndexOptions::Docs;
+    let write_positions = index_options.subsumes(IndexOptions::DocsAndFreqsAndPositions);
+
+    let mut pos = fp;
+    let code = read_vint(tim, &mut pos);
+    let ent_count = (code >> 1) as usize;
+    let is_last_in_floor = code & 1 != 0;
+
+    let token = read_vlong(tim, &mut pos);
+    let is_leaf = token & 0x04 != 0;
+    let num_suffix_bytes = (token >> 3) as usize;
+    if token & 0x03 != 0 {
+        return Err(Error::Other(
+            "block tree: compressed suffix blocks are not implemented".to_string(),
+        ));
+    }
+    let suffixes_start = pos;
+    pos += num_suffix_bytes;
+
+    let suffix_len_code = read_vint(tim, &mut pos);
+    let all_equal = suffix_len_code & 1 != 0;
+    let num_suffix_len_bytes = (suffix_len_code >> 1) as usize;
+    let suffix_lengths = if all_equal {
+        let byte = tim[pos];
+        pos += 1;
+        vec![byte; num_suffix_len_bytes]
+    } else {
+        let bytes = tim[pos..pos + num_suffix_len_bytes].to_vec();
+        pos += num_suffix_len_bytes;
+        bytes
+    };
+
+    let num_stats_bytes = read_vint(tim, &mut pos) as usize;
+    let stats_start = pos;
+    pos += num_stats_bytes;
+    let num_meta_bytes = read_vint(tim, &mut pos) as usize;
+    let meta_start = pos;
+    pos += num_meta_bytes;
+    let fp_end = pos;
+
+    let mut suffix_pos = suffixes_start;
+    let mut len_cursor = 0usize;
+    let mut stats_cursor = stats_start;
+    let mut meta_cursor = meta_start;
+    let mut stat_run = 0i32;
+    let mut absolute = true;
+    let mut state = TermState {
+        singleton_doc_id: -1,
+        last_pos_block_offset: -1,
+        ..Default::default()
+    };
+
+    for _ in 0..ent_count {
+        let (suffix_length, is_sub_block) = if is_leaf {
+            (read_vint(&suffix_lengths, &mut len_cursor) as usize, false)
+        } else {
+            let entry = read_vint(&suffix_lengths, &mut len_cursor);
+            ((entry >> 1) as usize, entry & 1 != 0)
+        };
+        let suffix = &tim[suffix_pos..suffix_pos + suffix_length];
+        suffix_pos += suffix_length;
+        let mut term = prefix.to_vec();
+        term.extend_from_slice(suffix);
+
+        if is_sub_block {
+            let sub_code = read_vlong(&suffix_lengths, &mut len_cursor);
+            if target.starts_with(&term)
+                && let Some(found) = scan_block(
+                    tim,
+                    (fp as u64 - sub_code) as usize,
+                    &term,
+                    target,
+                    index_options,
+                    has_payloads,
+                )?
+            {
+                return Ok(Some(found));
+            }
+            continue;
+        }
+
+        let (doc_freq, total_term_freq) =
+            decode_stats(tim, &mut stats_cursor, has_freqs, &mut stat_run);
+        state.doc_freq = doc_freq;
+        state.total_term_freq = total_term_freq;
+        decode_term(
+            tim,
+            &mut meta_cursor,
+            &mut state,
+            absolute,
+            write_positions,
+            has_payloads,
+        );
+        absolute = false;
+
+        if term == target {
+            return Ok(Some(state));
+        }
+        if term.as_slice() > target {
+            return Ok(None);
+        }
+    }
+
+    if !is_last_in_floor {
+        return scan_block(tim, fp_end, prefix, target, index_options, has_payloads);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1473,6 +1638,72 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(got, want);
+            }
+        }
+    }
+
+    #[test]
+    fn seek_exact_matches_read_field() {
+        for with_positions in [false, true] {
+            for (vocab, docs) in [(&vocab_ab()[..], 260i32), (&vocab_floor()[..], 300)] {
+                let postings = corpus_from(vocab, docs, with_positions);
+                let files = lucene104_postings::write_all(
+                    std::slice::from_ref(&postings),
+                    [63, 63, 63],
+                    true,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let expected = field_terms(&postings, &files.terms[&0], docs);
+                let terms = write_terms(std::slice::from_ref(&expected), [55, 56, 55]).unwrap();
+                let root_fp = terms.fields[0].root_fp;
+                let write_positions = expected
+                    .index_options
+                    .subsumes(IndexOptions::DocsAndFreqsAndPositions);
+
+                // Every term is found, with the same state the full scan reads.
+                let scanned = read_field(
+                    &terms.tim,
+                    expected.index_options,
+                    false,
+                    terms.fields[0].root_block_fp,
+                )
+                .unwrap();
+                for (term, want) in &scanned {
+                    let mut want = *want;
+                    if !write_positions {
+                        want.pos_start_fp = 0;
+                        want.pay_start_fp = 0;
+                    }
+                    let found = seek_exact(
+                        &terms.tim,
+                        55,
+                        &terms.tip,
+                        root_fp,
+                        expected.index_options,
+                        false,
+                        term,
+                    )
+                    .unwrap();
+                    assert_eq!(found, Some(want), "term {term:?}");
+                }
+
+                // A term that is not indexed is not found.
+                let missing: &[u8] = if docs == 260 { b"zz" } else { b"a999" };
+                assert_eq!(
+                    seek_exact(
+                        &terms.tim,
+                        55,
+                        &terms.tip,
+                        root_fp,
+                        expected.index_options,
+                        false,
+                        missing,
+                    )
+                    .unwrap(),
+                    None,
+                    "missing {missing:?}"
+                );
             }
         }
     }
