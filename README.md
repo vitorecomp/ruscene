@@ -1,195 +1,218 @@
 # ruscene
 
-Ruscene is a Rust implementation of [Apache Lucene](https://lucene.apache.org/).
-It mirrors Lucene's package layout so the Rust and Java sources can be read side
-by side, while taking advantage of Rust's type system, error handling and
-performance.
+A Rust port of [Apache Lucene](https://lucene.apache.org/) 10.6.0: a search library that
+reads and writes Lucene's index files. ruscene is the engine under
+[rucene-search](https://github.com/vitorecomp/rucene-search), an OpenSearch-compatible
+server.
 
-The crate is organised the same way as Lucene's core:
+**Status: in progress.** A broad library exists and its own tests pass. It cannot yet
+exchange an index with Java Lucene, and no feature is verified against Java Lucene in the
+sense of the specification. The section [Status](#status) has the measured facts.
 
-| Module | Lucene package | Contents |
-|--------|----------------|----------|
-| `util` | `o.a.l.util` | value types, numeric primitives, FSTs, automata, BKD, packing |
-| `store` | `o.a.l.store` | the `Directory` abstraction and its IO primitives |
-| `analysis` | `o.a.l.analysis` | tokenizers, filters and analyzers (incl. Snowball, phonetics) |
-| `document` | `o.a.l.document` | the in-memory document/field model and field queries |
-| `facet` | `o.a.l.facet` | facet fields and counts over a result set |
-| `geo` | `o.a.l.geo` | geometry, coordinate encoding and shape parsing |
-| `codecs` | `o.a.l.codecs` | on-disk file formats and their codec framing |
-| `index` | `o.a.l.index` | index writing and reading |
-| `search` | `o.a.l.search` | queries, scoring, sorting, highlighting and ranked results |
-| `suggest` | `o.a.l.search.suggest` | weighted-completion suggesters built on FSTs |
+## What it is
 
-## Documentation
+ruscene aims to be a **complete port**: every feature of Lucene exists and gives the same
+results. It does not copy Lucene's classes. It keeps its own architecture and mirrors
+Lucene's package layout, so that the Rust and Java sources can be read side by side.
 
-The API documentation is available with `cargo doc` and is also hosted at
+The project has three aims:
 
--> <https://nobuffer.dev/links/ruscene-docs>
+- **Same behaviour.** For the same documents and the same request, ruscene returns what
+  Java Lucene returns: the same documents in the same order, the same tokens, the same
+  explanations.
+- **Same files.** An index written by ruscene opens in Java Lucene, and the reverse. The
+  two can share one index directory.
+- **Same speed, half the memory.** On the same machine ruscene must reach at least 95% of
+  Java Lucene's indexing and query throughput with at most half of its memory. An index
+  larger than RAM must work.
+
+## Status
+
+This section is the only part of the README that changes with the code. Whoever closes a
+work package updates it. Every number states how it was measured.
+
+The following table describes revision `19d6366` of 2026-12-02.
+[specs/03-baseline.md](specs/03-baseline.md) has the methods and the details.
+
+| Item | State |
+|---|---|
+| Code | One crate with 266 source files and 169,613 lines of Rust, two dependencies, no `unsafe` |
+| Tests | 1,658 pass and none fails (`cargo test --all-features`) |
+| Features with a namesake in the code | 567 of 2,060, which is 28% (`specs/tools/lucene_ledger.py`). A namesake shows where work started. It is not evidence of behaviour. |
+| Features verified against Java Lucene | 0 of 2,060. The oracle manifest that defines verification does not exist yet. |
+| Index interchange with Java Lucene | Fails in both directions. The interchange probe passes 5 of 12 checks (`specs/tools/interop-probe/run.sh`). |
+| Index on disk | A compound index written to `FsDirectory` does not open again. Other indices do. |
+| Engine | Search is eager, a reader holds its segments in memory, and the writer serves one thread |
+| File formats | Readers and writers for eleven formats of the default codec, with byte-level tests of their own |
+| Oracles | 25 scripts under `tools/` compare an area with Lucene 10.6.0. They run by hand, not in CI. |
+| Gates passed | None |
+| Speed and memory against Java Lucene | Not measured. `cargo bench` runs the repository's own harness, without a Java baseline. |
+| Open points awaiting the owner | 13, listed in the [decision log](specs/00-decisions.md#open-points) |
+
+## Roadmap
+
+The plan has no dates. Each milestone closes when its automated gate passes, and each
+engine gate from GE1 on produces a tagged pre-release.
+
+| Tag | Gate | What works |
+|---|---|---|
+| 0.2 | GE1 | Indices move between ruscene and Java Lucene in both directions |
+| 0.3 | GE2 | Readers that open without loading segments, on indices larger than memory |
+| 0.4 | GE3 | Streaming search with results equal to Java's and query speed at parity |
+| 0.5 | GE4 | Concurrent indexing, near-real-time readers, durable commits |
+| 0.6 | GE5 | Doc-values and points access for analytics |
+| 0.7 | GE6 | Vector search with index-compatible HNSW |
+| 0.8 | GE7 | Replication hooks |
+| 1.0 | G-1.0 | The complete port: every lane closed and every feature verified |
+
+Five lanes run beside the engine: analysis, the query modules, spatial, the other codecs,
+and the tools. With the engine they cover the 34 Lucene modules that have a function
+outside the Java build.
+
+## How it is verified
+
+- **Oracles.** For each feature, a Java program runs Lucene 10.6.0 and a Rust program
+  runs ruscene on the same cases. Both print a trace, and the traces must be equal. The
+  Java traces are checked in as fixtures, so `cargo test` needs no Java.
+- **Interchange.** Java's `CheckIndex` must find no problem in an index that ruscene
+  writes, and ruscene must open and search an index that Java writes.
+- **Differential search.** Generated indices and requests run on both sides, and whole
+  result lists are compared.
+- **Gates.** Scale, speed, and memory are measured against Java Lucene under the same
+  limits.
+
+A feature counts as done only when an oracle covers it. A type that carries a Lucene name
+does not count. The port is complete when every feature is verified or carries a
+registered deviation, every gate passes, and rucene-search's engine contract passes.
+
+## Build and test
+
+```console
+$ cargo build
+$ cargo test
+```
+
+The CI workflow runs `cargo fmt --all --check`, Clippy with warnings as errors, and
+`cargo test --all-features`.
+
+The interchange probe needs a JDK of version 21 or newer:
+
+```console
+$ specs/tools/interop-probe/run.sh
+```
+
+Each oracle script under `tools/` states its usage in its header. The scripts expect a
+JDK unpacked at `target/jdk-21.0.13.1+2` and `lucene-core-10.6.0.jar` under
+`target/lucene-jar`.
 
 ## Example
 
-A simple storage round trip:
+The following program indexes two documents and runs a term query:
 
 ```rust
-use ruscene::store::{DataInput, DataOutput, Directory, IOContext, RamDirectory};
 use ruscene::Result;
+use ruscene::document::{Document, Field};
+use ruscene::index::{IndexReader, IndexWriter, IndexWriterConfig};
+use ruscene::search::{IndexSearcher, TermQuery};
+use ruscene::store::RamDirectory;
 
 fn main() -> Result<()> {
     let directory = RamDirectory::new();
-
-    {
-        let mut output = directory.create_output("demo.bin", IOContext::DEFAULT)?;
-        output.write_int(0x0102_0304)?;
-        output.write_string("Ruscene")?;
-        output.close()?;
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for (title, body) in [("First", "the quick brown fox"), ("Second", "the lazy dog")] {
+        let mut document = Document::new();
+        document.add(Field::text("body", body));
+        document.add(Field::stored("title", title));
+        writer.add_document(document)?;
     }
+    writer.commit()?;
+    writer.close()?;
 
-    let mut input = directory.open_input("demo.bin", IOContext::DEFAULT)?;
-    println!("magic {:#010x}, name {:?}", input.read_int()?, input.read_string()?);
+    let searcher = IndexSearcher::new(IndexReader::open(Box::new(directory))?);
+    let hits = searcher.search(&TermQuery::new("body", "fox"), 10)?;
+    for hit in &hits.score_docs {
+        let title = searcher.reader().stored_field(hit.doc, "title");
+        println!("{title:?} scored {:.3}", hit.score);
+    }
     Ok(())
 }
 ```
 
-A runnable version lives in `cargo run --example store_roundtrip`, which also
-shows the `util::packed` bit-packing and the checksum framing working together.
+The repository has 28 runnable examples. `cargo run --example` lists them. Three show the
+library: `store_roundtrip`, `index_roundtrip`, and `search`. Two run a stemmer, and the
+others are the Rust halves of oracles.
 
-A full indexing round trip lives in `cargo run --example index_roundtrip`:
-documents are analyzed and written to an inverted index by `IndexWriter`, then
-read back through `IndexReader` (stored fields, postings and term lookup).
+## Layout
 
-Queries and ranking are shown in `cargo run --example search`: the same index is
-searched with `TermQuery`, `PhraseQuery` and `BooleanQuery`, with hits ranked by
-`BM25Similarity` through `IndexSearcher`.
+The crate mirrors Lucene's packages:
 
-Run `cargo run --example` with no argument to list all 28 examples, each of
-which demonstrates one area of the port.
+| Module | Lucene package | Content |
+|---|---|---|
+| `util` | `org.apache.lucene.util` | Value types, numeric primitives, FSTs, automata, point trees, packed integers |
+| `store` | `org.apache.lucene.store` | The `Directory` abstraction and its inputs and outputs |
+| `analysis` | `org.apache.lucene.analysis` | Tokenizers, filters, and analyzers, including Snowball and phonetic encoders |
+| `document` | `org.apache.lucene.document` | The document and field model, and the queries of field types |
+| `geo` | `org.apache.lucene.geo` | Geometry, coordinate encoding, and shape parsing |
+| `codecs` | `org.apache.lucene.codecs` | File formats and their framing |
+| `index` | `org.apache.lucene.index` | Index writing and reading |
+| `search` | `org.apache.lucene.search` | Queries, scoring, sorting, highlighting, spell checking, and ranked results |
+| `suggest` | `org.apache.lucene.search.suggest` | Suggesters built on FSTs |
+| `facet` | `org.apache.lucene.facet` | Facet fields and counts |
 
-## Benchmarks
+The plan turns this crate into a Cargo workspace with one crate per Lucene module. Today's
+module paths keep working. [docs/architecture.md](docs/architecture.md#workspace) shows
+the target layout.
 
-`cargo bench` runs the dependency-free `index_search` harness: it builds a
-deterministic corpus, indexes it, then times the read path (term, phrase and
-boolean queries), reporting throughput and mean latency.
+## Documents
 
-```console
-$ cargo bench
-ruscene benchmarks: 50000 documents, 2000 queries per search
+### Specification
 
-index: add_document             50000 ops in   0.352s  = 142045 ops/s  (7.04µs/op)
-index: commit                   50000 ops in   0.043s  = 1162790 ops/s  (860ns/op)
-search: term                     2000 ops in   1.764s  = 1133 ops/s  (882.342µs/op)
-search: phrase                   2000 ops in   4.324s  = 462 ops/s  (2.161729ms/op)
-search: boolean                  2000 ops in   4.290s  = 466 ops/s  (2.145239ms/op)
-```
+The [`specs/`](specs/README.md) folder is normative.
 
-The corpus size and the number of timed queries are configurable with
-`RUSCENE_BENCH_DOCS` and `RUSCENE_BENCH_QUERIES`.
+| Document | Content |
+|---|---|
+| [Decision log](specs/00-decisions.md) | Every decision, proposed default, and open point |
+| [Product specification](specs/01-product-spec.md) | Goals, the meaning of "complete", requirements, releases, risks |
+| [Scope](specs/02-scope.md) | Every Lucene module and the form in which it is ported |
+| [Baseline](specs/03-baseline.md) | What the code does today, as measured |
+| [Feature ledger](specs/04-feature-ledger.md) | The list of Lucene's features and how each one is counted |
+| [Formats](specs/05-formats.md) | The index files, and what interchange with Java Lucene requires |
+| [Engine requirements](specs/06-engine-requirements.md) | What the engine must be able to do, and the levels rucene-search needs |
+| [Conformance](specs/07-conformance.md) | How behaviour, interchange, scale, speed, and safety are verified |
+| [Plan for the engine](specs/08-plan-engine.md) | Milestones and work packages of the engine lane |
+| [Plan for the other modules](specs/09-plan-breadth.md) | Work packages of the five breadth lanes |
 
-## Lucene integration
+### Explanation
 
-Ruscene is validated against Lucene itself. Each ported area has an oracle: a
-small Java program under `tools/` that runs the reference Lucene implementation
-and prints a canonical trace, plus a matching `*_oracle` example under
-`examples/` that produces the same trace from ruscene. Running both and diffing
-the output pins behaviour to Lucene, release by release.
+The [`docs/`](docs) folder explains the specification.
 
-For example:
+| Document | Content |
+|---|---|
+| [Architecture](docs/architecture.md) | Crates, layers, how the engine works today and at the target |
+| [Design](docs/design.md) | How each part of the engine meets its requirements |
+| [Technical references](docs/technical-references.md) | Lucene sources by topic, papers, standards, and candidate crates |
+| [Best practices](docs/best-practices.md) | Working rules for everyone who changes this repository |
+| [Benchmarks](docs/benchmarks.md) | Measurement method, pass rules, and results |
 
-```console
-$ cargo run --example doc_values_query_oracle -- --generate > ruscene.txt
-$ tools/document/java_oracle.sh DocValuesQueryOracle > lucene.txt
-$ diff ruscene.txt lucene.txt
-```
+Coding agents start at [AGENTS.md](AGENTS.md).
 
-The analysis, phonetics, suggesters, geo and document areas all have oracles in
-`tools/`.
+### API documentation
 
-### On-disk formats
+`cargo doc` builds the API documentation. A hosted copy is at
+<https://nobuffer.dev/links/ruscene-docs>.
 
-The codec *framing* follows Lucene: every file is wrapped in a versioned header
-and a CRC32 footer by `codecs::codec_util`, and the compound-file container is
-Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
-per-segment formats, and the first concrete codec, `codecs::Lucene104Codec`, is
-registered under Lucene's own name.
+## Contributing
 
-Eleven formats are ported to Lucene's exact byte layout and covered by
-byte-for-byte tests that compare a real commit's files against the documented
-layout:
+Contributions are welcome through issues and pull requests. Read
+[docs/best-practices.md](docs/best-practices.md) first. The engine comes first in the
+plan, so changes to the Lucene core are merged with priority.
 
-- live docs (`.liv`, `Lucene90LiveDocs`): the live/deleted bitmap with its
-  base-36 generation suffix;
-- norms (`.nvd`/`.nvm`, `Lucene90NormsData`/`Lucene90NormsMetadata`): the
-  dense/sparse metadata entries, the `IndexedDISI` doc-set encoding in
-  `codecs::indexed_disi`, and the minimal-width value blocks;
-- doc values (`.dvd`/`.dvm`/`.dvp`,
-  `Lucene90DocValuesData`/`Lucene90DocValuesMetadata`/`Lucene90DocValuesDISI`):
-  all five value types (numeric, binary, sorted, sorted set, sorted numeric),
-  the GCD/table/block numeric encodings with their jump tables, the LZ4 term
-  dictionary (`codecs::lucene90_doc_values`, built on `util::lz4`), the
-  monotonic address tables and the sparse presence `IndexedDISI` in `.dvp`;
-- stored fields (`.fdt`/`.fdx`/`.fdm`,
-  `Lucene90StoredFieldsFastData`/`Lucene90FieldsIndexIdx`/`Lucene90FieldsIndexMeta`):
-  chunked documents compressed with LZ4 against a preset dictionary
-  (`codecs::lucene90_stored_fields`, built on `util::lz4`), the packed
-  per-document integer arrays, and the two `DirectMonotonic` chunk indexes;
-- term vectors (`.tvd`/`.tvx`/`.tvm`,
-  `Lucene90TermVectorsData`/`Lucene90TermVectorsIndexIdx`/`Lucene90TermVectorsIndexMeta`):
-  chunked documents with their distinct field numbers, per-field flags and
-  packed term metadata, the LZ4-compressed term suffixes
-  (`codecs::lucene90_term_vectors`, built on `util::lz4` and
-  `util::block_packed`), and the monotonic chunk index;
-- field infos (`.fnm`, `Lucene94FieldInfos`): one entry per field, in field
-  number order, carrying its flags, index options, doc values type and
-  generation, its codec attributes, and the structured point and vector
-  descriptions;
-- points (`.kdd`/`.kdi`/`.kdm`,
-  `Lucene90PointsFormatData`/`Index`/`Meta`): the BKD tree in `util::bkd`, with
-  its leaf common-prefix and cardinality compression, prefix-coded packed
-  index, the `DocIdsWriter` doc-id encodings, and the per-field metadata that
-  records the tree shape and absolute file pointers;
-- postings (`.doc`/`.pos`/`.pay`/`.psm`,
-  `Lucene104PostingsWriter{Doc,Pos,Pay,Meta}`): the packed 256-document blocks
-  with their competitive impacts, `ForUtil`/`PForUtil` doc and frequency
-  encodings, the level-1 and level-0 skip records (which the streaming reader
-  follows to `advance` across whole blocks), the packed positions, and the
-  payload lengths/bytes that full position blocks keep in `.pay` (with the
-  trailing partial block interleaved into `.pos`);
-- term dictionary (`.tim`/`.tip`/`.tmd`,
-  `BlockTreeTermsDict`/`BlockTreeTermsIndex`/`BlockTreeTermsMeta`): the
-  Lucene103 block tree, with its shared-prefix blocks, the `.tip` trie and its
-  floor splits, the run-length-coded term statistics, the LZ4 and
-  `LowercaseAsciiCompression` suffix blobs, and each term's postings term state
-  (byte pointers into `.doc`/`.pos`/`.pay`);
-- segment info (`.si`, `Lucene90SegmentInfo`): the writer version and minimum
-  contributing version, the document count, the compound and block flags, the
-  diagnostics and codec attributes, and the file set;
-- commit point (`segments_N`, codec `segments`, format version 11): the commit
-  Lucene version, index-created major, version, name counter, the minimum
-  segment version, and one entry per segment (name, id, codec, deletion
-  generation and count, the field-infos and doc-values generations, and the
-  per-commit id), plus the commit user data.
+## References and licence
 
-Both segment-level files are read back by Lucene 10.6's own
-`SegmentInfos.readLatestCommit`, so a ruscene commit's metadata is
-interchangeable with Lucene's; their byte-for-byte tests pin the payload to
-goldens taken from `tools/index/SegmentInfoOracle.java`.
+ruscene follows Apache Lucene 10.6.0, tag `releases/lucene/10.6.0`, which is licensed
+under Apache-2.0.
 
-## Testing
+ruscene is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
-```console
-$ cargo test
-```
-
-The suite covers every module and each oracle, and the CI workflow
-(`.github/workflows/ci.yml`) enforces `cargo fmt --check`, `cargo clippy -D
-warnings` and `cargo test`.
-
-## Contribution
-
-All contributions are welcome. Organising the issues for a smoother on-ramp is
-still on the list, so feel free to propose features through issues and pull
-requests. The initial focus is the Lucene core, so merges are prioritised with
-that in mind.
-
-## License
-
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+ruscene is not affiliated with the Apache Software Foundation. "Apache Lucene" is a
+trademark of that foundation.
