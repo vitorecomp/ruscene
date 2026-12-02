@@ -75,6 +75,8 @@ pub struct FieldTerms {
     pub field_number: i32,
     /// The field's index options, which select freqs/positions.
     pub index_options: IndexOptions,
+    /// Whether the field stores per-position payloads.
+    pub has_payloads: bool,
     /// The terms in ascending byte order.
     pub terms: Vec<Term>,
     /// Number of documents that have this field.
@@ -734,6 +736,7 @@ fn encode_term(
     last: &mut TermState,
     absolute: bool,
     write_positions: bool,
+    write_payloads: bool,
 ) -> Result<()> {
     if absolute {
         *last = TermState {
@@ -760,6 +763,9 @@ fn encode_term(
     }
     if write_positions {
         out.write_vlong((state.pos_start_fp - last.pos_start_fp) as i64)?;
+        if write_payloads {
+            out.write_vlong((state.pay_start_fp - last.pay_start_fp) as i64)?;
+        }
     }
     if write_positions && state.last_pos_block_offset != -1 {
         out.write_vlong(state.last_pos_block_offset)?;
@@ -780,6 +786,7 @@ struct TermsWriter<'a> {
     tim_header_length: u64,
     write_freqs: bool,
     write_positions: bool,
+    write_payloads: bool,
 }
 
 impl<'a> TermsWriter<'a> {
@@ -803,6 +810,7 @@ impl<'a> TermsWriter<'a> {
             tim_header_length,
             write_freqs,
             write_positions,
+            write_payloads: field.has_payloads,
         }
     }
 
@@ -1010,6 +1018,7 @@ impl TermsWriter<'_> {
                         &mut self.last_state,
                         absolute,
                         self.write_positions,
+                        self.write_payloads,
                     )?;
                     absolute = false;
                 }
@@ -1264,6 +1273,8 @@ fn decode_term(
         }
         if state.total_term_freq > 256 {
             state.last_pos_block_offset = read_vlong(tim, cursor) as i64;
+        } else {
+            state.last_pos_block_offset = -1;
         }
     }
 }
@@ -1643,6 +1654,7 @@ mod tests {
     use super::*;
     use crate::codecs::lucene104_postings::{self, TermPostingsMetadata};
     use crate::codecs::postings::{FieldPostings, Posting};
+    use crate::util::BytesRef;
     use std::collections::BTreeMap;
 
     /// Oracle vector: 52 terms, 260 docs, one term per doc (`Lucene 10.6.0`).
@@ -1660,6 +1672,94 @@ mod tests {
         (0..hex.len() / 2)
             .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
             .collect()
+    }
+
+    /// The payload corpus: term `a` in 260 docs whose payload length is `d % 3`,
+    /// then a singleton term `b` with three positioned payloads. Matches the
+    /// postings payload oracle.
+    fn payload_corpus() -> FieldPostings {
+        let a = (0..260i32)
+            .map(|doc| {
+                let length = (doc % 3) as usize;
+                let payload = if length == 0 {
+                    None
+                } else {
+                    Some(BytesRef::from_slice(
+                        &(0..length)
+                            .map(|j| (doc + j as i32) as u8)
+                            .collect::<Vec<u8>>(),
+                    ))
+                };
+                Posting {
+                    doc,
+                    freq: 1,
+                    positions: vec![0],
+                    payloads: vec![payload],
+                }
+            })
+            .collect();
+        let b = vec![Posting {
+            doc: 260,
+            freq: 3,
+            positions: vec![0, 1, 2],
+            payloads: vec![
+                None,
+                Some(BytesRef::from_slice(&[7, 8])),
+                Some(BytesRef::from_slice(&[9])),
+            ],
+        }];
+        let mut terms = BTreeMap::new();
+        terms.insert("a".to_string(), a);
+        terms.insert("b".to_string(), b);
+        FieldPostings {
+            field_number: 0,
+            has_positions: true,
+            has_payloads: true,
+            terms,
+        }
+    }
+
+    /// Oracle vector for [`payload_corpus`] (`Lucene 10.6.0`).
+    const PAY_TIM: &str = "0514616205010588040002020a7e3f3f022884020ec202";
+    const PAY_TIP: &str = "20370000000000000000";
+    const PAY_TMD: &str = "0100028702850285020161016238004252000000000000005e00000000000000";
+
+    #[test]
+    fn terms_dict_payload_matches_lucene() {
+        let postings = payload_corpus();
+        let files = lucene104_postings::write_all(
+            std::slice::from_ref(&postings),
+            [63, 63, 63],
+            true,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let expected = field_terms(&postings, &files.terms[&0], 261);
+        let terms = write_terms(std::slice::from_ref(&expected), [55, 56, 55]).unwrap();
+        assert_eq!(terms.tim, decode(PAY_TIM), ".tim body");
+        assert_eq!(terms.tip, decode(PAY_TIP), ".tip body");
+        assert_eq!(terms.tmd, decode(PAY_TMD), ".tmd body");
+
+        // And the reader recovers both terms with their payload pointers.
+        let mut options = BTreeMap::new();
+        options.insert(
+            0,
+            FieldOptions {
+                index_options: expected.index_options,
+                has_payloads: true,
+            },
+        );
+        let reader =
+            BlockTreeTermsReader::open(terms.tim, 55, terms.tip, 56, &terms.tmd, options).unwrap();
+        let got = reader.terms(0).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, b"a");
+        assert_eq!(got[0].1, expected.terms[0].state);
+        assert_eq!(got[1].0, b"b");
+        assert_eq!(got[1].1, expected.terms[1].state);
+        // The pay pointer is recorded (it is the first term, so it is absolute).
+        assert!(got[0].1.pay_start_fp > 0);
+        assert!(got[1].1.pay_start_fp > got[0].1.pay_start_fp);
     }
 
     fn vocab_ab() -> Vec<String> {
@@ -1739,6 +1839,7 @@ mod tests {
             } else {
                 IndexOptions::DocsAndFreqs
             },
+            has_payloads: postings.has_payloads,
             terms,
             doc_count,
             min_term,
