@@ -111,7 +111,7 @@ Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
 per-segment formats, and the first concrete codec, `codecs::Lucene90Codec`, is
 registered under Lucene's own name.
 
-Six formats are ported to Lucene's exact byte layout and covered by
+Seven formats are ported to Lucene's exact byte layout and covered by
 byte-for-byte tests that compare a real commit's files against the documented
 layout:
 
@@ -140,12 +140,17 @@ layout:
 - field infos (`.fnm`, `Lucene94FieldInfos`): one entry per field, in field
   number order, carrying its flags, index options, doc values type and
   generation, its codec attributes, and the structured point and vector
-  descriptions.
+  descriptions;
+- points (`.kdd`/`.kdi`/`.kdm`,
+  `Lucene90PointsFormatData`/`Index`/`Meta`): the BKD tree in `util::bkd`, with
+  its leaf common-prefix and cardinality compression, prefix-coded packed
+  index, the `DocIdsWriter` doc-id encodings, and the per-field metadata that
+  records the tree shape and absolute file pointers.
 
-The remaining per-segment formats (postings, terms dictionary and points) are
+The remaining per-segment formats (postings and the terms dictionary) are
 still ruscene-native layouts — they read back what ruscene wrote, and are
 covered by round-trip tests, but they are not yet byte-compatible with Lucene's
-own files. Each follows the pattern established by the six above: port it to
+own files. Each follows the pattern established by the seven above: port it to
 Lucene's layout, register its codec names on `Lucene90Codec`, and add a
 byte-for-byte test.
 

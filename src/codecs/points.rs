@@ -4,22 +4,47 @@
 //! that range queries can be answered from an index instead of a linear scan.
 //! Each field is stored as one [`BKDReader`] tree.
 //!
-//! The pairing mirrors Lucene: a `.dii` **index** file lists each field's tree
-//! location and shape, and a `.dim` **data** file holds the concatenated trees.
-//! The layout is this port's own-native serialization, not Lucene's byte
-//! compatible framing.
+//! The pairing mirrors Lucene: a `.kdd` **data** file holds the leaf blocks, a
+//! `.kdi` **index** file holds each field's packed inner-node index, and a
+//! `.kdm` **metadata** file records each field's tree shape and file pointers.
+//! The layout is Lucene's byte-compatible BKD framing.
 
 use std::collections::BTreeMap;
 
+use crate::codecs::codec_util::{footer_length, index_header_length};
 use crate::error::{Error, Result};
-use crate::store::{ByteArrayDataInput, ByteArrayDataOutput, DataInput, DataOutput};
-use crate::util::bkd::{BKDConfig, BKDReader, BKDWriter, IntersectVisitor};
+use crate::util::bkd::{BKDConfig, BKDReader, BKDWriter};
 
-/// Codec name recorded in the `.dim` header.
-pub const POINTS_CODEC: &str = "RuscenePoints";
-
-/// Format version recorded in the `.dim` header.
+/// Codec name recorded in the `.kdd` data header.
+pub const POINTS_DATA_CODEC: &str = "Lucene90PointsFormatData";
+/// Codec name recorded in the `.kdi` index header.
+pub const POINTS_INDEX_CODEC: &str = "Lucene90PointsFormatIndex";
+/// Codec name recorded in the `.kdm` metadata header.
+pub const POINTS_META_CODEC: &str = "Lucene90PointsFormatMeta";
+/// Format version recorded in every points header.
 pub const POINTS_VERSION: i32 = 1;
+
+/// The `.kdd` file extension.
+pub const DATA_EXTENSION: &str = "kdd";
+/// The `.kdi` file extension.
+pub const INDEX_EXTENSION: &str = "kdi";
+/// The `.kdm` file extension.
+pub const META_EXTENSION: &str = "kdm";
+
+/// The length of the `.kdd` data file header.
+pub fn data_header_len() -> u64 {
+    index_header_length(POINTS_DATA_CODEC, "")
+}
+
+/// The length of the `.kdi` index file header.
+pub fn index_header_len() -> u64 {
+    index_header_length(POINTS_INDEX_CODEC, "")
+}
+
+/// The length of the `.kdm` metadata file header.
+pub fn meta_header_len() -> u64 {
+    index_header_length(POINTS_META_CODEC, "")
+}
 
 /// One field's points, ready to be written.
 #[derive(Clone, Debug)]
@@ -32,42 +57,46 @@ pub struct FieldPoints {
     pub points: Vec<(Vec<u8>, i32)>,
 }
 
-/// The two payloads a points write produces.
+/// The three payloads a points write produces, framing excluded.
 #[derive(Clone, Debug)]
 pub struct PointsFiles {
-    /// The `.dii` index payload (framing excluded).
-    pub dii: Vec<u8>,
-    /// The `.dim` data payload (framing excluded).
-    pub dim: Vec<u8>,
+    /// The `.kdd` data payload (leaf blocks).
+    pub kdd: Vec<u8>,
+    /// The `.kdi` index payload (packed inner-node index).
+    pub kdi: Vec<u8>,
+    /// The `.kdm` metadata payload (per-field `BKD` blocks and the trailer).
+    pub kdm: Vec<u8>,
 }
 
-/// Encodes `fields` into a points index and data payload.
+/// Encodes `fields` into the points data, index and metadata payloads.
 pub fn write_all(fields: &[FieldPoints]) -> Result<PointsFiles> {
-    let mut dim = Vec::new();
-    let mut dii = ByteArrayDataOutput::new();
-    dii.write_vint(fields.len() as i32)?;
+    let data_header = data_header_len();
+    let index_header = index_header_len();
+    let mut kdd = Vec::new();
+    let mut kdi = Vec::new();
+    let mut kdm = Vec::new();
     for field in fields {
+        let data_start_fp = data_header + kdd.len() as u64;
+        let index_start_fp = index_header + kdi.len() as u64;
         let mut writer = BKDWriter::new(field.config)?;
         for (value, doc) in &field.points {
             writer.add(value, *doc)?;
         }
-        let reader = writer.build()?;
-        let bytes = reader.bytes();
-        let offset = dim.len() as u64;
-        dim.extend_from_slice(bytes);
-
-        dii.write_vint(field.field_number)?;
-        dii.write_vint(field.config.num_dims as i32)?;
-        dii.write_vint(field.config.bytes_per_dim as i32)?;
-        dii.write_vlong(offset as i64)?;
-        dii.write_vlong(bytes.len() as i64)?;
-        dii.write_vlong(reader.point_count() as i64)?;
-        dii.write_vlong(reader.doc_count() as i64)?;
+        if field.points.is_empty() {
+            continue;
+        }
+        let tree = writer.build_tree(data_start_fp, index_start_fp)?;
+        kdd.extend_from_slice(&tree.data);
+        kdi.extend_from_slice(&tree.index);
+        kdm.extend_from_slice(&field.field_number.to_le_bytes());
+        kdm.extend_from_slice(&tree.meta);
     }
-    Ok(PointsFiles {
-        dii: dii.into_bytes(),
-        dim,
-    })
+    let index_length = index_header + kdi.len() as u64 + footer_length();
+    let data_length = data_header + kdd.len() as u64 + footer_length();
+    kdm.extend_from_slice(&(-1i32).to_le_bytes());
+    kdm.extend_from_slice(&(index_length as i64).to_le_bytes());
+    kdm.extend_from_slice(&(data_length as i64).to_le_bytes());
+    Ok(PointsFiles { kdd, kdi, kdm })
 }
 
 /// Reads the points index built by [`write_all`].
@@ -76,48 +105,32 @@ pub struct PointsReader {
 }
 
 impl PointsReader {
-    /// Opens a reader over a `.dii` index payload and `.dim` data payload.
-    pub fn open(dii: &[u8], dim: &[u8]) -> Result<PointsReader> {
-        let mut input = ByteArrayDataInput::new(dii.to_vec());
-        let field_count = input.read_vint()?;
-        if field_count < 0 {
-            return Err(Error::corrupt(format!(
-                "negative points field count: {field_count}"
-            )));
-        }
+    /// Opens a reader over the `.kdi`/`.kdd` files and the `.kdm` payload.
+    ///
+    /// The metadata's file pointers are absolute, so `kdi`/`kdd` must be the
+    /// whole files including their headers. `kdm_payload` is the metadata body
+    /// with its own index header and footer stripped.
+    pub fn open(kdi: &[u8], kdd: &[u8], kdm_payload: &[u8]) -> Result<PointsReader> {
         let mut readers = BTreeMap::new();
-        for _ in 0..field_count {
-            let field_number = input.read_vint()?;
-            let num_dims = input.read_vint()?;
-            let bytes_per_dim = input.read_vint()?;
-            let offset = input.read_vlong()?;
-            let length = input.read_vlong()?;
-            let point_count = input.read_vlong()?;
-            let doc_count = input.read_vlong()?;
-            if num_dims <= 0 || bytes_per_dim <= 0 {
+        let mut pos = 0usize;
+        loop {
+            if pos + 4 > kdm_payload.len() {
+                return Err(Error::corrupt("truncated points metadata"));
+            }
+            let field_number = i32::from_le_bytes(kdm_payload[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            if field_number == -1 {
+                break;
+            }
+            if field_number < 0 {
                 return Err(Error::corrupt(format!(
-                    "invalid points config for field {field_number}: {num_dims} dims x {bytes_per_dim} bytes"
+                    "illegal points field number: {field_number}"
                 )));
             }
-            let config = BKDConfig::new(num_dims as usize, bytes_per_dim as usize);
-            config.validate()?;
-            let offset = offset.max(0) as usize;
-            let length = length.max(0) as usize;
-            let end = offset
-                .checked_add(length)
-                .ok_or_else(|| Error::corrupt("points tree offset overflows"))?;
-            if end > dim.len() {
-                return Err(Error::corrupt("points tree extends past the data file"));
-            }
-            readers.insert(
-                field_number,
-                BKDReader::from_bytes(
-                    dim[offset..end].to_vec(),
-                    config,
-                    point_count.max(0) as usize,
-                    doc_count.max(0) as usize,
-                ),
-            );
+            let (reader, consumed) =
+                BKDReader::open_with_len(&kdm_payload[pos..], kdi.to_vec(), kdd.to_vec())?;
+            pos += consumed;
+            readers.insert(field_number, reader);
         }
         Ok(PointsReader { readers })
     }
@@ -159,12 +172,10 @@ impl PointsReader {
     /// Walks the tree of `field_number` with a cell-aware visitor.
     ///
     /// Returns `false` when the field has no points index (nothing is visited).
-    /// Unlike [`intersect`](PointsReader::intersect), which only answers a box,
-    /// this lets the visitor decide how each cell relates to an arbitrary query.
     pub fn intersect_visitor(
         &self,
         field_number: i32,
-        visitor: &mut impl IntersectVisitor,
+        visitor: &mut impl crate::util::bkd::IntersectVisitor,
     ) -> bool {
         match self.readers.get(&field_number) {
             Some(reader) => {
@@ -181,10 +192,16 @@ mod tests {
     use super::*;
     use crate::util::numeric::{int_to_sortable_bytes, sortable_bytes_to_int};
 
-    fn field(field_number: i32, values: &[i32]) -> FieldPoints {
+    fn decode(hex: &str) -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn field(field_number: i32, values: &[i32], max_leaf: usize) -> FieldPoints {
         FieldPoints {
             field_number,
-            config: BKDConfig::new(1, 4).with_max_points_in_leaf(4),
+            config: BKDConfig::new(1, 4).with_max_points_in_leaf(max_leaf),
             points: values
                 .iter()
                 .enumerate()
@@ -194,10 +211,36 @@ mod tests {
     }
 
     #[test]
+    fn three_points_match_lucene_byte_for_byte() {
+        let files = write_all(&[field(0, &[10, 20, 30], 512)]).unwrap();
+        assert_eq!(
+            files.kdd,
+            decode("03fe0003800000000a0114011e01"),
+            "kdd body"
+        );
+        assert_eq!(files.kdi, decode("32"), "kdi body");
+        assert_eq!(
+            files.kdm,
+            decode(concat!(
+                "000000003fd76c1703424b440000000a0101800404018000000a8000001e",
+                "03030132000000000000003300000000000000ffffffff4400000000000000",
+                "5000000000000000"
+            )),
+            "kdm body"
+        );
+    }
+
+    #[test]
     fn round_trips_and_answers_range_queries() {
         let values: Vec<i32> = (0..300).map(|i| (i * 37) % 101 - 50).collect();
-        let files = write_all(&[field(0, &values), field(3, &values)]).unwrap();
-        let reader = PointsReader::open(&files.dii, &files.dim).unwrap();
+        let files = write_all(&[field(0, &values, 512), field(3, &values, 16)]).unwrap();
+        // The metadata records absolute file pointers, so pad the payloads with
+        // the index headers a real `.kdi`/`.kdd` file would carry.
+        let mut kdi = vec![0u8; index_header_len() as usize];
+        kdi.extend_from_slice(&files.kdi);
+        let mut kdd = vec![0u8; data_header_len() as usize];
+        kdd.extend_from_slice(&files.kdd);
+        let reader = PointsReader::open(&kdi, &kdd, &files.kdm).unwrap();
 
         assert_eq!(reader.field_count(), 2);
         assert_eq!(reader.field_numbers().collect::<Vec<_>>(), vec![0, 3]);
@@ -227,7 +270,6 @@ mod tests {
             }
         }
 
-        // A field with no index is reported as absent.
         let mut seen = 0;
         assert!(!reader.intersect(
             99,
@@ -244,21 +286,8 @@ mod tests {
     #[test]
     fn empty_points_produce_an_empty_reader() {
         let files = write_all(&[]).unwrap();
-        let reader = PointsReader::open(&files.dii, &files.dim).unwrap();
+        let reader = PointsReader::open(&files.kdi, &files.kdd, &files.kdm).unwrap();
         assert_eq!(reader.field_count(), 0);
         assert_eq!(reader.field_numbers().count(), 0);
-    }
-
-    #[test]
-    fn corrupt_index_is_rejected() {
-        // A tree that runs past the data payload.
-        let values: Vec<i32> = (0..10).collect();
-        let files = write_all(&[field(0, &values)]).unwrap();
-        assert!(PointsReader::open(&files.dii, &[]).is_err());
-
-        // A negative field count.
-        let mut bad = ByteArrayDataOutput::new();
-        bad.write_vint(-1).unwrap();
-        assert!(PointsReader::open(&bad.into_bytes(), &files.dim).is_err());
     }
 }

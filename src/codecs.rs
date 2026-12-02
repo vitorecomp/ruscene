@@ -53,7 +53,10 @@ pub use lucene90_doc_values::{
 };
 pub use lucene90_term_vectors::{TermVector, TermVectorTerm};
 pub use norms::{NORMS_DATA_CODEC, NORMS_METADATA_CODEC, NORMS_VERSION};
-pub use points::{FieldPoints, POINTS_CODEC, POINTS_VERSION, PointsFiles, PointsReader};
+pub use points::{
+    FieldPoints, POINTS_DATA_CODEC, POINTS_INDEX_CODEC, POINTS_META_CODEC, POINTS_VERSION,
+    PointsFiles, PointsReader,
+};
 pub use postings::{
     FieldPostings, POSTINGS_CODEC, POSTINGS_VERSION, Posting, PostingsEnum, PostingsFiles,
     PostingsReader, TermInfo,

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    CompoundDirectory, DocValuesColumn, FOOTER_LENGTH, POINTS_CODEC, POINTS_VERSION,
+    CompoundDirectory, DocValuesColumn, FOOTER_LENGTH, POINTS_META_CODEC, POINTS_VERSION,
     POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, Posting, PostingsEnum, PostingsReader,
     TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
     VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
@@ -49,6 +49,18 @@ fn read_framed_payload(
     input.read_bytes(&mut payload)?;
     check_footer(&mut input)?;
     Ok(payload)
+}
+
+/// Reads a whole file, header and footer included.
+///
+/// Points metadata records absolute file pointers, so the `.kdd` and `.kdi`
+/// files must be kept whole for those pointers to resolve.
+fn read_whole_file(directory: &dyn Directory, name: &str) -> Result<Vec<u8>> {
+    let mut input = directory.open_input(name, IOContext::DEFAULT)?;
+    let length = input.length();
+    let mut bytes = vec![0u8; length as usize];
+    input.read_bytes(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Reads a doc values data file whole, verifying its header and CRC footer.
@@ -335,22 +347,17 @@ impl SegmentReader {
             BTreeMap::new()
         };
 
-        let points = if directory.file_exists(&format!("{name}.dii")) {
-            let dii = read_framed_payload(
+        let points = if directory.file_exists(&format!("{name}.kdm")) {
+            let kdm = read_framed_payload(
                 directory,
-                &format!("{name}.dii"),
+                &format!("{name}.kdm"),
                 id,
-                POINTS_CODEC,
+                POINTS_META_CODEC,
                 POINTS_VERSION,
             )?;
-            let dim = read_framed_payload(
-                directory,
-                &format!("{name}.dim"),
-                id,
-                POINTS_CODEC,
-                POINTS_VERSION,
-            )?;
-            Some(PointsReader::open(&dii, &dim)?)
+            let kdi = read_whole_file(directory, &format!("{name}.kdi"))?;
+            let kdd = read_whole_file(directory, &format!("{name}.kdd"))?;
+            Some(PointsReader::open(&kdi, &kdd, &kdm)?)
         } else {
             None
         };

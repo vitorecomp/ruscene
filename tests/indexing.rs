@@ -2374,3 +2374,67 @@ fn field_infos_file_is_byte_for_byte_lucene94() {
         DocValuesType::Numeric
     );
 }
+
+#[test]
+fn points_files_are_byte_for_byte_lucene90() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for value in [10, 20, 30] {
+        let mut document = Document::new();
+        document.add(Field::int_point("num", value));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let read_file = |suffix: &str| -> Vec<u8> {
+        let name = directory
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|name| name.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no {suffix} file was written"));
+        let mut input = directory.open_input(&name, IOContext::DEFAULT).unwrap();
+        let mut bytes = vec![0u8; input.length() as usize];
+        input.read_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let kdd = read_file(".kdd");
+    let kdi = read_file(".kdi");
+    let kdm = read_file(".kdm");
+
+    let kdd_header = read_index_header(&mut ByteArrayDataInput::new(kdd.clone())).unwrap();
+    let kdi_header = read_index_header(&mut ByteArrayDataInput::new(kdi.clone())).unwrap();
+    let kdm_header = read_index_header(&mut ByteArrayDataInput::new(kdm.clone())).unwrap();
+    // Codec names, exactly as `Lucene90PointsFormat` writes them.
+    assert_eq!(&kdd_header[5..29], b"Lucene90PointsFormatData");
+    assert_eq!(&kdi_header[5..30], b"Lucene90PointsFormatIndex");
+    assert_eq!(&kdm_header[5..29], b"Lucene90PointsFormatMeta");
+    // Version 1, big-endian, and one shared segment id.
+    assert_eq!(&kdd_header[29..33], &1i32.to_be_bytes());
+    assert_eq!(&kdi_header[30..34], &1i32.to_be_bytes());
+    assert_eq!(&kdm_header[29..33], &1i32.to_be_bytes());
+    assert_eq!(&kdd_header[33..49], &kdi_header[34..50]);
+    assert_eq!(&kdd_header[33..49], &kdm_header[33..49]);
+
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    // Captured from Lucene 10.6.0 indexing the same three points. Only the
+    // random segment id and the footer CRCs differ.
+    let kdd_body = &kdd[kdd_header.len()..kdd.len() - FOOTER_LENGTH as usize];
+    let kdi_body = &kdi[kdi_header.len()..kdi.len() - FOOTER_LENGTH as usize];
+    let kdm_body = &kdm[kdm_header.len()..kdm.len() - FOOTER_LENGTH as usize];
+    assert_eq!(kdd_body, &decode("03fe0003800000000a0114011e01")[..]);
+    assert_eq!(kdi_body, &decode("32")[..]);
+    assert_eq!(
+        kdm_body,
+        &decode(concat!(
+            "000000003fd76c1703424b440000000a0101800404018000000a8000001e",
+            "03030132000000000000003300000000000000ffffffff4400000000000000",
+            "5000000000000000"
+        ))[..]
+    );
+}

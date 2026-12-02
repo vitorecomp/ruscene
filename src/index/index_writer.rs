@@ -577,27 +577,38 @@ impl IndexWriter {
 
         if !data.points.is_empty() {
             let written = points::write_all(&data.points)?;
-            let dim_file = format!("{name}.dim");
+            let data_file = format!("{name}.kdd");
             write_index_file(
                 &*self.directory,
-                &dim_file,
-                points::POINTS_CODEC,
+                &data_file,
+                points::POINTS_DATA_CODEC,
                 points::POINTS_VERSION,
                 &id,
-                |out| out.write_bytes(&written.dim),
+                |out| out.write_bytes(&written.kdd),
             )?;
-            files.insert(dim_file);
+            files.insert(data_file);
 
-            let dii_file = format!("{name}.dii");
+            let index_file = format!("{name}.kdi");
             write_index_file(
                 &*self.directory,
-                &dii_file,
-                points::POINTS_CODEC,
+                &index_file,
+                points::POINTS_INDEX_CODEC,
                 points::POINTS_VERSION,
                 &id,
-                |out| out.write_bytes(&written.dii),
+                |out| out.write_bytes(&written.kdi),
             )?;
-            files.insert(dii_file);
+            files.insert(index_file);
+
+            let meta_file = format!("{name}.kdm");
+            write_index_file(
+                &*self.directory,
+                &meta_file,
+                points::POINTS_META_CODEC,
+                points::POINTS_VERSION,
+                &id,
+                |out| out.write_bytes(&written.kdm),
+            )?;
+            files.insert(meta_file);
         }
 
         if !data.vectors.is_empty() {
