@@ -15,6 +15,7 @@ pub mod char_ref;
 pub mod constants;
 pub mod crc32;
 pub mod float16;
+pub mod for_util;
 pub mod fst;
 pub mod group_vint;
 pub mod hnsw;
