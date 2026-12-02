@@ -85,6 +85,35 @@ pub struct TermsFiles {
     /// The `.tmd` body after the postings terms header: the field count, the
     /// per-field metadata and the two trailing file lengths.
     pub tmd: Vec<u8>,
+    /// Per-field summary metadata, in write order.
+    pub fields: Vec<FieldMetadata>,
+}
+
+/// One field's summary metadata, as stored in `.tmd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldMetadata {
+    /// The Lucene field number.
+    pub field_number: i32,
+    /// Number of terms.
+    pub num_terms: i64,
+    /// Sum of term frequencies (`-1` when frequencies are omitted).
+    pub sum_total_term_freq: i64,
+    /// Sum of document frequencies.
+    pub sum_doc_freq: i64,
+    /// Number of documents that have the field.
+    pub doc_count: i32,
+    /// The smallest term.
+    pub min_term: Vec<u8>,
+    /// The largest term.
+    pub max_term: Vec<u8>,
+    /// Absolute `.tip` offset where this field's trie starts.
+    pub index_start: u64,
+    /// The trie's root offset, relative to `index_start`.
+    pub root_fp: u64,
+    /// Absolute `.tip` offset just past this field's trie.
+    pub index_end: u64,
+    /// The `.tim` body offset of the root block.
+    pub root_block_fp: u64,
 }
 
 /// A decodable vlong needs at most this many low bytes.
@@ -531,6 +560,7 @@ pub fn write_terms(fields: &[FieldTerms], header_lengths: [u64; 3]) -> Result<Te
         tim: ByteArrayDataOutput::new(),
         tip: Vec::new(),
         fields_meta: Vec::new(),
+        fields: Vec::new(),
         num_fields: 0,
         tim_header_length: header_lengths[0],
         tip_header_length: header_lengths[1],
@@ -549,6 +579,7 @@ pub fn write_terms(fields: &[FieldTerms], header_lengths: [u64; 3]) -> Result<Te
         tim: writer.tim.into_bytes(),
         tip: writer.tip,
         tmd: tmd.into_bytes(),
+        fields: writer.fields,
     })
 }
 
@@ -557,6 +588,7 @@ struct TermsDictWriter {
     tim: ByteArrayDataOutput,
     tip: Vec<u8>,
     fields_meta: Vec<u8>,
+    fields: Vec<FieldMetadata>,
     num_fields: i32,
     tim_header_length: u64,
     tip_header_length: u64,
@@ -581,6 +613,7 @@ impl TermsDictWriter {
             _ => return Err(Error::Other("block tree: missing root block".to_string())),
         };
         let index = root.index.expect("root block has an index");
+        let root_block_fp = root.fp - self.tim_header_length;
 
         let mut field_meta = ByteArrayDataOutput::new();
         field_meta.write_vint(field.field_number)?;
@@ -613,6 +646,23 @@ impl TermsDictWriter {
         field_meta.write_vlong(index_end as i64)?;
 
         self.fields_meta.extend_from_slice(&field_meta.into_bytes());
+        self.fields.push(FieldMetadata {
+            field_number: field.field_number,
+            num_terms: field.terms.len() as i64,
+            sum_total_term_freq: if has_freqs {
+                sum_total_term_freq
+            } else {
+                sum_doc_freq
+            },
+            sum_doc_freq,
+            doc_count: field.doc_count,
+            min_term: field.min_term.clone(),
+            max_term: field.max_term.clone(),
+            index_start,
+            root_fp,
+            index_end,
+            root_block_fp,
+        });
         self.num_fields += 1;
         Ok(())
     }
@@ -1013,6 +1063,198 @@ impl TermsWriter<'_> {
     }
 }
 
+/// Decodes a zig-zag encoded signed value.
+fn zig_zag_decode(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// Reads every `(term, state)` pair of a field, in term order.
+///
+/// Starts at the root block (`root_fp`) and walks the blocks sequentially,
+/// following sub-block pointers and floor siblings, exactly like
+/// `SegmentTermsEnum.computeBlockStats`.
+pub fn read_field(
+    tim: &[u8],
+    index_options: IndexOptions,
+    has_payloads: bool,
+    root_fp: u64,
+) -> Result<Vec<(Vec<u8>, TermState)>> {
+    let mut out = Vec::new();
+    read_block(
+        tim,
+        &[],
+        root_fp as usize,
+        index_options,
+        has_payloads,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Reads one block at `fp`, recursing into sub-blocks and floor siblings.
+fn read_block(
+    tim: &[u8],
+    prefix: &[u8],
+    fp: usize,
+    index_options: IndexOptions,
+    has_payloads: bool,
+    out: &mut Vec<(Vec<u8>, TermState)>,
+) -> Result<()> {
+    let has_freqs = index_options != IndexOptions::Docs;
+    let write_positions = index_options.subsumes(IndexOptions::DocsAndFreqsAndPositions);
+
+    let mut pos = fp;
+    let code = read_vint(tim, &mut pos);
+    let ent_count = (code >> 1) as usize;
+    let is_last_in_floor = code & 1 != 0;
+
+    let token = read_vlong(tim, &mut pos);
+    let is_leaf = token & 0x04 != 0;
+    let num_suffix_bytes = (token >> 3) as usize;
+    if token & 0x03 != 0 {
+        return Err(Error::Other(
+            "block tree: compressed suffix blocks are not implemented".to_string(),
+        ));
+    }
+    let suffixes_start = pos;
+    pos += num_suffix_bytes;
+
+    let suffix_len_code = read_vint(tim, &mut pos);
+    let all_equal = suffix_len_code & 1 != 0;
+    let num_suffix_len_bytes = (suffix_len_code >> 1) as usize;
+    let suffix_lengths = if all_equal {
+        let byte = tim[pos];
+        pos += 1;
+        vec![byte; num_suffix_len_bytes]
+    } else {
+        let bytes = tim[pos..pos + num_suffix_len_bytes].to_vec();
+        pos += num_suffix_len_bytes;
+        bytes
+    };
+
+    let num_stats_bytes = read_vint(tim, &mut pos) as usize;
+    let stats_start = pos;
+    pos += num_stats_bytes;
+    let num_meta_bytes = read_vint(tim, &mut pos) as usize;
+    let meta_start = pos;
+    pos += num_meta_bytes;
+    let fp_end = pos;
+
+    let mut suffix_pos = suffixes_start;
+    let mut len_cursor = 0usize;
+    let mut stats_cursor = stats_start;
+    let mut meta_cursor = meta_start;
+    let mut stat_run = 0i32;
+    let mut state = TermState {
+        singleton_doc_id: -1,
+        last_pos_block_offset: -1,
+        ..Default::default()
+    };
+
+    for i in 0..ent_count {
+        let (suffix_length, is_sub_block) = if is_leaf {
+            (read_vint(&suffix_lengths, &mut len_cursor) as usize, false)
+        } else {
+            let entry = read_vint(&suffix_lengths, &mut len_cursor);
+            ((entry >> 1) as usize, entry & 1 != 0)
+        };
+        let suffix = &tim[suffix_pos..suffix_pos + suffix_length];
+        suffix_pos += suffix_length;
+        let mut term = prefix.to_vec();
+        term.extend_from_slice(suffix);
+
+        if is_sub_block {
+            let sub_code = read_vlong(&suffix_lengths, &mut len_cursor);
+            let sub_fp = fp as u64 - sub_code;
+            read_block(
+                tim,
+                &term,
+                sub_fp as usize,
+                index_options,
+                has_payloads,
+                out,
+            )?;
+            continue;
+        }
+
+        let (doc_freq, total_term_freq) =
+            decode_stats(tim, &mut stats_cursor, has_freqs, &mut stat_run);
+        state.doc_freq = doc_freq;
+        state.total_term_freq = total_term_freq;
+        decode_term(
+            tim,
+            &mut meta_cursor,
+            &mut state,
+            i == 0,
+            write_positions,
+            has_payloads,
+        );
+        out.push((term, state));
+    }
+
+    if !is_last_in_floor {
+        read_block(tim, prefix, fp_end, index_options, has_payloads, out)?;
+    }
+    Ok(())
+}
+
+/// Decodes one term's document/term frequencies.
+fn decode_stats(tim: &[u8], cursor: &mut usize, has_freqs: bool, stat_run: &mut i32) -> (i32, i64) {
+    if *stat_run > 0 {
+        *stat_run -= 1;
+        return (1, 1);
+    }
+    let token = read_vint(tim, cursor);
+    if token & 1 == 1 {
+        *stat_run = (token >> 1) as i32;
+        (1, 1)
+    } else {
+        let doc_freq = (token >> 1) as i32;
+        if has_freqs {
+            let delta = read_vlong(tim, cursor);
+            (doc_freq, i64::from(doc_freq) + delta as i64)
+        } else {
+            (doc_freq, i64::from(doc_freq))
+        }
+    }
+}
+
+/// Decodes one term's postings state (`Lucene104PostingsReader.decodeTerm`).
+fn decode_term(
+    tim: &[u8],
+    cursor: &mut usize,
+    state: &mut TermState,
+    absolute: bool,
+    write_positions: bool,
+    has_payloads: bool,
+) {
+    if absolute {
+        state.doc_start_fp = 0;
+        state.pos_start_fp = 0;
+        state.pay_start_fp = 0;
+    }
+    let l = read_vlong(tim, cursor);
+    if l & 1 == 0 {
+        state.doc_start_fp += l >> 1;
+        if state.doc_freq == 1 {
+            state.singleton_doc_id = read_vint(tim, cursor) as i32;
+        } else {
+            state.singleton_doc_id = -1;
+        }
+    } else {
+        state.singleton_doc_id += zig_zag_decode(l >> 1) as i32;
+    }
+    if write_positions {
+        state.pos_start_fp += read_vlong(tim, cursor);
+        if has_payloads {
+            state.pay_start_fp += read_vlong(tim, cursor);
+        }
+        if state.total_term_freq > 256 {
+            state.last_pos_block_offset = read_vlong(tim, cursor) as i64;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,7 +1296,7 @@ mod tests {
         v
     }
 
-    fn corpus_from(vocab: &[String], num_docs: i32) -> FieldPostings {
+    fn corpus_from(vocab: &[String], num_docs: i32, with_positions: bool) -> FieldPostings {
         let mut terms: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
         for d in 0..num_docs {
             terms
@@ -1063,13 +1305,13 @@ mod tests {
                 .push(Posting {
                     doc: d,
                     freq: 1,
-                    positions: Vec::new(),
+                    positions: if with_positions { vec![0] } else { Vec::new() },
                     payloads: Vec::new(),
                 });
         }
         FieldPostings {
             field_number: 0,
-            has_positions: false,
+            has_positions: with_positions,
             has_payloads: false,
             terms,
         }
@@ -1109,7 +1351,11 @@ mod tests {
             .to_vec();
         FieldTerms {
             field_number: 0,
-            index_options: IndexOptions::DocsAndFreqs,
+            index_options: if postings.has_positions {
+                IndexOptions::DocsAndFreqsAndPositions
+            } else {
+                IndexOptions::DocsAndFreqs
+            },
             terms,
             doc_count,
             min_term,
@@ -1118,7 +1364,7 @@ mod tests {
     }
 
     fn run(vocab: &[String], docs: i32, expect: (&str, &str, &str)) {
-        let postings = corpus_from(vocab, docs);
+        let postings = corpus_from(vocab, docs, false);
         let files = lucene104_postings::write_all(
             std::slice::from_ref(&postings),
             [63, 63, 63],
@@ -1190,6 +1436,45 @@ mod tests {
 
         let b_node = reader.lookup_child(b'b', reader.root()).unwrap();
         assert_eq!(&reader.floor_data(&b_node).unwrap()[..3], &[1u8, 2, 3][..]);
+    }
+
+    #[test]
+    fn read_field_recovers_terms_and_states() {
+        for with_positions in [false, true] {
+            for (vocab, docs) in [(&vocab_ab()[..], 260i32), (&vocab_floor()[..], 300)] {
+                let postings = corpus_from(vocab, docs, with_positions);
+                let files = lucene104_postings::write_all(
+                    std::slice::from_ref(&postings),
+                    [63, 63, 63],
+                    true,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let expected = field_terms(&postings, &files.terms[&0], docs);
+                let terms = write_terms(std::slice::from_ref(&expected), [55, 56, 55]).unwrap();
+                let root_block_fp = terms.fields[0].root_block_fp;
+                let got =
+                    read_field(&terms.tim, expected.index_options, false, root_block_fp).unwrap();
+                let write_positions = expected
+                    .index_options
+                    .subsumes(IndexOptions::DocsAndFreqsAndPositions);
+                let want: Vec<(Vec<u8>, TermState)> = expected
+                    .terms
+                    .iter()
+                    .map(|t| {
+                        let mut state = t.state;
+                        if !write_positions {
+                            state.pos_start_fp = 0;
+                        }
+                        if !write_positions || !postings.has_payloads {
+                            state.pay_start_fp = 0;
+                        }
+                        (t.bytes.clone(), state)
+                    })
+                    .collect();
+                assert_eq!(got, want);
+            }
+        }
     }
 
     /// Depth-first collects every non-empty entry from a trie.
