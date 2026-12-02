@@ -14,7 +14,10 @@
 //! written so a reader can jump across 8,192 documents at a time. Position
 //! deltas are packed in 256-value [`PForUtil`] blocks with a vint tail.
 //!
-//! Payloads and offsets in `.pay` are not ported yet and are rejected.
+//! Payloads are supported: a full position block writes its payload lengths and
+//! bytes to `.pay`, while a term's trailing partial block interleaves payload
+//! lengths (and bytes) into `.pos`, matching `Lucene104PostingsWriter`. Offsets
+//! in `.pay` are not ported yet and are rejected.
 
 use std::cmp::min;
 use std::collections::BTreeMap;
@@ -22,6 +25,7 @@ use std::collections::BTreeMap;
 use crate::codecs::postings::{FieldPostings, Posting};
 use crate::error::{Error, Result};
 use crate::store::{ByteArrayDataOutput, DataOutput};
+use crate::util::BytesRef;
 use crate::util::for_util::{ForUtil, PForUtil};
 use crate::util::group_vint::write_group_vints;
 
@@ -102,17 +106,13 @@ pub fn write_all(
     let mut writer = PostingsWriter::new(write_freqs);
     let mut terms = BTreeMap::new();
     for field in fields {
-        if field.has_payloads {
-            return Err(Error::Other(
-                "Lucene104 postings payloads are not implemented yet".to_string(),
-            ));
-        }
         let field_terms = writer.write_field(field, norms)?;
         terms.insert(field.field_number, field_terms);
     }
 
     let footer = crate::codecs::codec_util::footer_length();
     let has_positions = fields.iter().any(|field| field.has_positions);
+    let has_payloads = fields.iter().any(|field| field.has_payloads);
     let mut meta = ByteArrayDataOutput::new();
     meta.write_int(writer.stats.max_num_level0 as i32)?;
     meta.write_int(writer.stats.max_bytes_level0 as i32)?;
@@ -121,6 +121,9 @@ pub fn write_all(
     meta.write_long((header_lengths[0] + writer.doc.len() as u64 + footer) as i64)?;
     if has_positions {
         meta.write_long((header_lengths[1] + writer.pos.len() as u64 + footer) as i64)?;
+        if has_payloads {
+            meta.write_long((header_lengths[2] + writer.pay.len() as u64 + footer) as i64)?;
+        }
     }
     Ok(PostingsFiles {
         doc: writer.doc.into_bytes(),
@@ -290,6 +293,10 @@ struct PostingsWriter {
     pos_buffer_upto: usize,
     last_position: i32,
 
+    payload_lengths: [i32; POSTINGS_BLOCK_SIZE],
+    payload_bytes: Vec<u8>,
+    payload_byte_upto: usize,
+
     level0_output: ByteArrayDataOutput,
     level1_output: ByteArrayDataOutput,
     scratch: ByteArrayDataOutput,
@@ -297,12 +304,15 @@ struct PostingsWriter {
     level1_last_doc_id: i32,
     level0_last_pos_fp: u64,
     level1_last_pos_fp: u64,
+    level0_last_pay_fp: u64,
+    level1_last_pay_fp: u64,
 
     level0_acc: ImpactAccumulator,
     level1_acc: ImpactAccumulator,
     for_util: ForUtil,
     pfor_util: PForUtil,
     has_positions: bool,
+    has_payloads: bool,
 }
 
 impl PostingsWriter {
@@ -321,6 +331,9 @@ impl PostingsWriter {
             pos_deltas: [0; POSTINGS_BLOCK_SIZE],
             pos_buffer_upto: 0,
             last_position: 0,
+            payload_lengths: [0; POSTINGS_BLOCK_SIZE],
+            payload_bytes: Vec::new(),
+            payload_byte_upto: 0,
             level0_output: ByteArrayDataOutput::new(),
             level1_output: ByteArrayDataOutput::new(),
             scratch: ByteArrayDataOutput::new(),
@@ -328,11 +341,14 @@ impl PostingsWriter {
             level1_last_doc_id: -1,
             level0_last_pos_fp: 0,
             level1_last_pos_fp: 0,
+            level0_last_pay_fp: 0,
+            level1_last_pay_fp: 0,
             level0_acc: ImpactAccumulator::default(),
             level1_acc: ImpactAccumulator::default(),
             for_util: ForUtil::new(),
             pfor_util: PForUtil::new(),
             has_positions: false,
+            has_payloads: false,
         }
     }
 
@@ -343,6 +359,7 @@ impl PostingsWriter {
         norms: &BTreeMap<i32, Vec<u8>>,
     ) -> Result<BTreeMap<String, TermPostingsMetadata>> {
         self.has_positions = field.has_positions;
+        self.has_payloads = field.has_payloads;
         let field_norms = norms.get(&field.field_number).map(Vec::as_slice);
         let mut terms = BTreeMap::new();
         for (term, postings) in &field.terms {
@@ -380,6 +397,13 @@ impl PostingsWriter {
                     posting.freq
                 )));
             }
+            if self.has_payloads && posting.payloads.len() != posting.positions.len() {
+                return Err(Error::illegal_argument(format!(
+                    "postings for {term:?} have {} payloads but {} positions",
+                    posting.payloads.len(),
+                    posting.positions.len()
+                )));
+            }
             if self.has_positions {
                 total_term_freq += posting.positions.len() as i64;
             } else if self.write_freqs {
@@ -393,10 +417,14 @@ impl PostingsWriter {
         self.last_doc_id = -1;
         self.pos_buffer_upto = 0;
         self.last_position = 0;
+        self.payload_byte_upto = 0;
+        self.payload_bytes.clear();
         self.level0_last_doc_id = -1;
         self.level1_last_doc_id = -1;
         self.level0_last_pos_fp = pos_start_fp;
         self.level1_last_pos_fp = pos_start_fp;
+        self.level0_last_pay_fp = pay_start_fp;
+        self.level1_last_pay_fp = pay_start_fp;
         self.level0_output.reset();
         self.level1_output.reset();
         self.level0_acc.clear();
@@ -408,16 +436,14 @@ impl PostingsWriter {
             let posting = &postings[0];
             self.last_position = 0;
             if self.has_positions {
-                self.write_positions(&posting.positions)?;
+                self.write_positions(&posting.positions, &posting.payloads)?;
             }
             let mut last_pos_block_offset = -1i64;
             if self.has_positions {
                 if total_term_freq > POSTINGS_BLOCK_SIZE as i64 {
                     last_pos_block_offset = (self.pos.len() as u64 - pos_start_fp) as i64;
                 }
-                for &delta in &self.pos_deltas[..self.pos_buffer_upto] {
-                    self.pos.write_vint(delta)?;
-                }
+                self.write_trailing_positions()?;
             }
             return Ok(TermPostingsMetadata {
                 doc_start_fp,
@@ -452,7 +478,7 @@ impl PostingsWriter {
 
             self.last_position = 0;
             if self.has_positions {
-                self.write_positions(&posting.positions)?;
+                self.write_positions(&posting.positions, &posting.payloads)?;
             }
 
             self.doc_buffer_upto += 1;
@@ -467,9 +493,7 @@ impl PostingsWriter {
             if total_term_freq > POSTINGS_BLOCK_SIZE as i64 {
                 last_pos_block_offset = (self.pos.len() as u64 - pos_start_fp) as i64;
             }
-            for &delta in &self.pos_deltas[..self.pos_buffer_upto] {
-                self.pos.write_vint(delta)?;
-            }
+            self.write_trailing_positions()?;
         }
 
         Ok(TermPostingsMetadata {
@@ -484,16 +508,73 @@ impl PostingsWriter {
     }
 
     /// Appends one document's position deltas, flushing full position blocks.
-    fn write_positions(&mut self, positions: &[i32]) -> Result<()> {
-        for &position in positions {
+    ///
+    /// A full block's payload lengths and bytes go to `.pay`; the trailing
+    /// partial block is written later by [`Self::write_trailing_positions`].
+    fn write_positions(&mut self, positions: &[i32], payloads: &[Option<BytesRef>]) -> Result<()> {
+        for (i, &position) in positions.iter().enumerate() {
             self.pos_deltas[self.pos_buffer_upto] = position - self.last_position;
             self.last_position = position;
+            if self.has_payloads {
+                let payload = payloads.get(i).and_then(Option::as_ref);
+                let length = payload.map_or(0, |p| p.len() as i32);
+                self.payload_lengths[self.pos_buffer_upto] = length;
+                if let Some(payload) = payload {
+                    self.payload_bytes.extend_from_slice(payload.as_slice());
+                    self.payload_byte_upto += payload.len();
+                }
+            }
             self.pos_buffer_upto += 1;
             if self.pos_buffer_upto == POSTINGS_BLOCK_SIZE {
                 let mut encoded = Vec::new();
                 self.pfor_util.encode(&mut self.pos_deltas, &mut encoded);
                 self.pos.write_bytes(&encoded)?;
+                if self.has_payloads {
+                    let mut encoded = Vec::new();
+                    self.pfor_util
+                        .encode(&mut self.payload_lengths, &mut encoded);
+                    self.pay.write_bytes(&encoded)?;
+                    self.pay.write_vint(self.payload_byte_upto as i32)?;
+                    self.pay.write_bytes(&self.payload_bytes)?;
+                    self.payload_byte_upto = 0;
+                    self.payload_bytes.clear();
+                }
                 self.pos_buffer_upto = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the trailing partial position block, matching `finishTerm`.
+    ///
+    /// With payloads the position deltas, payload lengths and payload bytes are
+    /// interleaved into `.pos`.
+    fn write_trailing_positions(&mut self) -> Result<()> {
+        if self.has_payloads {
+            let mut last_payload_length = -1i32;
+            let mut payload_bytes_read_upto = 0usize;
+            for i in 0..self.pos_buffer_upto {
+                let pos_delta = self.pos_deltas[i];
+                let payload_length = self.payload_lengths[i];
+                if payload_length != last_payload_length {
+                    last_payload_length = payload_length;
+                    self.pos.write_vint((pos_delta << 1) | 1)?;
+                    self.pos.write_vint(payload_length)?;
+                } else {
+                    self.pos.write_vint(pos_delta << 1)?;
+                }
+                if payload_length != 0 {
+                    let end = payload_bytes_read_upto + payload_length as usize;
+                    self.pos
+                        .write_bytes(&self.payload_bytes[payload_bytes_read_upto..end])?;
+                    payload_bytes_read_upto = end;
+                }
+            }
+            self.payload_byte_upto = 0;
+            self.payload_bytes.clear();
+        } else {
+            for &delta in &self.pos_deltas[..self.pos_buffer_upto] {
+                self.pos.write_vint(delta)?;
             }
         }
         Ok(())
@@ -526,6 +607,14 @@ impl PostingsWriter {
                         .write_vlong((self.pos.len() as u64 - self.level0_last_pos_fp) as i64)?;
                     self.level0_output.write_byte(self.pos_buffer_upto as u8)?;
                     self.level0_last_pos_fp = self.pos.len() as u64;
+                    if self.has_payloads {
+                        self.level0_output.write_vlong(
+                            (self.pay.len() as u64 - self.level0_last_pay_fp) as i64,
+                        )?;
+                        self.level0_output
+                            .write_vint(self.payload_byte_upto as i32)?;
+                        self.level0_last_pay_fp = self.pay.len() as u64;
+                    }
                 }
             }
 
@@ -612,6 +701,12 @@ impl PostingsWriter {
                     .write_vlong((self.pos.len() as u64 - self.level1_last_pos_fp) as i64)?;
                 self.scratch.write_byte(self.pos_buffer_upto as u8)?;
                 self.level1_last_pos_fp = self.pos.len() as u64;
+                if self.has_payloads {
+                    self.scratch
+                        .write_vlong((self.pay.len() as u64 - self.level1_last_pay_fp) as i64)?;
+                    self.scratch.write_vint(self.payload_byte_upto as i32)?;
+                    self.level1_last_pay_fp = self.pay.len() as u64;
+                }
             }
             let level1_len = 2 * 2 + self.scratch.len() + self.level1_output.len();
             self.doc.write_vlong(level1_len as i64)?;
@@ -695,17 +790,19 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Decodes one term's postings from the `.doc` and `.pos` bodies.
+/// Decodes one term's postings from the `.doc`, `.pos` and `.pay` bodies.
 ///
 /// This is the sequential counterpart of the writer: it walks the blocks and the
-/// level-1 skip records in order, and replays the packed position stream. It does
-/// not implement Lucene's skip-list accelerations.
+/// level-1 skip records in order, and replays the packed position and payload
+/// streams. It does not implement Lucene's skip-list accelerations.
 pub fn read_term(
     metadata: &TermPostingsMetadata,
     has_positions: bool,
+    has_payloads: bool,
     write_freqs: bool,
     doc: &[u8],
     pos: &[u8],
+    pay: &[u8],
 ) -> Result<Vec<Posting>> {
     if metadata.doc_freq <= 0 {
         return Ok(Vec::new());
@@ -729,6 +826,7 @@ pub fn read_term(
             previous_doc: -1,
             write_freqs,
             has_positions,
+            has_payloads,
             postings: Vec::with_capacity(metadata.doc_freq as usize),
         };
         let mut remaining = metadata.doc_freq as usize;
@@ -754,7 +852,7 @@ pub fn read_term(
     }
 
     if has_positions {
-        decode_positions(metadata, pos, &mut postings)?;
+        decode_positions(metadata, pos, pay, has_payloads, &mut postings)?;
     }
     Ok(postings)
 }
@@ -769,6 +867,7 @@ struct TermDecoder<'a> {
     previous_doc: i32,
     write_freqs: bool,
     has_positions: bool,
+    has_payloads: bool,
     postings: Vec<Posting>,
 }
 
@@ -784,6 +883,10 @@ impl TermDecoder<'_> {
             if self.has_positions {
                 let _pos_delta = self.cur.vlong()?;
                 let _pos_upto = self.cur.byte()?;
+                if self.has_payloads {
+                    let _pay_delta = self.cur.vlong()?;
+                    let _pay_upto = self.cur.vint()?;
+                }
             }
         }
         Ok(())
@@ -801,6 +904,10 @@ impl TermDecoder<'_> {
             if self.has_positions {
                 let _pos_delta = self.cur.vlong()?;
                 let _pos_upto = self.cur.byte()?;
+                if self.has_payloads {
+                    let _pay_delta = self.cur.vlong()?;
+                    let _pay_upto = self.cur.vint()?;
+                }
             }
         }
         self.decode_doc_encoding()?;
@@ -948,10 +1055,16 @@ fn read_group_vints(data: &[u8], pos: &mut usize, dst: &mut [i32], limit: usize)
     }
 }
 
-/// Replays the packed position stream and attaches positions to `postings`.
+/// Replays the packed position and payload streams, attaching them to
+/// `postings`.
+///
+/// Full 256-position blocks keep their payload lengths and bytes in `.pay`; the
+/// trailing partial block interleaves payload lengths and bytes into `.pos`.
 fn decode_positions(
     metadata: &TermPostingsMetadata,
     pos: &[u8],
+    pay: &[u8],
+    has_payloads: bool,
     postings: &mut [Posting],
 ) -> Result<()> {
     let total = metadata.total_term_freq as usize;
@@ -960,16 +1073,58 @@ fn decode_positions(
     }
     let full_blocks = total / POSTINGS_BLOCK_SIZE;
     let tail = total % POSTINGS_BLOCK_SIZE;
-    let mut cur = Cursor::new(pos, metadata.pos_start_fp as usize);
+    let mut pos_cur = Cursor::new(pos, metadata.pos_start_fp as usize);
+    let mut pay_cur = Cursor::new(pay, metadata.pay_start_fp as usize);
     let mut pfor_util = PForUtil::new();
     let mut flat = Vec::with_capacity(total);
+    let mut payloads_flat: Vec<Option<BytesRef>> = Vec::with_capacity(total);
     let mut block = [0i32; POSTINGS_BLOCK_SIZE];
+    let mut payload_lengths = [0i32; POSTINGS_BLOCK_SIZE];
     for _ in 0..full_blocks {
-        pfor_util.decode(cur.data, &mut cur.pos, &mut block);
+        pfor_util.decode(pos_cur.data, &mut pos_cur.pos, &mut block);
         flat.extend_from_slice(&block);
+        if has_payloads {
+            pfor_util.decode(pay_cur.data, &mut pay_cur.pos, &mut payload_lengths);
+            let num_bytes = pay_cur.vint()? as usize;
+            let start = pay_cur.pos;
+            pay_cur.pos += num_bytes;
+            let bytes = &pay_cur.data[start..start + num_bytes];
+            let mut offset = 0usize;
+            for &length in &payload_lengths {
+                let length = length as usize;
+                if length == 0 {
+                    payloads_flat.push(None);
+                } else {
+                    payloads_flat.push(Some(BytesRef::from_slice(&bytes[offset..offset + length])));
+                    offset += length;
+                }
+            }
+        }
     }
+
+    let mut last_payload_length = 0usize;
     for _ in 0..tail {
-        flat.push(cur.vint()?);
+        let code = pos_cur.vint()?;
+        if has_payloads {
+            let (pos_delta, payload_length) = if code & 1 != 0 {
+                last_payload_length = pos_cur.vint()? as usize;
+                (code >> 1, last_payload_length)
+            } else {
+                (code >> 1, last_payload_length)
+            };
+            flat.push(pos_delta);
+            if payload_length == 0 {
+                payloads_flat.push(None);
+            } else {
+                let start = pos_cur.pos;
+                pos_cur.pos += payload_length;
+                payloads_flat.push(Some(BytesRef::from_slice(
+                    &pos_cur.data[start..start + payload_length],
+                )));
+            }
+        } else {
+            flat.push(code);
+        }
     }
 
     let mut index = 0usize;
@@ -977,8 +1132,11 @@ fn decode_positions(
         let mut last = 0;
         for _ in 0..posting.freq {
             last += flat[index];
-            index += 1;
             posting.positions.push(last);
+            if has_payloads {
+                posting.payloads.push(payloads_flat[index].clone());
+            }
+            index += 1;
         }
     }
     Ok(())
@@ -1094,6 +1252,73 @@ mod tests {
         let x = &files.terms[&0]["x"];
         assert_eq!(x.total_term_freq, 19);
         assert_eq!(x.last_pos_block_offset, -1);
+    }
+
+    /// A payload corpus: term `a` in 260 docs with a per-doc payload of length
+    /// `doc % 3` (one full position block, payloads in `.pay`), then a singleton
+    /// term `b` with three positions (payloads interleaved into `.pos`).
+    fn payload_corpus() -> FieldPostings {
+        let a = (0..260i32)
+            .map(|doc| {
+                let len = (doc % 3) as usize;
+                let payload = if len == 0 {
+                    None
+                } else {
+                    Some(BytesRef::from_slice(
+                        &(0..len)
+                            .map(|j| (doc + j as i32) as u8)
+                            .collect::<Vec<u8>>(),
+                    ))
+                };
+                Posting {
+                    doc,
+                    freq: 1,
+                    positions: vec![0],
+                    payloads: vec![payload],
+                }
+            })
+            .collect();
+        let b = vec![Posting {
+            doc: 260,
+            freq: 3,
+            positions: vec![0, 1, 2],
+            payloads: vec![
+                None,
+                Some(BytesRef::from_slice(&[7, 8])),
+                Some(BytesRef::from_slice(&[9])),
+            ],
+        }];
+        let mut terms = BTreeMap::new();
+        terms.insert("a".to_string(), a);
+        terms.insert("b".to_string(), b);
+        FieldPostings {
+            field_number: 0,
+            has_positions: true,
+            has_payloads: true,
+            terms,
+        }
+    }
+
+    /// The `.doc`/`.pos`/`.pay`/`.psm` bodies Lucene 10.6.0 wrote for the payload
+    /// corpus.
+    const PAY_DOC: &str = "0b00010a0001000200c202000000010003030303";
+    const PAY_POS: &str = "0000010100010201020100010103010003020708030109";
+    const PAY_PAY: &str = "0218866118611886618661188618866118611886618661188618866118611886618661188618866118611886618661188618866118611886618661188618866118ff010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+    const PAY_PSM: &str =
+        "01000000010000000000000000000000630000000000000066000000000000009101000000000000";
+
+    #[test]
+    fn payloads_match_lucene() {
+        let files = write_all(&[payload_corpus()], [63, 63, 63], true, &BTreeMap::new()).unwrap();
+        assert_bytes(&files.doc, PAY_DOC, "doc");
+        assert_bytes(&files.pos, PAY_POS, "pos");
+        assert_bytes(&files.pay, PAY_PAY, "pay");
+        assert_bytes(&files.meta, PAY_PSM, "psm");
+    }
+
+    #[test]
+    fn payload_round_trip() {
+        assert_round_trip(&payload_corpus(), &BTreeMap::new(), true);
     }
 
     /// Builds a single-field corpus whose document `d` produces `tokens(d)`, plus
@@ -1251,9 +1476,11 @@ mod tests {
             let got = read_term(
                 metadata,
                 field.has_positions,
+                field.has_payloads,
                 write_freqs,
                 &files.doc,
                 &files.pos,
+                &files.pay,
             )
             .unwrap();
             assert_eq!(got.len(), postings.len(), "term {term} doc count");
@@ -1264,6 +1491,9 @@ mod tests {
                 }
                 if field.has_positions {
                     assert_eq!(got.positions, expected.positions, "term {term} positions");
+                }
+                if field.has_payloads {
+                    assert_eq!(got.payloads, expected.payloads, "term {term} payloads");
                 }
             }
         }
