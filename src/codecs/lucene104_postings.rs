@@ -1068,7 +1068,15 @@ impl Lucene104PostingsEnum<'_> {
     }
 
     /// Advances to the first document `>= target`, or `None` at the end.
+    ///
+    /// A `target` at or before the current document leaves the cursor on its
+    /// current document.
     pub fn advance(&mut self, target: i32) -> Result<Option<i32>> {
+        if let Some(current) = self.current
+            && target <= current
+        {
+            return Ok(Some(current));
+        }
         let doc = match &mut self.source {
             PostingsSource::Lazy(decoder) => decoder.advance(target)?,
             PostingsSource::Eager(eager) => {
@@ -2352,6 +2360,114 @@ mod tests {
                     visited.push(got.unwrap());
                 }
                 assert_eq!(visited, want.iter().map(|(d, _)| *d).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// A tiny xorshift so the randomised cases are reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    fn single_term_field(docs: Vec<Posting>) -> FieldPostings {
+        let mut terms = BTreeMap::new();
+        terms.insert("t".to_string(), docs);
+        FieldPostings {
+            field_number: 0,
+            write_freqs: true,
+            has_positions: false,
+            has_payloads: false,
+            terms,
+        }
+    }
+
+    /// Randomised corpora of varying density and size must decode identically
+    /// whether walked sequentially or reached with `advance`, across the packed,
+    /// bit-set, group-varint and level-1 skip paths.
+    #[test]
+    fn skip_list_cursor_matches_the_eager_decoder_on_random_corpora() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..24 {
+            let max_gap = [2u64, 5, 20, 200, 900][case % 5];
+            let target_docs = [1usize, 255, 256, 257, 8191, 8192, 8193, 20_000][case % 8];
+            let mut docs = Vec::new();
+            let mut doc = (rng.next() % 4) as i32;
+            while docs.len() < target_docs && doc < 50_000 {
+                docs.push(Posting {
+                    doc,
+                    freq: (rng.next() % 4 + 1) as i32,
+                    positions: Vec::new(),
+                    payloads: Vec::new(),
+                });
+                doc += (rng.next() % max_gap + 1) as i32;
+            }
+            let field = single_term_field(docs);
+            let files =
+                write_all(std::slice::from_ref(&field), [63, 63, 63], &BTreeMap::new()).unwrap();
+            let mut options = BTreeMap::new();
+            options.insert(
+                0,
+                FieldPostingsOptions {
+                    index_options: IndexOptions::DocsAndFreqs,
+                    has_payloads: false,
+                },
+            );
+            let reader = Lucene104PostingsReader::new(
+                files.doc.clone(),
+                files.pos.clone(),
+                files.pay.clone(),
+                options,
+            );
+            let state = state_from(&files.terms[&0]["t"]);
+            let want: Vec<(i32, i32)> = field.terms["t"].iter().map(|p| (p.doc, p.freq)).collect();
+
+            let mut cursor = reader.postings_enum(0, &state).unwrap();
+            let mut streamed = Vec::new();
+            while let Some(doc) = cursor.next_doc().unwrap() {
+                streamed.push((doc, cursor.freq()));
+            }
+            assert_eq!(streamed, want, "case {case} scan");
+
+            let find = |target: i32| {
+                want.iter()
+                    .find(|(doc, _)| *doc >= target)
+                    .map(|(doc, _)| *doc)
+            };
+            for _ in 0..30 {
+                let target = (rng.next() % 50_010) as i32;
+                let mut cursor = reader.postings_enum(0, &state).unwrap();
+                assert_eq!(
+                    cursor.advance(target).unwrap(),
+                    find(target),
+                    "case {case} advance({target})"
+                );
+            }
+
+            let mut cursor = reader.postings_enum(0, &state).unwrap();
+            let mut target = 0i32;
+            for _ in 0..40 {
+                target += (rng.next() % 700) as i32;
+                let got = cursor.advance(target).unwrap();
+                if got != find(target) {
+                    let near: Vec<i32> = want
+                        .iter()
+                        .map(|(d, _)| *d)
+                        .filter(|d| *d >= target - 300 && *d <= target + 300)
+                        .collect();
+                    panic!(
+                        "case {case} step advance({target}) got {got:?} want {:?} near {near:?}",
+                        find(target)
+                    );
+                }
             }
         }
     }
