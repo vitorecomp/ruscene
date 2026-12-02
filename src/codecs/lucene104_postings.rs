@@ -627,6 +627,363 @@ impl PostingsWriter {
     }
 }
 
+/// A cursor over a postings byte slice.
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Cursor { data, pos }
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| Error::corrupt("postings: unexpected end of input"))?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn short(&mut self) -> Result<u16> {
+        Ok(u16::from(self.byte()?) | (u16::from(self.byte()?) << 8))
+    }
+
+    fn long(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for shift in 0..8 {
+            value |= u64::from(self.byte()?) << (8 * shift);
+        }
+        Ok(value)
+    }
+
+    fn vlong(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        let mut shift = 0;
+        loop {
+            let byte = self.byte()?;
+            value |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+
+    fn vint(&mut self) -> Result<i32> {
+        Ok(self.vlong()? as i32)
+    }
+
+    fn vint15(&mut self) -> Result<i32> {
+        let short = self.short()?;
+        if short & 0x8000 == 0 {
+            Ok(i32::from(short))
+        } else {
+            Ok(i32::from(short & 0x7FFF) | ((self.vlong()? as i32) << 15))
+        }
+    }
+
+    fn vlong15(&mut self) -> Result<u64> {
+        let short = self.short()?;
+        if short & 0x8000 == 0 {
+            Ok(u64::from(short))
+        } else {
+            Ok(u64::from(short & 0x7FFF) | (self.vlong()? << 15))
+        }
+    }
+}
+
+/// Decodes one term's postings from the `.doc` and `.pos` bodies.
+///
+/// This is the sequential counterpart of the writer: it walks the blocks and the
+/// level-1 skip records in order, and replays the packed position stream. It does
+/// not implement Lucene's skip-list accelerations.
+pub fn read_term(
+    metadata: &TermPostingsMetadata,
+    has_positions: bool,
+    write_freqs: bool,
+    doc: &[u8],
+    pos: &[u8],
+) -> Result<Vec<Posting>> {
+    if metadata.doc_freq <= 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut postings = Vec::with_capacity(metadata.doc_freq as usize);
+    if metadata.doc_freq == 1 {
+        postings.push(Posting {
+            doc: metadata.singleton_doc_id,
+            freq: metadata.total_term_freq as i32,
+            positions: Vec::new(),
+            payloads: Vec::new(),
+        });
+    } else {
+        let mut decoder = TermDecoder {
+            cur: Cursor::new(doc, metadata.doc_start_fp as usize),
+            for_util: ForUtil::new(),
+            pfor_util: PForUtil::new(),
+            doc_buffer: [0i32; POSTINGS_BLOCK_SIZE],
+            freq_buffer: [0i32; POSTINGS_BLOCK_SIZE],
+            previous_doc: -1,
+            write_freqs,
+            has_positions,
+            postings: Vec::with_capacity(metadata.doc_freq as usize),
+        };
+        let mut remaining = metadata.doc_freq as usize;
+        while remaining > 0 {
+            if remaining >= LEVEL1_NUM_DOCS {
+                decoder.level1_skip()?;
+                for _ in 0..LEVEL1_FACTOR {
+                    decoder.full_block()?;
+                    remaining -= POSTINGS_BLOCK_SIZE;
+                }
+            } else {
+                while remaining >= POSTINGS_BLOCK_SIZE {
+                    decoder.full_block()?;
+                    remaining -= POSTINGS_BLOCK_SIZE;
+                }
+                if remaining > 0 {
+                    decoder.vint_block(remaining)?;
+                    remaining = 0;
+                }
+            }
+        }
+        postings = decoder.postings;
+    }
+
+    if has_positions {
+        decode_positions(metadata, pos, &mut postings)?;
+    }
+    Ok(postings)
+}
+
+/// Streams one term's doc/freq pairs out of `.doc`.
+struct TermDecoder<'a> {
+    cur: Cursor<'a>,
+    for_util: ForUtil,
+    pfor_util: PForUtil,
+    doc_buffer: [i32; POSTINGS_BLOCK_SIZE],
+    freq_buffer: [i32; POSTINGS_BLOCK_SIZE],
+    previous_doc: i32,
+    write_freqs: bool,
+    has_positions: bool,
+    postings: Vec<Posting>,
+}
+
+impl TermDecoder<'_> {
+    /// Consumes a level-1 skip record that precedes a group of 32 blocks.
+    fn level1_skip(&mut self) -> Result<()> {
+        let _doc_delta = self.cur.vint()?;
+        let _group_len = self.cur.vlong()?;
+        if self.write_freqs {
+            let _skip1_end = i64::from(self.cur.short()?) + self.cur.pos as i64;
+            let num_impact_bytes = self.cur.short()? as usize;
+            self.cur.pos += num_impact_bytes;
+            if self.has_positions {
+                let _pos_delta = self.cur.vlong()?;
+                let _pos_upto = self.cur.byte()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes one 256-document block.
+    fn full_block(&mut self) -> Result<()> {
+        let _num_skip_bytes = self.cur.vlong()?;
+        let doc_delta = self.cur.vint15()?;
+        let block_last = self.previous_doc + doc_delta;
+        let _block_len = self.cur.vlong15()?;
+        if self.write_freqs {
+            let num_impact_bytes = self.cur.vint()? as usize;
+            self.cur.pos += num_impact_bytes;
+            if self.has_positions {
+                let _pos_delta = self.cur.vlong()?;
+                let _pos_upto = self.cur.byte()?;
+            }
+        }
+        self.decode_doc_encoding()?;
+        if self.write_freqs {
+            let data = self.cur.data;
+            self.pfor_util
+                .decode(data, &mut self.cur.pos, &mut self.freq_buffer);
+        }
+        for i in 0..POSTINGS_BLOCK_SIZE {
+            let freq = if self.write_freqs {
+                self.freq_buffer[i]
+            } else {
+                1
+            };
+            self.postings.push(Posting {
+                doc: self.doc_buffer[i],
+                freq,
+                positions: Vec::new(),
+                payloads: Vec::new(),
+            });
+        }
+        debug_assert_eq!(self.doc_buffer[POSTINGS_BLOCK_SIZE - 1], block_last);
+        self.previous_doc = block_last;
+        Ok(())
+    }
+
+    /// Decodes a `< 256` document group-varint block.
+    fn vint_block(&mut self, num: usize) -> Result<()> {
+        read_group_vints(self.cur.data, &mut self.cur.pos, &mut self.doc_buffer, num);
+        for i in 0..num {
+            if self.write_freqs {
+                let folded = self.doc_buffer[i];
+                let mut freq = folded & 1;
+                self.doc_buffer[i] = folded >> 1;
+                if freq == 0 {
+                    freq = self.cur.vint()?;
+                }
+                self.freq_buffer[i] = freq;
+            }
+        }
+        let mut doc = self.previous_doc;
+        for slot in self.doc_buffer.iter_mut().take(num) {
+            doc += *slot;
+            *slot = doc;
+        }
+        self.previous_doc = self.doc_buffer[num - 1];
+        for i in 0..num {
+            let freq = if self.write_freqs {
+                self.freq_buffer[i]
+            } else {
+                1
+            };
+            self.postings.push(Posting {
+                doc: self.doc_buffer[i],
+                freq,
+                positions: Vec::new(),
+                payloads: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Decodes the 256 doc ids of a full block from their packed form.
+    fn decode_doc_encoding(&mut self) -> Result<()> {
+        let selector = self.cur.byte()? as i8;
+        let data = self.cur.data;
+        if selector == 0 {
+            for (i, slot) in self.doc_buffer.iter_mut().enumerate() {
+                *slot = self.previous_doc + 1 + i as i32;
+            }
+        } else if selector > 0 {
+            self.for_util.decode(
+                selector as u32,
+                data,
+                &mut self.cur.pos,
+                &mut self.doc_buffer,
+            );
+            let mut doc = self.previous_doc;
+            for slot in self.doc_buffer.iter_mut() {
+                doc += *slot;
+                *slot = doc;
+            }
+        } else {
+            let num_longs = (-i32::from(selector)) as usize;
+            let base = self.previous_doc + 1;
+            let mut index = 0usize;
+            for word in 0..num_longs {
+                let bits = self.cur.long()?;
+                for bit in 0..64 {
+                    if (bits >> bit) & 1 == 1 {
+                        self.doc_buffer[index] = base + (word * 64 + bit) as i32;
+                        index += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads `limit` group-varints from a slice, advancing `pos`.
+fn read_group_vints(data: &[u8], pos: &mut usize, dst: &mut [i32], limit: usize) {
+    let mut read = 0;
+    while limit - read >= 4 {
+        let flag = data[*pos];
+        *pos += 1;
+        let sizes = [
+            flag >> 6,
+            (flag >> 4) & 0x03,
+            (flag >> 2) & 0x03,
+            flag & 0x03,
+        ];
+        for (k, &size) in sizes.iter().enumerate() {
+            let value = match size {
+                0 => i32::from(data[*pos]),
+                1 => i32::from(u16::from_le_bytes([data[*pos], data[*pos + 1]])),
+                2 => {
+                    i32::from(data[*pos])
+                        | (i32::from(data[*pos + 1]) << 8)
+                        | (i32::from(data[*pos + 2]) << 16)
+                }
+                _ => {
+                    i32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]])
+                }
+            };
+            *pos += usize::from(size) + 1;
+            dst[read + k] = value;
+        }
+        read += 4;
+    }
+    while read < limit {
+        let mut value = 0i32;
+        let mut shift = 0;
+        loop {
+            let byte = data[*pos];
+            *pos += 1;
+            value |= i32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        dst[read] = value;
+        read += 1;
+    }
+}
+
+/// Replays the packed position stream and attaches positions to `postings`.
+fn decode_positions(
+    metadata: &TermPostingsMetadata,
+    pos: &[u8],
+    postings: &mut [Posting],
+) -> Result<()> {
+    let total = metadata.total_term_freq as usize;
+    if total == 0 {
+        return Ok(());
+    }
+    let full_blocks = total / POSTINGS_BLOCK_SIZE;
+    let tail = total % POSTINGS_BLOCK_SIZE;
+    let mut cur = Cursor::new(pos, metadata.pos_start_fp as usize);
+    let mut pfor_util = PForUtil::new();
+    let mut flat = Vec::with_capacity(total);
+    let mut block = [0i32; POSTINGS_BLOCK_SIZE];
+    for _ in 0..full_blocks {
+        pfor_util.decode(cur.data, &mut cur.pos, &mut block);
+        flat.extend_from_slice(&block);
+    }
+    for _ in 0..tail {
+        flat.push(cur.vint()?);
+    }
+
+    let mut index = 0usize;
+    for posting in postings.iter_mut() {
+        let mut last = 0;
+        for _ in 0..posting.freq {
+            last += flat[index];
+            index += 1;
+            posting.positions.push(last);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +1235,80 @@ mod tests {
         assert_eq!(files.meta, decode(LEVEL1_PSM), "psm");
         assert_eq!(files.terms[&0]["a"].doc_freq, 8192);
         assert_eq!(files.meta[0..4], [1, 0, 0, 0], "level1 impact count");
+    }
+
+    /// Writes `field`, reads every term back, and checks the round trip.
+    fn assert_round_trip(field: &FieldPostings, norms: &BTreeMap<i32, Vec<u8>>, write_freqs: bool) {
+        let files = write_all(
+            std::slice::from_ref(field),
+            [63, 63, 63],
+            write_freqs,
+            norms,
+        )
+        .unwrap();
+        for (term, postings) in &field.terms {
+            let metadata = &files.terms[&field.field_number][term];
+            let got = read_term(
+                metadata,
+                field.has_positions,
+                write_freqs,
+                &files.doc,
+                &files.pos,
+            )
+            .unwrap();
+            assert_eq!(got.len(), postings.len(), "term {term} doc count");
+            for (got, expected) in got.iter().zip(postings) {
+                assert_eq!(got.doc, expected.doc, "term {term} doc");
+                if write_freqs {
+                    assert_eq!(got.freq, expected.freq, "term {term} freq");
+                }
+                if field.has_positions {
+                    assert_eq!(got.positions, expected.positions, "term {term} positions");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn writer_reader_round_trip() {
+        let (field, norms) = build_corpus(300, false, &|_| vec!["a".to_string()]);
+        assert_round_trip(&field, &norms, true);
+
+        let (field, norms) = build_corpus(520, false, &|d| {
+            vec![if d % 2 == 0 { "a" } else { "b" }.to_string()]
+        });
+        assert_round_trip(&field, &norms, true);
+
+        let (field, norms) = build_corpus(771, false, &|d| {
+            vec![
+                match d % 3 {
+                    0 => "a",
+                    1 => "b",
+                    _ => "c",
+                }
+                .to_string(),
+            ]
+        });
+        assert_round_trip(&field, &norms, true);
+
+        let (field, norms) = build_corpus(300, false, &|d| {
+            let k = d % 3 + 1;
+            let mut toks = vec!["x".to_string(); k];
+            toks.extend(std::iter::repeat_n("pad".to_string(), 3 - k));
+            toks
+        });
+        assert_round_trip(&field, &norms, true);
+
+        let (field, norms) = build_corpus(300, true, &|_| vec!["a".to_string()]);
+        assert_round_trip(&field, &norms, true);
+
+        let (field, norms) = build_corpus(8192, false, &|_| vec!["a".to_string()]);
+        assert_round_trip(&field, &norms, true);
+    }
+
+    #[test]
+    fn writer_reader_round_trip_small_corpus() {
+        assert_round_trip(&corpus(true), &BTreeMap::new(), true);
+        assert_round_trip(&corpus(false), &BTreeMap::new(), true);
     }
 }
