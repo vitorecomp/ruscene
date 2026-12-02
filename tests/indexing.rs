@@ -971,6 +971,31 @@ fn commit_writes_lucene_postings_and_terms_files() {
 }
 
 #[test]
+fn compressible_terms_round_trip_through_the_pipeline() {
+    // Terms with a shared prefix and long, repetitive suffixes make the
+    // block-tree writer compress its suffix blocks (LZ4 / LowercaseAscii); a
+    // segment written this way must still read back term-for-term.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for i in 0..400 {
+        let mut document = Document::new();
+        document.add(Field::string("word", format!("prefix_{i:08}_suffix")));
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.num_docs(), 400);
+    assert_eq!(reader.doc_freq("word", "prefix_00000123_suffix"), 1);
+    assert_eq!(
+        reader.postings("word", "prefix_00000123_suffix").unwrap(),
+        vec![123]
+    );
+    assert_eq!(reader.terms("word").len(), 400);
+}
+
+#[test]
 fn commit_user_data_round_trips_across_commits_and_merges() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

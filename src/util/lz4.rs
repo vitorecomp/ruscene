@@ -6,8 +6,9 @@
 //! selection) so the compressed bytes match what `LZ4.compressWithDictionary`
 //! produces. The decoder accepts anything the encoder emits.
 //!
-//! Only the `FastCompressionHashTable` strategy is implemented; it is the one
-//! the doc values consumer uses.
+//! Two hash-table strategies are implemented, matching Lucene: the
+//! `FastCompressionHashTable` used by the doc values consumer, and the
+//! `HighCompressionHashTable` used by the block-tree suffix writer.
 
 use crate::error::{Error, Result};
 use crate::store::{DataInput, DataOutput};
@@ -23,6 +24,15 @@ const MIN_MATCH: usize = 4;
 
 /// The last literals are always encoded verbatim (`LZ4.LAST_LITERALS`).
 const LAST_LITERALS: usize = 5;
+
+/// Log of the high-compression hash table (`LZ4.HASH_LOG_HC`).
+const HASH_LOG_HC: u32 = 15;
+
+/// Size of the high-compression hash table (`LZ4.HASH_TABLE_SIZE_HC`).
+const HASH_TABLE_SIZE_HC: usize = 1 << HASH_LOG_HC;
+
+/// Maximum number of chain positions tried per match (`LZ4.HighCompressionHashTable`).
+const MAX_ATTEMPTS: usize = 256;
 
 /// The LZ4 hash function, `(i * -1640531535) >>> (32 - hash_bits)`.
 fn hash(value: u32, hash_bits: u32) -> usize {
@@ -82,6 +92,24 @@ impl Default for HashTable {
     }
 }
 
+/// A strategy for finding candidate matches during compression.
+///
+/// Mirrors Lucene's `LZ4.HashTable` hierarchy: the fast strategy keeps only the
+/// last occurrence of each hash, while the high-compression one walks a chain of
+/// up to 256 occurrences.
+trait HashTableImpl {
+    /// Resets the table for a new compression of `bytes[off..off + len]`.
+    fn reset(&mut self, bytes: &[u8], off: usize, len: usize);
+    /// Seeds the table with every position in the dictionary region.
+    fn init_dictionary(&mut self, bytes: &[u8], dict_len: usize);
+    /// Returns the position of an earlier equal four-byte sequence, if any.
+    fn get(&mut self, bytes: &[u8], off: usize) -> Option<usize>;
+    /// Returns an older equal four-byte sequence than `off`, if any.
+    ///
+    /// Only the high-compression table tracks these.
+    fn previous(&mut self, bytes: &[u8], off: usize) -> Option<usize>;
+}
+
 impl HashTable {
     /// Creates an empty hash table (`LZ4.FastCompressionHashTable`).
     pub fn new() -> Self {
@@ -93,35 +121,6 @@ impl HashTable {
             end: 0,
             hash_log: 0,
         }
-    }
-
-    /// Resets the table for a new compression of `bytes[off..off + len]`.
-    fn reset(&mut self, off: usize, len: usize) {
-        self.base = off;
-        self.end = off + len;
-        let bits_per_offset: u32 = if len - LAST_LITERALS < (1 << 16) {
-            16
-        } else {
-            32
-        };
-        let bits_per_offset_log = 32 - (bits_per_offset - 1).leading_zeros();
-        self.hash_log = MEMORY_USAGE + 3 - bits_per_offset_log;
-        let needed = 1usize << self.hash_log;
-        if self.table.is_empty() || self.table.len() < needed || self.bits < bits_per_offset {
-            self.table = vec![0u32; needed];
-            self.bits = bits_per_offset;
-        }
-        self.last_off = off as i64 - 1;
-    }
-
-    /// Seeds the table with every position in the dictionary region.
-    fn init_dictionary(&mut self, bytes: &[u8], dict_len: usize) {
-        for i in 0..dict_len {
-            let value = read_int(bytes, self.base + i);
-            let slot = hash(value, self.hash_log);
-            self.set(slot, i as u32);
-        }
-        self.last_off += dict_len as i64;
     }
 
     /// Stores `value` at `slot`, truncating to the table's width.
@@ -143,8 +142,36 @@ impl HashTable {
         }
         previous
     }
+}
 
-    /// Returns the position of the most recent equal four-byte sequence, if any.
+impl HashTableImpl for HashTable {
+    fn reset(&mut self, _bytes: &[u8], off: usize, len: usize) {
+        self.base = off;
+        self.end = off + len;
+        let bits_per_offset: u32 = if len - LAST_LITERALS < (1 << 16) {
+            16
+        } else {
+            32
+        };
+        let bits_per_offset_log = 32 - (bits_per_offset - 1).leading_zeros();
+        self.hash_log = MEMORY_USAGE + 3 - bits_per_offset_log;
+        let needed = 1usize << self.hash_log;
+        if self.table.is_empty() || self.table.len() < needed || self.bits < bits_per_offset {
+            self.table = vec![0u32; needed];
+            self.bits = bits_per_offset;
+        }
+        self.last_off = off as i64 - 1;
+    }
+
+    fn init_dictionary(&mut self, bytes: &[u8], dict_len: usize) {
+        for i in 0..dict_len {
+            let value = read_int(bytes, self.base + i);
+            let slot = hash(value, self.hash_log);
+            self.set(slot, i as u32);
+        }
+        self.last_off += dict_len as i64;
+    }
+
     fn get(&mut self, bytes: &[u8], off: usize) -> Option<usize> {
         let value = read_int(bytes, off);
         let slot = hash(value, self.hash_log);
@@ -156,6 +183,146 @@ impl HashTable {
         } else {
             None
         }
+    }
+
+    fn previous(&mut self, _bytes: &[u8], _off: usize) -> Option<usize> {
+        None
+    }
+}
+
+/// Lucene's `LZ4.HighCompressionHashTable`: chains of up to 256 occurrences of
+/// each hashed four-byte sequence within the last 64 kB.
+///
+/// The table is reused across calls and, like Lucene's, is only partially
+/// cleared between them; the stale entries are validated by the `get`/`previous`
+/// guards, and this reuse is observable in the compressed output.
+#[derive(Clone, Debug)]
+pub struct HighCompressionHashTable {
+    /// The most recent offset of each hash, as an absolute file offset (`-1` for
+    /// empty). Stale entries from earlier calls are filtered by `get`.
+    hash_table: Vec<i32>,
+    /// The delta to the previous occurrence of the four bytes ending at a
+    /// position, indexed by the position modulo [`MAX_DISTANCE`] (`0xFFFF` for
+    /// none).
+    chain_table: Vec<u16>,
+    base: usize,
+    next: usize,
+    end: usize,
+    attempts: usize,
+}
+
+impl Default for HighCompressionHashTable {
+    fn default() -> Self {
+        HighCompressionHashTable::new()
+    }
+}
+
+impl HighCompressionHashTable {
+    /// Creates an empty high-compression hash table.
+    pub fn new() -> Self {
+        HighCompressionHashTable {
+            hash_table: vec![-1; HASH_TABLE_SIZE_HC],
+            chain_table: vec![0xFFFF; MAX_DISTANCE],
+            base: 0,
+            next: 0,
+            end: 0,
+            attempts: 0,
+        }
+    }
+
+    /// The hash-bucket index of a four-byte sequence, `LZ4.hashHC`.
+    fn hash_hc(value: u32) -> usize {
+        hash(value, HASH_LOG_HC)
+    }
+
+    /// Records the four bytes at `off` in both tables (`addHash`).
+    fn add_hash(&mut self, bytes: &[u8], off: usize) {
+        let value = read_int(bytes, off);
+        let slot = Self::hash_hc(value);
+        let mut delta = off as i64 - self.hash_table[slot] as i64;
+        if delta <= 0 || delta >= MAX_DISTANCE as i64 {
+            delta = (MAX_DISTANCE - 1) as i64;
+        }
+        self.chain_table[off & (MAX_DISTANCE - 1)] = delta as u16;
+        self.hash_table[slot] = off as i32;
+    }
+}
+
+impl HashTableImpl for HighCompressionHashTable {
+    fn reset(&mut self, _bytes: &[u8], off: usize, len: usize) {
+        if self.end.saturating_sub(self.base) < self.chain_table.len() {
+            // The previous call covered less than 64 kB: clear only the chain
+            // entries it could have written, keeping the rest of the table.
+            let start_offset = self.base & (MAX_DISTANCE - 1);
+            let end_offset = if self.end == 0 {
+                0
+            } else {
+                ((self.end - 1) & (MAX_DISTANCE - 1)) + 1
+            };
+            if start_offset < end_offset {
+                self.chain_table[start_offset..end_offset].fill(0xFFFF);
+            } else {
+                self.chain_table[..end_offset].fill(0xFFFF);
+                self.chain_table[start_offset..].fill(0xFFFF);
+            }
+        } else {
+            self.hash_table.fill(-1);
+            self.chain_table.fill(0xFFFF);
+        }
+        self.base = off;
+        self.next = off;
+        self.end = off + len;
+    }
+
+    fn init_dictionary(&mut self, bytes: &[u8], dict_len: usize) {
+        for i in 0..dict_len {
+            self.add_hash(bytes, self.base + i);
+        }
+        self.next += dict_len;
+    }
+
+    fn get(&mut self, bytes: &[u8], off: usize) -> Option<usize> {
+        while self.next < off {
+            self.add_hash(bytes, self.next);
+            self.next += 1;
+        }
+
+        let value = read_int(bytes, off);
+        let slot = Self::hash_hc(value);
+        self.attempts = 0;
+        let reference = self.hash_table[slot];
+        if reference < 0 || reference as usize >= off {
+            // Remainder from a previous call to `compress`.
+            return None;
+        }
+        let min = self.base.max(off.saturating_sub(MAX_DISTANCE - 1));
+        let mut r = reference as usize;
+        while r >= min && self.attempts < MAX_ATTEMPTS {
+            if read_int(bytes, r) == value {
+                return Some(r);
+            }
+            let delta = self.chain_table[r & (MAX_DISTANCE - 1)] as usize;
+            if delta > r {
+                break;
+            }
+            r -= delta;
+            self.attempts += 1;
+        }
+        None
+    }
+
+    fn previous(&mut self, bytes: &[u8], off: usize) -> Option<usize> {
+        let value = read_int(bytes, off);
+        let mut reference = off as i64 - (self.chain_table[off & (MAX_DISTANCE - 1)] as i64);
+        while reference >= self.base as i64 && self.attempts < MAX_ATTEMPTS {
+            let r = reference as usize;
+            if read_int(bytes, r) == value {
+                return Some(r);
+            }
+            reference -= self.chain_table[r & (MAX_DISTANCE - 1)] as i64;
+            self.attempts += 1;
+        }
+        None
     }
 }
 
@@ -217,22 +384,14 @@ fn encode_last_literals(
     encode_literals(bytes, token, anchor, literal_len, out)
 }
 
-/// Compresses `bytes[dict_off + dict_len..dict_off + dict_len + len]` into `out`.
-///
-/// `bytes[dict_off..dict_off + dict_len]` is used as a preset dictionary and
-/// must be at most [`MAX_DISTANCE`] bytes. This is Lucene's
-/// `LZ4.compressWithDictionary`.
-///
-/// # Errors
-///
-/// Returns [`Error::IllegalArgument`] if `dict_len` exceeds [`MAX_DISTANCE`].
-pub fn compress_with_dictionary(
+/// The shared LZ4 compression loop, generic over the match-finding strategy.
+fn compress_impl<H: HashTableImpl>(
     bytes: &[u8],
     dict_off: usize,
     dict_len: usize,
     len: usize,
     out: &mut dyn DataOutput,
-    ht: &mut HashTable,
+    ht: &mut H,
 ) -> Result<()> {
     if dict_len > MAX_DISTANCE {
         return Err(Error::illegal_argument(format!(
@@ -247,11 +406,11 @@ pub fn compress_with_dictionary(
     if len > LAST_LITERALS + MIN_MATCH {
         let limit = end - LAST_LITERALS;
         let match_limit = limit - MIN_MATCH;
-        ht.reset(dict_off, dict_len + len);
+        ht.reset(bytes, dict_off, dict_len + len);
         ht.init_dictionary(bytes, dict_len);
 
         'main: while off <= limit {
-            let reference;
+            let mut reference;
             loop {
                 if off >= match_limit {
                     break 'main;
@@ -265,8 +424,26 @@ pub fn compress_with_dictionary(
                 }
             }
 
-            let match_len =
+            let mut match_len =
                 MIN_MATCH + common_bytes(bytes, reference + MIN_MATCH, off + MIN_MATCH, limit);
+
+            // Try to find a better (more distant, longer) match, as the
+            // high-compression table does.
+            let min = off.saturating_sub(MAX_DISTANCE - 1).max(dict_off);
+            let mut r = ht.previous(bytes, reference);
+            while let Some(previous) = r {
+                if previous < min {
+                    break;
+                }
+                let previous_len =
+                    MIN_MATCH + common_bytes(bytes, previous + MIN_MATCH, off + MIN_MATCH, limit);
+                if previous_len > match_len {
+                    reference = previous;
+                    match_len = previous_len;
+                }
+                r = ht.previous(bytes, previous);
+            }
+
             encode_sequence(bytes, anchor, reference, off, match_len, out)?;
             off += match_len;
             anchor = off;
@@ -274,6 +451,39 @@ pub fn compress_with_dictionary(
     }
 
     encode_last_literals(bytes, anchor, end - anchor, out)
+}
+
+/// Compresses `bytes[dict_off + dict_len..dict_off + dict_len + len]` into `out`.
+///
+/// `bytes[dict_off..dict_off + dict_len]` is used as a preset dictionary and
+/// must be at most [`MAX_DISTANCE`] bytes. This is Lucene's
+/// `LZ4.compressWithDictionary` with a [`HashTable`].
+///
+/// # Errors
+///
+/// Returns [`Error::IllegalArgument`] if `dict_len` exceeds [`MAX_DISTANCE`].
+pub fn compress_with_dictionary(
+    bytes: &[u8],
+    dict_off: usize,
+    dict_len: usize,
+    len: usize,
+    out: &mut dyn DataOutput,
+    ht: &mut HashTable,
+) -> Result<()> {
+    compress_impl(bytes, dict_off, dict_len, len, out, ht)
+}
+
+/// Compresses `bytes[off..off + len]` into `out` with the high-compression
+/// match finder, Lucene's `LZ4.compress(byte[], int, int, DataOutput, HashTable)`
+/// when passed a `HighCompressionHashTable`.
+pub fn compress(
+    bytes: &[u8],
+    off: usize,
+    len: usize,
+    out: &mut dyn DataOutput,
+    ht: &mut HighCompressionHashTable,
+) -> Result<()> {
+    compress_impl(bytes, off, 0, len, out, ht)
 }
 
 /// Decompresses `decompressed_len` bytes into `dest[d_off..]`.

@@ -155,12 +155,12 @@ layout:
 - term dictionary (`.tim`/`.tip`/`.tmd`,
   `BlockTreeTermsDict`/`BlockTreeTermsIndex`/`BlockTreeTermsMeta`): the
   Lucene103 block tree, with its shared-prefix blocks, the `.tip` trie and its
-  floor splits, the run-length-coded term statistics, and each term's postings
-  term state (byte pointers into `.doc`/`.pos`/`.pay`).
+  floor splits, the run-length-coded term statistics, the LZ4 and
+  `LowercaseAsciiCompression` suffix blobs, and each term's postings term state
+  (byte pointers into `.doc`/`.pos`/`.pay`).
 
 The remaining gaps are the postings skip-list reader accelerations (ruscene
-walks a term's blocks sequentially), suffix compression in the block tree (LZ4
-and `LowercaseAsciiCompression`), and the segment-level `segments_N`/`.si`
+walks a term's blocks sequentially) and the segment-level `segments_N`/`.si`
 files, which follow Lucene's shape but are not compared byte-for-byte.
 
 ## Testing

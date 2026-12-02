@@ -13,14 +13,17 @@
 //! trie maps block prefixes to their `.tim` file pointers so a reader can seek
 //! straight to a block.
 //!
-//! Suffix compression (LZ4 and `LowercaseAsciiCompression`) is not implemented
-//! yet: a block whose suffixes are large enough to be worth compressing is
-//! rejected.
+//! A block whose suffix bytes are large enough to be worth compressing is
+//! written with LZ4 or `LowercaseAsciiCompression` (or left uncompressed when
+//! neither helps), exactly as Lucene chooses.
 
 use crate::error::{Error, Result};
 use crate::index::IndexOptions;
+use crate::store::ByteArrayDataInput;
 use crate::store::ByteArrayDataOutput;
 use crate::store::data_output::DataOutput;
+use crate::util::lowercase_ascii_compression;
+use crate::util::lz4::{self, HighCompressionHashTable};
 use std::collections::BTreeMap;
 
 /// Minimum number of entries in a block (`DEFAULT_MIN_BLOCK_SIZE`).
@@ -787,6 +790,9 @@ struct TermsWriter<'a> {
     write_freqs: bool,
     write_positions: bool,
     write_payloads: bool,
+    /// The LZ4 hash table shared by every compressed block of this field
+    /// (`Lucene103BlockTreeTermsWriter.TermsWriter.compressionHashTable`).
+    compression_hash_table: Option<HighCompressionHashTable>,
 }
 
 impl<'a> TermsWriter<'a> {
@@ -811,6 +817,7 @@ impl<'a> TermsWriter<'a> {
             write_freqs,
             write_positions,
             write_payloads: field.has_payloads,
+            compression_hash_table: None,
         }
     }
 
@@ -1036,17 +1043,51 @@ impl TermsWriter<'_> {
         }
         stats.finish()?;
 
+        // Write the suffix blob, compressed with LZ4 or
+        // `LowercaseAsciiCompression` when that shrinks it enough.
+        let mut compression_code = 0i64;
+        let mut compressed: Vec<u8> = Vec::new();
         if suffix_writer.len() > 2 * num_entries && prefix_length > 2 {
-            return Err(Error::Other(
-                "block tree: suffix compression is not implemented".to_string(),
-            ));
+            // LZ4 only inserts references for runs of 4+ bytes, so only try it
+            // when the average suffix is longer than 6.
+            if suffix_writer.len() > 6 * num_entries {
+                let hash_table = self
+                    .compression_hash_table
+                    .get_or_insert_with(HighCompressionHashTable::new);
+                let mut spare = ByteArrayDataOutput::new();
+                lz4::compress(
+                    &suffix_writer,
+                    0,
+                    suffix_writer.len(),
+                    &mut spare,
+                    hash_table,
+                )?;
+                let spare = spare.into_bytes();
+                if spare.len() < suffix_writer.len() - (suffix_writer.len() >> 2) {
+                    // LZ4 saved more than 25%, go for it.
+                    compression_code = 2;
+                    compressed = spare;
+                }
+            }
+            if compression_code == 0 {
+                let mut spare = ByteArrayDataOutput::new();
+                if lowercase_ascii_compression::compress(&suffix_writer, &mut spare)? {
+                    compression_code = 1;
+                    compressed = spare.into_bytes();
+                }
+            }
         }
         let mut token: i64 = (suffix_writer.len() as i64) << 3;
         if is_leaf_block {
             token |= 0x04;
         }
+        token |= compression_code;
         self.tim.write_vlong(token)?;
-        self.tim.write_bytes(&suffix_writer)?;
+        if compression_code == 0 {
+            self.tim.write_bytes(&suffix_writer)?;
+        } else {
+            self.tim.write_bytes(&compressed)?;
+        }
 
         let length_bytes = suffix_lengths.into_bytes();
         let num_suffix_bytes = length_bytes.len();
@@ -1085,6 +1126,38 @@ impl TermsWriter<'_> {
 /// Decodes a zig-zag encoded signed value.
 fn zig_zag_decode(value: u64) -> i64 {
     ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// Decodes a block's suffix blob at `*pos`, advancing it past the bytes read.
+///
+/// `code` selects the compression algorithm: `0` is uncompressed, `1` is
+/// `LowercaseAsciiCompression` and `2` is LZ4; `len` is the *uncompressed*
+/// length (`CompressionAlgorithm`).
+fn decode_suffixes(tim: &[u8], pos: &mut usize, len: usize, code: u64) -> Result<Vec<u8>> {
+    match code {
+        0 => {
+            let suffixes = tim[*pos..*pos + len].to_vec();
+            *pos += len;
+            Ok(suffixes)
+        }
+        1 => {
+            let mut input = ByteArrayDataInput::from_slice(&tim[*pos..]);
+            let mut suffixes = vec![0u8; len];
+            lowercase_ascii_compression::decompress(&mut input, &mut suffixes)?;
+            *pos += input.position();
+            Ok(suffixes)
+        }
+        2 => {
+            let mut input = ByteArrayDataInput::from_slice(&tim[*pos..]);
+            let mut suffixes = vec![0u8; len];
+            lz4::decompress(&mut input, len, &mut suffixes, 0)?;
+            *pos += input.position();
+            Ok(suffixes)
+        }
+        _ => Err(Error::corrupt(format!(
+            "block tree: unknown suffix compression code {code}"
+        ))),
+    }
 }
 
 /// Reads every `(term, state)` pair of a field, in term order.
@@ -1130,13 +1203,7 @@ fn read_block(
     let token = read_vlong(tim, &mut pos);
     let is_leaf = token & 0x04 != 0;
     let num_suffix_bytes = (token >> 3) as usize;
-    if token & 0x03 != 0 {
-        return Err(Error::Other(
-            "block tree: compressed suffix blocks are not implemented".to_string(),
-        ));
-    }
-    let suffixes_start = pos;
-    pos += num_suffix_bytes;
+    let suffixes = decode_suffixes(tim, &mut pos, num_suffix_bytes, token & 0x03)?;
 
     let suffix_len_code = read_vint(tim, &mut pos);
     let all_equal = suffix_len_code & 1 != 0;
@@ -1159,7 +1226,7 @@ fn read_block(
     pos += num_meta_bytes;
     let fp_end = pos;
 
-    let mut suffix_pos = suffixes_start;
+    let mut suffix_pos = 0usize;
     let mut len_cursor = 0usize;
     let mut stats_cursor = stats_start;
     let mut meta_cursor = meta_start;
@@ -1179,7 +1246,7 @@ fn read_block(
             let entry = read_vint(&suffix_lengths, &mut len_cursor);
             ((entry >> 1) as usize, entry & 1 != 0)
         };
-        let suffix = &tim[suffix_pos..suffix_pos + suffix_length];
+        let suffix = &suffixes[suffix_pos..suffix_pos + suffix_length];
         suffix_pos += suffix_length;
         let mut term = prefix.to_vec();
         term.extend_from_slice(suffix);
@@ -1343,13 +1410,7 @@ fn scan_block(
     let token = read_vlong(tim, &mut pos);
     let is_leaf = token & 0x04 != 0;
     let num_suffix_bytes = (token >> 3) as usize;
-    if token & 0x03 != 0 {
-        return Err(Error::Other(
-            "block tree: compressed suffix blocks are not implemented".to_string(),
-        ));
-    }
-    let suffixes_start = pos;
-    pos += num_suffix_bytes;
+    let suffixes = decode_suffixes(tim, &mut pos, num_suffix_bytes, token & 0x03)?;
 
     let suffix_len_code = read_vint(tim, &mut pos);
     let all_equal = suffix_len_code & 1 != 0;
@@ -1372,7 +1433,7 @@ fn scan_block(
     pos += num_meta_bytes;
     let fp_end = pos;
 
-    let mut suffix_pos = suffixes_start;
+    let mut suffix_pos = 0usize;
     let mut len_cursor = 0usize;
     let mut stats_cursor = stats_start;
     let mut meta_cursor = meta_start;
@@ -1391,7 +1452,7 @@ fn scan_block(
             let entry = read_vint(&suffix_lengths, &mut len_cursor);
             ((entry >> 1) as usize, entry & 1 != 0)
         };
-        let suffix = &tim[suffix_pos..suffix_pos + suffix_length];
+        let suffix = &suffixes[suffix_pos..suffix_pos + suffix_length];
         suffix_pos += suffix_length;
         let mut term = prefix.to_vec();
         term.extend_from_slice(suffix);
@@ -1666,6 +1727,13 @@ mod tests {
     const FLOOR_TMD: &str =
         "01003cac02ac02ac020461303030046132313938064b5b00000000000000c701000000000000";
 
+    const COMPRESS_TIM: &str = "32a506e2a2e2efa2adb5a4a2b9adb3e3abe6e8a3b6b8b7e4a8f1aca4b4a93b25e6a230a531b5e52623adb4666fe6a9e67af87867ac71ad2778aae2a8aae2f1a8b5b5e66967ed35e973a62aeaa4f800330401311a7e0005050505050505050505050505050505050505050505050543a508ede8b8faadf4f1afeee6aaa4aef2e2f3afe3b5e8efefedb7affba6acf0ecf8fbb078b1f071aaaaa5f1b6a2f472e7b5a9b273adb83325a66db3b0b9a23462b13174eeaa26f47ae235f56bb56a75b7ed79366926aeb674f9a3b7a631f237b2eae7f864220043040141227e19050505050505050505050505050505050505050505050505050505050505050532a506a2a5edbbe2b1a6f0a3a2f9a5a3aeb1b4e3baaae9a4ace2f8e4b7b56d25a9ae6265f5a631e666f9266632f1f5a7a4eaaa2770e2b927bbb5ee686deee368b92632e9aaf927a9763136aa68ea00330401311a7e3a05050505050505050505050505050505050505050505050543a508adeceaacedf8a2fbaee9f5f0eef5aea5efe7a6b4aff2f9e9f0e4b1b8b0f0eaadf1a2a322716db571b1f9ae2632aba635b236b9ea3368b1b97374aaaef4a6a36374b13532f5a3ee67356f2676357af9abb6ac31bab6f86aaf776a23e4f7b575f3f8a72e0043040141227e53050505050505050505050505050505050505050505050505050505050505050536e506a2a8f9ade2f4f2a2a3e6aab1e3b2e3a6a4a3b5b5a4efeeaae4bba6b965acb96ea538f263266aea32a676e36727a7f5f667b3eeabe8e566bae8f0396f2922b2a4692eaab3297a23e86a6bf5772a77eeac6b00370401351c7e7405050505050505050505050505050505050505050505050505053fe507eeeda7e2aeb8f9f1efaab2e6aff6aaf5f0a8e3eab0b3b5f9b1e5eeeef1f1a76332a2b9b2b2aeb26732faaa76732ca32bf337b53a7469aeefb475a7a435a6b9b3757232a836642af776b063acb6bb75bb77edeef0b7f9a76578eab9b4b8003f04013d217e8f0105050505050505050505050505050505050505050505050505050505050534c506e2ecaab9e2b8a3eea3a9b6a3a3f5aef2e4a7a7a7a4f2b9f6a5a4b2aba5f02afaa6a2a32fe6ad3624e6796e73e76be768e73679b76828f22ca874ea3be9a623b0e9713665aaa36ef4aa6f67e9eaba00350401331c7eae01050505050505050505050505050505050505050505050505053fe507aea4b9f9eeb0f2eeafe2abe3efaee3f2afb9b6e7f0ebaef6b0f7e7ebf1a8b9fab174b2af3266aba472b2a373f3a3b6a873efae77b33ba76c342cb93bb478b2f0b52aabe57576e3b4b667f6a976b36ef8b7a527adf7f0baa2b8e2b2f1f8003f04013d217ec80105050505050505050505050505050505050505050505050505050505050532a506a2a4e3f6e2afb6aba2bbeebae3ade7efa3b8baa4a4aaf2b3e476ab282568a377a5b3b62c26a5aebb66f1e7f0e722faa5672eb2b4a7ba6be928eca3f828f776ede9a9af2269f5e7316ae6ba00330401311b7ee70105050505050505050505050505050505050505050505050543a508adeafae7edf6b2b6aee8ababeef4e3faafe5b6efeff1efa4b0e3a7b3b0eefae8f03ab237712cab2cf178a3fb7269b6b0b2b5afe533a7a7b4b3f2baa97464b2787430eb2d75a2a462f5edf671f5f9af66b6abe7b536b6baaa37e8f2f9b7342bee78a6e40043040141237e8002050505050505050505050505050505050505050505050505050505050505050536e506a2e7efa8e2b3a7b7a3a4faace3f0b2bba4e2abb0a4aee4a5e4b9b674656baf29e5b7e77866a8fa2da6f4f3222766ebf1a732e4a668a3f6b5a8efefeae83b67f9a92c3aaee978b3e32a6aabf2ea76a4272b00370401351d7ea10205050505050505050505050505050505050505050505050505053fe507eeabb6f7aef7efecefe9a7fbafb4faf0f0a6b3e5f0f2ebf4b1a4e4e9f1afb678b17baf6db22da82232b8ba71b36ab32673f6abb574a8a4eaf433b6b9b5656f2e3571a8a3f662baf236ae33e7f6ba2b3637ace4abf7f776fa38e96f2f78003f04013d217ebc0205050505050505050505050505050505050505050505050505050505050534c506a2eabab4a2b6b3e9e3e8abb8e3b4a4eda4e5b7a2a4f1aff1e5a3e826a5aebab5a57ab36ae6ac2bf9e678a4aee7697723e7356f72e8e7e8e72832fab6a9e4332be9302b3aeae264af2a2d7764ea7900350401331c7edb020505050505050505050505050505050505050505050505050537e506aee3aff4aeafe8e9eebabaf8afecf3edeff8ece2b0aaa4f1f0b5f72671a76ff5f17368aab2e4baf9b2b0b3ae3322aca3f36ea4727379f7e734ebeff6f4f7e82b35283abaf53433ef3666ac247672a4333700370401351d7ef50205050505050505050505050505050505050505050505050505050fe001616263616162636261626363616263646162636561626366616263672a09d50d09d90b09dd0909e00709e60509e80309ea010000";
+    const COMPRESS_TIP: &str = "6037016cdd01643301016cdd01642f02016ded01642c03016de701642604016cdf01642405016def01642206016de7010304617f302a231c150e07e2630be26203216103301c0000000000000000";
+    const COMPRESS_TMD: &str = "0100900390039003900308616263616161616e0861626367787563733841860196000000000000005307000000000000";
+    const LZ4_TIM: &str = "3cf610b430305f73756666697830310900143209001433090014340900143509001436090014370900143809001339090014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a009032395f7375666669783d09013b1f7e0005050505050505050505050505050505050505050505050505050505053cf610b433305f73756666697833310900143209001433090014340900143509001436090014370900143809001339090014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a009035395f7375666669783d09013b1f7e1e050505050505050505050505050505050505050505050505050505050551c616b436305f73756666697836310900143209001433090014340900143509001436090014370900143809001339090014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a009039395f7375666669785109014f297e3c0505050505050505050505050505050505050505050505050505050505050505050505050505053cf610b430305f73756666697830310900143209001433090014340900143509001436090014370900143809001339090014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a009032395f7375666669783d09013b1f7e6405050505050505050505050505050505050505050505050505050505053cf610b433305f73756666697833310900143209001433090014340900143509001436090014370900143809001339090014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a009035395f7375666669783d09013b207e8201050505050505050505050505050505050505050505050505050505050551c616b436305f73756666697836310900143209001433090014340900143509001436090014370900143809001339090014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a009039395f7375666669785109014f2a7ea0010505050505050505050505050505050505050505050505050505050505050505050505050505053cf610b430305f73756666697830310900143209001433090014340900143509001436090014370900143809001339090014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a009032395f7375666669783d09013b207ec80105050505050505050505050505050505050505050505050505050505053cf610b433305f73756666697833310900143209001433090014340900143509001436090014370900143809001339090014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a009035395f7375666669783d09013b207ee601050505050505050505050505050505050505050505050505050505050551c616b436305f73756666697836310900143209001433090014340900143509001436090014370900143809001339090014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a009039395f7375666669785109014f2a7e84020505050505050505050505050505050505050505050505050505050505050505050505050505053cf610b430305f73756666697830310900143209001433090014340900143509001436090014370900143809001339090014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014315a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a0014325a009032395f7375666669783d09013b207eac0205050505050505050505050505050505050505050505050505050505053cf610b433305f73756666697833310900143209001433090014340900143509001436090014370900143809001339090014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014345a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a0014355a009035395f7375666669783d09013b207eca02050505050505050505050505050505050505050505050505050505050551c616b436305f73756666697836310900143209001433090014340900143509001436090014370900143809001339090014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014375a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014385a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a0014395a009039395f7375666669785109014f2a7ee80205050505050505050505050505050505050505050505050505050505050505050505050505050509a0037072656669785f3030303030307072656669785f3030303030317072656669785f3030303030327072656669785f303030303033181bd4111ba10d1bec081bb6040000";
+    const LZ4_TIP: &str = "60370233d70236ad05646a020233d70236af05649f040233d90236b10564d5060233d90236b1050304300f271e140ae23008e23003e23003e23003e23003e25f03e27803e26903e26603e26503e272032170032c240000000000000000";
+    const LZ4_TMD: &str = "01009003900390039003167072656669785f30303030303030305f737566666978167072656669785f30303030303339395f73756666697838509501a5000000000000006109000000000000";
+
     fn decode(hex: &str) -> Vec<u8> {
         (0..hex.len() / 2)
             .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
@@ -1777,6 +1845,29 @@ mod tests {
         v
     }
 
+    /// 400 terms with a shared 3-char prefix and a spread 5-letter suffix, so
+    /// no deeper prefix is dense and blocks compress with
+    /// `LowercaseAsciiCompression`.
+    fn vocab_compress() -> Vec<String> {
+        (0..400)
+            .map(|i| {
+                let mut x = (i * 7919 + 13) % 11_881_376; // 26^5
+                let mut suffix = [0u8; 5];
+                for slot in suffix.iter_mut().rev() {
+                    *slot = b'a' + (x % 26) as u8;
+                    x /= 26;
+                }
+                format!("abc{}", std::str::from_utf8(&suffix).unwrap())
+            })
+            .collect()
+    }
+
+    /// 400 terms with a shared 6-char prefix and a long, repetitive suffix, so
+    /// blocks compress with LZ4.
+    fn vocab_lz4() -> Vec<String> {
+        (0..400).map(|i| format!("prefix_{i:08}_suffix")).collect()
+    }
+
     fn corpus_from(vocab: &[String], num_docs: i32, with_positions: bool) -> FieldPostings {
         let mut terms: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
         for d in 0..num_docs {
@@ -1872,6 +1963,54 @@ mod tests {
     #[test]
     fn terms_dict_floor_matches_lucene() {
         run(&vocab_floor(), 300, (FLOOR_TIM, FLOOR_TIP, FLOOR_TMD));
+    }
+
+    #[test]
+    fn terms_dict_lowercase_ascii_compression_matches_lucene() {
+        run(
+            &vocab_compress(),
+            400,
+            (COMPRESS_TIM, COMPRESS_TIP, COMPRESS_TMD),
+        );
+    }
+
+    #[test]
+    fn terms_dict_lz4_compression_matches_lucene() {
+        run(&vocab_lz4(), 400, (LZ4_TIM, LZ4_TIP, LZ4_TMD));
+    }
+
+    /// The compressed corpora also read back term-for-term.
+    #[test]
+    fn compressed_terms_read_back() {
+        for vocab in [vocab_compress(), vocab_lz4()] {
+            let postings = corpus_from(&vocab, 400, false);
+            let files = lucene104_postings::write_all(
+                std::slice::from_ref(&postings),
+                [63, 63, 63],
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let expected = field_terms(&postings, &files.terms[&0], 400);
+            let terms = write_terms(std::slice::from_ref(&expected), [55, 56, 55]).unwrap();
+            let got = read_field(
+                &terms.tim,
+                IndexOptions::DocsAndFreqs,
+                false,
+                terms.fields[0].root_block_fp,
+            )
+            .unwrap();
+            let want: Vec<(Vec<u8>, TermState)> = expected
+                .terms
+                .iter()
+                .map(|t| {
+                    let mut state = t.state;
+                    state.pos_start_fp = 0;
+                    state.pay_start_fp = 0;
+                    (t.bytes.clone(), state)
+                })
+                .collect();
+            assert_eq!(got, want);
+        }
     }
 
     #[test]
