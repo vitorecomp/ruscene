@@ -1,0 +1,1148 @@
+//! The Lucene 10.3 block-tree terms dictionary, `Lucene103BlockTreeTermsWriter`.
+//!
+//! This is the terms dictionary that pairs with the Lucene104 postings format.
+//! It assigns terms to variable-length blocks according to shared prefixes, and
+//! stores the blocks in a `.tim` **data** file, a prefix trie in a `.tip`
+//! **index** file, and per-field metadata in a `.tmd` **meta** file.
+//!
+//! Terms arrive sorted; runs sharing a prefix of at least
+//! [`MIN_ITEMS_IN_BLOCK`] entries are packed into their own block once a
+//! different prefix starts (a "floor" split happens when a run exceeds
+//! [`MAX_ITEMS_IN_BLOCK`]). Each block records the suffix bytes, their lengths,
+//! the term statistics and the postings term state supplied by the caller. The
+//! trie maps block prefixes to their `.tim` file pointers so a reader can seek
+//! straight to a block.
+//!
+//! Suffix compression (LZ4 and `LowercaseAsciiCompression`) is not implemented
+//! yet: a block whose suffixes are large enough to be worth compressing is
+//! rejected.
+
+use crate::error::{Error, Result};
+use crate::index::IndexOptions;
+use crate::store::ByteArrayDataOutput;
+use crate::store::data_output::DataOutput;
+
+/// Minimum number of entries in a block (`DEFAULT_MIN_BLOCK_SIZE`).
+pub const MIN_ITEMS_IN_BLOCK: usize = 25;
+/// Maximum number of entries in a block before it is split (`DEFAULT_MAX_BLOCK_SIZE`).
+pub const MAX_ITEMS_IN_BLOCK: usize = 48;
+
+/// The postings term state the block tree stores in each term's metadata.
+///
+/// These are absolute file pointers (they count the postings file headers),
+/// matching `Lucene104PostingsWriter.IntBlockTermState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TermState {
+    /// Absolute pointer to the term's docs enumeration in `.doc`.
+    pub doc_start_fp: u64,
+    /// Absolute pointer to the term's positions enumeration in `.pos`.
+    pub pos_start_fp: u64,
+    /// Absolute pointer to the term's payloads enumeration in `.pay`.
+    pub pay_start_fp: u64,
+    /// Number of documents containing the term.
+    pub doc_freq: i32,
+    /// Total number of occurrences of the term.
+    pub total_term_freq: i64,
+    /// The document of a single-document term, or `-1`.
+    pub singleton_doc_id: i32,
+    /// Offset of the last positions block in `.pos`, or `-1`.
+    pub last_pos_block_offset: i64,
+}
+
+/// One term and its postings state, in sorted term order.
+#[derive(Clone, Debug)]
+pub struct Term {
+    /// The term bytes.
+    pub bytes: Vec<u8>,
+    /// The postings state for the term.
+    pub state: TermState,
+}
+
+/// One field's terms, ready to be written.
+#[derive(Clone, Debug)]
+pub struct FieldTerms {
+    /// The Lucene field number.
+    pub field_number: i32,
+    /// The field's index options, which select freqs/positions.
+    pub index_options: IndexOptions,
+    /// The terms in ascending byte order.
+    pub terms: Vec<Term>,
+    /// Number of documents that have this field.
+    pub doc_count: i32,
+    /// The smallest term.
+    pub min_term: Vec<u8>,
+    /// The largest term.
+    pub max_term: Vec<u8>,
+}
+
+/// The terms dictionary bodies a write produces, framing excluded.
+#[derive(Clone, Debug, Default)]
+pub struct TermsFiles {
+    /// The `.tim` body (after the index header).
+    pub tim: Vec<u8>,
+    /// The `.tip` body (after the index header).
+    pub tip: Vec<u8>,
+    /// The `.tmd` body after the postings terms header: the field count, the
+    /// per-field metadata and the two trailing file lengths.
+    pub tmd: Vec<u8>,
+}
+
+/// A decodable vlong needs at most this many low bytes.
+fn bytes_required_vlong(v: u64) -> usize {
+    8 - ((v | 1).leading_zeros() >> 3) as usize
+}
+
+/// Writes the low `n` bytes of `v`, little-endian.
+fn write_long_n_bytes(out: &mut Vec<u8>, v: u64, n: usize) {
+    let mut v = v;
+    for _ in 0..n {
+        out.push(v as u8);
+        v >>= 8;
+    }
+}
+
+/// The output of a trie node: the `.tim` block it points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrieOutput {
+    fp: u64,
+    has_terms: bool,
+    floor_data: Option<Vec<u8>>,
+}
+
+/// Encodes a non-leaf node's output pointer.
+fn encode_fp(output: &TrieOutput) -> u64 {
+    (u64::from(output.floor_data.is_some())) | (u64::from(output.has_terms) << 1) | (output.fp << 2)
+}
+
+/// How a multi-child trie node stores its child labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildSaveStrategy {
+    Bits = 2,
+    Array = 1,
+    ReverseArray = 0,
+}
+
+impl ChildSaveStrategy {
+    /// Number of bytes needed to store the labels.
+    fn need_bytes(self, min_label: i32, max_label: i32, label_cnt: usize) -> usize {
+        match self {
+            ChildSaveStrategy::Bits => ((max_label - min_label + 1 + 7) >> 3) as usize,
+            ChildSaveStrategy::Array => label_cnt - 1,
+            ChildSaveStrategy::ReverseArray => (max_label - min_label + 1) as usize - label_cnt + 1,
+        }
+    }
+
+    /// Chooses the cheapest strategy, preferring bits on ties.
+    fn choose(min_label: i32, max_label: i32, label_cnt: usize) -> Self {
+        let mut best = ChildSaveStrategy::Bits;
+        let mut best_cost = usize::MAX;
+        for strategy in [
+            ChildSaveStrategy::Bits,
+            ChildSaveStrategy::Array,
+            ChildSaveStrategy::ReverseArray,
+        ] {
+            let cost = strategy.need_bytes(min_label, max_label, label_cnt);
+            if cost < best_cost {
+                best = strategy;
+                best_cost = cost;
+            }
+        }
+        best
+    }
+
+    /// Writes the child labels.
+    fn save(self, labels: &[i32], out: &mut Vec<u8>) {
+        match self {
+            ChildSaveStrategy::Bits => {
+                let mut presence_bits = 1u8;
+                let mut presence_index = 0i32;
+                let mut previous = labels[0];
+                for &label in &labels[1..] {
+                    presence_index += label - previous;
+                    while presence_index >= 8 {
+                        out.push(presence_bits);
+                        presence_bits = 0;
+                        presence_index -= 8;
+                    }
+                    presence_bits |= 1 << presence_index;
+                    previous = label;
+                }
+                out.push(presence_bits);
+            }
+            ChildSaveStrategy::Array => {
+                for &label in &labels[1..] {
+                    out.push(label as u8);
+                }
+            }
+            ChildSaveStrategy::ReverseArray => {
+                out.push(*labels.last().unwrap() as u8);
+                let mut last = labels[0];
+                for &label in &labels[1..] {
+                    while last + 1 < label {
+                        last += 1;
+                        out.push(last as u8);
+                    }
+                    last = label;
+                }
+            }
+        }
+    }
+}
+
+/// A prefix trie over the block prefixes, saved to `.tip`.
+///
+/// Matches `org.apache.lucene.codecs.lucene103.blocktree.TrieBuilder`.
+#[derive(Clone, Debug, Default)]
+struct TrieBuilder {
+    empty_output: Option<TrieOutput>,
+    min_key: Vec<u8>,
+    min_output: Option<TrieOutput>,
+    /// Prefix-coded entries after `min_key`.
+    buffer: Vec<u8>,
+    last_key: Vec<u8>,
+    max_key_depth: usize,
+}
+
+impl TrieBuilder {
+    /// Creates a trie containing only output for `key`.
+    fn new(key: &[u8], output: TrieOutput) -> Self {
+        let mut builder = TrieBuilder {
+            max_key_depth: key.len(),
+            ..Default::default()
+        };
+        if key.is_empty() {
+            builder.empty_output = Some(output);
+        } else {
+            builder.min_key = key.to_vec();
+            builder.min_output = Some(output);
+            builder.last_key = key.to_vec();
+        }
+        builder
+    }
+
+    /// Appends every entry of `other`, whose keys must sort after this trie's.
+    fn append(&mut self, other: &TrieBuilder) {
+        if other.empty_output.is_some() && self.empty_output.is_none() {
+            self.empty_output = other.empty_output.clone();
+        }
+        if let Some(min_output) = &other.min_output {
+            let mismatch = common_prefix(&self.last_key, &other.min_key);
+            let suffix_len = other.min_key.len() - mismatch;
+            self.buffer.extend_from_slice(&encode_vint(mismatch as u32));
+            self.buffer
+                .extend_from_slice(&encode_vint(suffix_len as u32));
+            self.buffer.extend_from_slice(&other.min_key[mismatch..]);
+            self.buffer.extend_from_slice(&encode_vlong(min_output.fp));
+            self.buffer.push(u8::from(min_output.has_terms));
+            match &min_output.floor_data {
+                Some(floor) => {
+                    self.buffer
+                        .extend_from_slice(&encode_vint(floor.len() as u32));
+                    self.buffer.extend_from_slice(floor);
+                }
+                None => self.buffer.extend_from_slice(&encode_vint(0)),
+            }
+            self.buffer.extend_from_slice(&other.buffer);
+        }
+        self.last_key = other.last_key.clone();
+        self.max_key_depth = self.max_key_depth.max(other.max_key_depth);
+    }
+
+    /// Materializes every non-empty-key entry.
+    fn entries(&self) -> Vec<(Vec<u8>, TrieOutput)> {
+        let mut out = Vec::new();
+        if let Some(output) = &self.min_output {
+            out.push((self.min_key.clone(), output.clone()));
+        }
+        let mut key = self.min_key.clone();
+        let mut pos = 0usize;
+        while pos < self.buffer.len() {
+            let prefix_len = read_vint(&self.buffer, &mut pos);
+            let suffix_len = read_vint(&self.buffer, &mut pos);
+            key.truncate(prefix_len as usize);
+            key.extend_from_slice(&self.buffer[pos..pos + suffix_len as usize]);
+            pos += suffix_len as usize;
+            let fp = read_vlong(&self.buffer, &mut pos);
+            let has_terms = self.buffer[pos] == 1;
+            pos += 1;
+            let floor_len = read_vint(&self.buffer, &mut pos);
+            let floor_data = if floor_len > 0 {
+                let data = self.buffer[pos..pos + floor_len as usize].to_vec();
+                pos += floor_len as usize;
+                Some(data)
+            } else {
+                None
+            };
+            out.push((
+                key.clone(),
+                TrieOutput {
+                    fp,
+                    has_terms,
+                    floor_data,
+                },
+            ));
+        }
+        out
+    }
+
+    /// Serializes the trie, appending it and an 8-byte over-read guard to
+    /// `index`; returns the root node's offset relative to `start_fp`.
+    fn save(&self, index: &mut Vec<u8>, start_fp: u64) -> u64 {
+        let root_fp = self.save_nodes(index, start_fp);
+        index.extend_from_slice(&[0u8; 8]);
+        root_fp
+    }
+
+    /// Serializes the trie nodes, returning the root's relative offset.
+    fn save_nodes(&self, index: &mut Vec<u8>, start_fp: u64) -> u64 {
+        let mut frontier: Vec<FrontierNode> = (0..=self.max_key_depth)
+            .map(|_| FrontierNode::default())
+            .collect();
+        frontier[0].output = self.empty_output.clone();
+
+        let entries = self.entries();
+        let mut prev_key: Vec<u8> = Vec::new();
+        for (key, output) in entries {
+            let prev_key_len = prev_key.len();
+            let prefix_len = common_prefix(&prev_key, &key);
+            freeze_from(
+                &prev_key,
+                prev_key_len,
+                prefix_len,
+                &mut frontier,
+                start_fp,
+                index,
+            );
+            frontier[key.len()].output = Some(output);
+            prev_key = key;
+        }
+        freeze_from(&prev_key, prev_key.len(), 0, &mut frontier, start_fp, index);
+        freeze_node(&mut frontier[0], start_fp, index)
+    }
+}
+
+/// One depth level of the trie reconstruction frontier.
+#[derive(Clone, Debug, Default)]
+struct FrontierNode {
+    output: Option<TrieOutput>,
+    child_labels: Vec<i32>,
+    child_fps: Vec<u64>,
+}
+
+impl FrontierNode {
+    fn add_child(&mut self, label: i32, fp: u64) {
+        self.child_labels.push(label);
+        self.child_fps.push(fp);
+    }
+
+    fn reset(&mut self) {
+        self.output = None;
+        self.child_labels.clear();
+        self.child_fps.clear();
+    }
+}
+
+/// Freezes nodes from `key_len` down to `to_depth + 1`, registering each as a
+/// child of its parent.
+fn freeze_from(
+    key: &[u8],
+    key_len: usize,
+    to_depth: usize,
+    frontier: &mut [FrontierNode],
+    start_fp: u64,
+    index: &mut Vec<u8>,
+) {
+    let mut d = key_len;
+    while d > to_depth {
+        let fp = freeze_node(&mut frontier[d], start_fp, index);
+        frontier[d - 1].add_child(i32::from(key[d - 1]), fp);
+        frontier[d].reset();
+        d -= 1;
+    }
+}
+
+/// Serializes a single node, returning its offset relative to `start_fp`.
+fn freeze_node(node: &mut FrontierNode, start_fp: u64, index: &mut Vec<u8>) -> u64 {
+    let children_num = node.child_labels.len();
+
+    if children_num == 0 {
+        let bottom_fp = index.len() as u64 - start_fp;
+        let output = node.output.as_ref().expect("leaf nodes have output");
+        let output_fp_bytes = bytes_required_vlong(output.fp);
+        let header = ((output_fp_bytes as u32 - 1) << 2)
+            | (u32::from(output.has_terms) << 5)
+            | (u32::from(output.floor_data.is_some()) << 6);
+        index.push(header as u8);
+        write_long_n_bytes(index, output.fp, output_fp_bytes);
+        if let Some(floor) = &output.floor_data {
+            index.extend_from_slice(floor);
+        }
+        return bottom_fp;
+    }
+
+    if children_num == 1 {
+        let bottom_fp = index.len() as u64 - start_fp;
+        let child_delta = bottom_fp - node.child_fps[0];
+        let child_fp_bytes = bytes_required_vlong(child_delta);
+        let encoded_output_fp_bytes = match &node.output {
+            Some(output) => bytes_required_vlong(output.fp << 2),
+            None => 0,
+        };
+        let sign = if node.output.is_some() { 1u32 } else { 2u32 };
+        let header = sign
+            | ((child_fp_bytes as u32 - 1) << 2)
+            | ((encoded_output_fp_bytes as u32).wrapping_sub(1) << 5);
+        index.push(header as u8);
+        index.push(node.child_labels[0] as u8);
+        write_long_n_bytes(index, child_delta, child_fp_bytes);
+        if let Some(output) = &node.output {
+            let encoded_fp = encode_fp(output);
+            write_long_n_bytes(index, encoded_fp, encoded_output_fp_bytes);
+            if let Some(floor) = &output.floor_data {
+                index.extend_from_slice(floor);
+            }
+        }
+        return bottom_fp;
+    }
+
+    let bottom_fp = index.len() as u64 - start_fp;
+    let min_label = node.child_labels[0];
+    let max_label = node.child_labels[children_num - 1];
+    let strategy = ChildSaveStrategy::choose(min_label, max_label, children_num);
+    let strategy_bytes = strategy.need_bytes(min_label, max_label, children_num);
+    let max_child_delta = bottom_fp - node.child_fps[0];
+    let children_fp_bytes = bytes_required_vlong(max_child_delta);
+    let encoded_output_fp_bytes = match &node.output {
+        Some(output) => bytes_required_vlong(output.fp << 2),
+        None => 1,
+    };
+    let header = 3u64
+        | ((children_fp_bytes as u64 - 1) << 2)
+        | (u64::from(node.output.is_some()) << 5)
+        | ((encoded_output_fp_bytes as u64 - 1) << 6)
+        | ((strategy as u64) << 9)
+        | ((strategy_bytes as u64 - 1) << 11)
+        | ((min_label as u64) << 16);
+    write_long_n_bytes(index, header, 3);
+
+    if let Some(output) = &node.output {
+        let encoded_fp = encode_fp(output);
+        write_long_n_bytes(index, encoded_fp, encoded_output_fp_bytes);
+        if output.floor_data.is_some() {
+            index.push((children_num - 1) as u8);
+        }
+    }
+    let mut strategy_out = Vec::new();
+    strategy.save(&node.child_labels, &mut strategy_out);
+    debug_assert_eq!(strategy_out.len(), strategy_bytes);
+    index.extend_from_slice(&strategy_out);
+    for &child_fp in &node.child_fps {
+        write_long_n_bytes(index, bottom_fp - child_fp, children_fp_bytes);
+    }
+    if let Some(output) = &node.output
+        && let Some(floor) = &output.floor_data
+    {
+        index.extend_from_slice(floor);
+    }
+    bottom_fp
+}
+
+/// The number of leading bytes two keys share.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Encodes a non-negative vint (Lucene's `writeVInt`).
+fn encode_vint(mut value: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    while value & !0x7F != 0 {
+        out.push((value as u8 & 0x7F) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+/// Encodes a non-negative vlong (Lucene's `writeVLong`).
+fn encode_vlong(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while value & !0x7F != 0 {
+        out.push((value as u8 & 0x7F) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+/// Reads a vint from `data`, advancing `pos`.
+fn read_vint(data: &[u8], pos: &mut usize) -> u32 {
+    let mut value = 0u32;
+    let mut shift = 0;
+    loop {
+        let byte = data[*pos];
+        *pos += 1;
+        value |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// Reads a vlong from `data`, advancing `pos`.
+fn read_vlong(data: &[u8], pos: &mut usize) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = data[*pos];
+        *pos += 1;
+        value |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// A pending term or a pending block on the terms writer's stack.
+#[allow(clippy::large_enum_variant)]
+enum PendingEntry {
+    Term(usize),
+    Block(PendingBlock),
+}
+
+/// A completed block whose terms have already been written to `.tim`.
+struct PendingBlock {
+    prefix: Vec<u8>,
+    fp: u64,
+    has_terms: bool,
+    is_floor: bool,
+    floor_lead_byte: i32,
+    sub_indices: Option<Vec<TrieBuilder>>,
+    index: Option<TrieBuilder>,
+}
+
+/// Writes the terms dictionary bodies for a sequence of fields.
+///
+/// `header_lengths` are the `.tim`, `.tip` and `.tmd` index-header lengths, so
+/// block and trie pointers can be recorded as absolute file offsets.
+pub fn write_terms(fields: &[FieldTerms], header_lengths: [u64; 3]) -> Result<TermsFiles> {
+    let mut writer = TermsDictWriter {
+        tim: ByteArrayDataOutput::new(),
+        tip: Vec::new(),
+        fields_meta: Vec::new(),
+        num_fields: 0,
+        tim_header_length: header_lengths[0],
+        tip_header_length: header_lengths[1],
+    };
+    for field in fields {
+        writer.write_field(field)?;
+    }
+    let mut tmd = ByteArrayDataOutput::new();
+    tmd.write_vint(writer.num_fields)?;
+    tmd.write_bytes(&writer.fields_meta)?;
+    let index_len = header_lengths[1] + writer.tip.len() as u64 + 16;
+    let tim_len = header_lengths[0] + writer.tim.len() as u64 + 16;
+    tmd.write_long(index_len as i64)?;
+    tmd.write_long(tim_len as i64)?;
+    Ok(TermsFiles {
+        tim: writer.tim.into_bytes(),
+        tip: writer.tip,
+        tmd: tmd.into_bytes(),
+    })
+}
+
+/// The mutable state shared across fields.
+struct TermsDictWriter {
+    tim: ByteArrayDataOutput,
+    tip: Vec<u8>,
+    fields_meta: Vec<u8>,
+    num_fields: i32,
+    tim_header_length: u64,
+    tip_header_length: u64,
+}
+
+impl TermsDictWriter {
+    /// Writes one field's blocks, trie and metadata.
+    fn write_field(&mut self, field: &FieldTerms) -> Result<()> {
+        if field.terms.is_empty() {
+            return Ok(());
+        }
+        let mut field_writer = TermsWriter::new(field, self.tim_header_length, &mut self.tim);
+        for (index, _) in field.terms.iter().enumerate() {
+            field_writer.push_term(&field.terms[index].bytes)?;
+            field_writer.pending.push(PendingEntry::Term(index));
+        }
+        field_writer.finish()?;
+
+        // The root is the last pending entry and owns the trie.
+        let root = match field_writer.into_root() {
+            Some(PendingEntry::Block(block)) => block,
+            _ => return Err(Error::Other("block tree: missing root block".to_string())),
+        };
+        let index = root.index.expect("root block has an index");
+
+        let mut field_meta = ByteArrayDataOutput::new();
+        field_meta.write_vint(field.field_number)?;
+        field_meta.write_vlong(field.terms.len() as i64)?;
+        let has_freqs = field.index_options != IndexOptions::Docs;
+        let sum_total_term_freq: i64 = field
+            .terms
+            .iter()
+            .map(|term| term.state.total_term_freq)
+            .sum();
+        let sum_doc_freq: i64 = field
+            .terms
+            .iter()
+            .map(|term| term.state.doc_freq as i64)
+            .sum();
+        if has_freqs {
+            field_meta.write_vlong(sum_total_term_freq)?;
+        }
+        field_meta.write_vlong(sum_doc_freq)?;
+        field_meta.write_vint(field.doc_count)?;
+        write_bytes_ref(&mut field_meta, &field.min_term)?;
+        write_bytes_ref(&mut field_meta, &field.max_term)?;
+
+        let trie_start = self.tip.len() as u64;
+        let index_start = self.tip_header_length + trie_start;
+        let root_fp = index.save(&mut self.tip, trie_start);
+        let index_end = self.tip_header_length + self.tip.len() as u64;
+        field_meta.write_vlong(index_start as i64)?;
+        field_meta.write_vlong(root_fp as i64)?;
+        field_meta.write_vlong(index_end as i64)?;
+
+        self.fields_meta.extend_from_slice(&field_meta.into_bytes());
+        self.num_fields += 1;
+        Ok(())
+    }
+}
+
+/// Writes a length-prefixed byte string (`writeBytesRef`).
+fn write_bytes_ref(out: &mut ByteArrayDataOutput, bytes: &[u8]) -> Result<()> {
+    out.write_vint(bytes.len() as i32)?;
+    out.write_bytes(bytes)
+}
+
+/// Encodes a signed value into an unsigned one (`BitUtil.zigZagEncode`).
+fn zig_zag_encode(value: i64) -> u64 {
+    ((value >> 63) ^ (value << 1)) as u64
+}
+
+/// Run-length encodes term statistics (`StatsWriter`).
+struct StatsWriter {
+    out: ByteArrayDataOutput,
+    has_freqs: bool,
+    singleton_count: i32,
+}
+
+impl StatsWriter {
+    fn new(has_freqs: bool) -> Self {
+        StatsWriter {
+            out: ByteArrayDataOutput::new(),
+            has_freqs,
+            singleton_count: 0,
+        }
+    }
+
+    fn add(&mut self, df: i32, ttf: i64) -> Result<()> {
+        if df == 1 && (!self.has_freqs || ttf == 1) {
+            self.singleton_count += 1;
+        } else {
+            self.finish()?;
+            self.out.write_vint(df << 1)?;
+            if self.has_freqs {
+                self.out.write_vlong(ttf - df as i64)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.singleton_count > 0 {
+            self.out.write_vint(((self.singleton_count - 1) << 1) | 1)?;
+            self.singleton_count = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Writes one term's postings state (`Lucene104PostingsWriter.encodeTerm`).
+fn encode_term(
+    out: &mut ByteArrayDataOutput,
+    state: &TermState,
+    last: &mut TermState,
+    absolute: bool,
+    write_positions: bool,
+) -> Result<()> {
+    if absolute {
+        *last = TermState {
+            doc_start_fp: 0,
+            pos_start_fp: 0,
+            pay_start_fp: 0,
+            doc_freq: 0,
+            total_term_freq: 0,
+            singleton_doc_id: -1,
+            last_pos_block_offset: -1,
+        };
+    }
+    if last.singleton_doc_id != -1
+        && state.singleton_doc_id != -1
+        && state.doc_start_fp == last.doc_start_fp
+    {
+        let delta = i64::from(state.singleton_doc_id) - i64::from(last.singleton_doc_id);
+        out.write_vlong(((zig_zag_encode(delta) << 1) | 1) as i64)?;
+    } else {
+        out.write_vlong(((state.doc_start_fp - last.doc_start_fp) << 1) as i64)?;
+        if state.singleton_doc_id != -1 {
+            out.write_vint(state.singleton_doc_id)?;
+        }
+    }
+    if write_positions {
+        out.write_vlong((state.pos_start_fp - last.pos_start_fp) as i64)?;
+    }
+    if write_positions && state.last_pos_block_offset != -1 {
+        out.write_vlong(state.last_pos_block_offset)?;
+    }
+    *last = *state;
+    Ok(())
+}
+
+/// Per-field block assembly, matching `Lucene103BlockTreeTermsWriter.TermsWriter`.
+struct TermsWriter<'a> {
+    field: &'a FieldTerms,
+    tim: &'a mut ByteArrayDataOutput,
+    pending: Vec<PendingEntry>,
+    prefix_starts: Vec<i32>,
+    last_term: Vec<u8>,
+    new_blocks: Vec<PendingBlock>,
+    last_state: TermState,
+    tim_header_length: u64,
+    write_freqs: bool,
+    write_positions: bool,
+}
+
+impl<'a> TermsWriter<'a> {
+    fn new(
+        field: &'a FieldTerms,
+        tim_header_length: u64,
+        tim: &'a mut ByteArrayDataOutput,
+    ) -> Self {
+        let write_freqs = field.index_options != IndexOptions::Docs;
+        let write_positions = field
+            .index_options
+            .subsumes(IndexOptions::DocsAndFreqsAndPositions);
+        TermsWriter {
+            field,
+            tim,
+            pending: Vec::new(),
+            prefix_starts: Vec::new(),
+            last_term: Vec::new(),
+            new_blocks: Vec::new(),
+            last_state: TermState::default(),
+            tim_header_length,
+            write_freqs,
+            write_positions,
+        }
+    }
+
+    /// Pushes a new term, closing any prefix runs that are now complete.
+    fn push_term(&mut self, text: &[u8]) -> Result<()> {
+        let prefix_length = common_prefix(&self.last_term, text);
+        let mut i = self.last_term.len() as isize - 1;
+        while i >= prefix_length as isize {
+            let prefix_top_size = self.pending.len() as i32 - self.prefix_starts[i as usize];
+            if prefix_top_size >= MIN_ITEMS_IN_BLOCK as i32 {
+                self.write_blocks(i as usize + 1, prefix_top_size as usize)?;
+                self.prefix_starts[i as usize] -= prefix_top_size - 1;
+            }
+            i -= 1;
+        }
+        if self.prefix_starts.len() < text.len() {
+            self.prefix_starts.resize(text.len(), 0);
+        }
+        for slot in self
+            .prefix_starts
+            .iter_mut()
+            .take(text.len())
+            .skip(prefix_length)
+        {
+            *slot = self.pending.len() as i32;
+        }
+        self.last_term = text.to_vec();
+        Ok(())
+    }
+
+    /// Writes the top `count` pending entries as blocks.
+    fn write_blocks(&mut self, prefix_length: usize, count: usize) -> Result<()> {
+        let start = self.pending.len() - count;
+        let end = self.pending.len();
+        let mut next_block_start = start;
+        let mut next_floor_lead_label = -1i32;
+        let mut last_suffix_lead_label = -1i32;
+        let mut has_terms = false;
+        let mut has_sub_blocks = false;
+
+        for i in start..end {
+            let suffix_lead_label = match &self.pending[i] {
+                PendingEntry::Term(t) => {
+                    let term = &self.field.terms[*t].bytes;
+                    if term.len() == prefix_length {
+                        -1
+                    } else {
+                        i32::from(term[prefix_length])
+                    }
+                }
+                PendingEntry::Block(block) => i32::from(block.prefix[prefix_length]),
+            };
+
+            if suffix_lead_label != last_suffix_lead_label {
+                let items_in_block = i - next_block_start;
+                if items_in_block >= MIN_ITEMS_IN_BLOCK
+                    && end - next_block_start > MAX_ITEMS_IN_BLOCK
+                {
+                    let is_floor = items_in_block < count;
+                    let block = self.write_block(
+                        prefix_length,
+                        is_floor,
+                        next_floor_lead_label,
+                        next_block_start,
+                        i,
+                        has_terms,
+                        has_sub_blocks,
+                    )?;
+                    self.new_blocks.push(block);
+                    has_terms = false;
+                    has_sub_blocks = false;
+                    next_floor_lead_label = suffix_lead_label;
+                    next_block_start = i;
+                }
+                last_suffix_lead_label = suffix_lead_label;
+            }
+
+            match &self.pending[i] {
+                PendingEntry::Term(_) => has_terms = true,
+                PendingEntry::Block(_) => has_sub_blocks = true,
+            }
+        }
+
+        if next_block_start < end {
+            let items_in_block = end - next_block_start;
+            let is_floor = items_in_block < count;
+            let block = self.write_block(
+                prefix_length,
+                is_floor,
+                next_floor_lead_label,
+                next_block_start,
+                end,
+                has_terms,
+                has_sub_blocks,
+            )?;
+            self.new_blocks.push(block);
+        }
+
+        let mut blocks = std::mem::take(&mut self.new_blocks);
+        let mut first = blocks.remove(0);
+        let mut scratch = ByteArrayDataOutput::new();
+        let floor_data = if first.is_floor {
+            scratch.write_vint(blocks.len() as i32)?;
+            for sub in &blocks {
+                scratch.write_byte(sub.floor_lead_byte as u8)?;
+                scratch
+                    .write_vlong((((sub.fp - first.fp) << 1) | u64::from(sub.has_terms)) as i64)?;
+            }
+            Some(scratch.as_slice().to_vec())
+        } else {
+            None
+        };
+        let mut trie = TrieBuilder::new(
+            &first.prefix,
+            TrieOutput {
+                fp: first.fp,
+                has_terms: first.has_terms,
+                floor_data,
+            },
+        );
+        for sub in first.sub_indices.take().unwrap_or_default() {
+            trie.append(&sub);
+        }
+        for block in &mut blocks {
+            for sub in block.sub_indices.take().unwrap_or_default() {
+                trie.append(&sub);
+            }
+        }
+        first.index = Some(trie);
+
+        self.pending.truncate(self.pending.len() - count);
+        self.pending.push(PendingEntry::Block(first));
+        Ok(())
+    }
+
+    /// Finishes the field, leaving the root block in `pending`.
+    fn finish(&mut self) -> Result<()> {
+        self.push_term(&[])?;
+        self.push_term(&[])?;
+        let count = self.pending.len();
+        self.write_blocks(0, count)
+    }
+
+    /// Consumes the writer, returning the single remaining pending entry.
+    fn into_root(mut self) -> Option<PendingEntry> {
+        if self.pending.len() == 1 {
+            self.pending.pop()
+        } else {
+            None
+        }
+    }
+}
+
+impl TermsWriter<'_> {
+    /// Writes the slice `pending[start..end]` as one block.
+    #[allow(clippy::too_many_arguments)]
+    fn write_block(
+        &mut self,
+        prefix_length: usize,
+        is_floor: bool,
+        floor_lead_label: i32,
+        start: usize,
+        end: usize,
+        has_terms: bool,
+        has_sub_blocks: bool,
+    ) -> Result<PendingBlock> {
+        let start_fp = self.tim_header_length + self.tim.len() as u64;
+        let has_floor_lead_label = is_floor && floor_lead_label != -1;
+        let mut prefix = self.last_term[..prefix_length].to_vec();
+
+        let num_entries = end - start;
+        let mut code = (num_entries << 1) as i32;
+        if end == self.pending.len() {
+            code |= 1;
+        }
+        self.tim.write_vint(code)?;
+
+        let is_leaf_block = !has_sub_blocks;
+        let mut sub_indices = if is_leaf_block {
+            None
+        } else {
+            Some(Vec::new())
+        };
+        let mut suffix_lengths = ByteArrayDataOutput::new();
+        let mut suffix_writer: Vec<u8> = Vec::new();
+        let mut stats = StatsWriter::new(self.write_freqs);
+        let mut meta_writer = ByteArrayDataOutput::new();
+        let mut absolute = true;
+
+        for i in start..end {
+            match &self.pending[i] {
+                PendingEntry::Term(t) => {
+                    let term = &self.field.terms[*t];
+                    let suffix = term.bytes.len() - prefix_length;
+                    if is_leaf_block {
+                        suffix_lengths.write_vint(suffix as i32)?;
+                    } else {
+                        suffix_lengths.write_vint((suffix << 1) as i32)?;
+                    }
+                    suffix_writer.extend_from_slice(&term.bytes[prefix_length..]);
+                    stats.add(term.state.doc_freq, term.state.total_term_freq)?;
+                    encode_term(
+                        &mut meta_writer,
+                        &term.state,
+                        &mut self.last_state,
+                        absolute,
+                        self.write_positions,
+                    )?;
+                    absolute = false;
+                }
+                PendingEntry::Block(block) => {
+                    let suffix = block.prefix.len() - prefix_length;
+                    suffix_lengths.write_vint(((suffix << 1) | 1) as i32)?;
+                    suffix_writer.extend_from_slice(&block.prefix[prefix_length..]);
+                    suffix_lengths.write_vlong((start_fp - block.fp) as i64)?;
+                    sub_indices
+                        .as_mut()
+                        .unwrap()
+                        .push(block.index.clone().expect("sub-block has an index"));
+                }
+            }
+        }
+        stats.finish()?;
+
+        if suffix_writer.len() > 2 * num_entries && prefix_length > 2 {
+            return Err(Error::Other(
+                "block tree: suffix compression is not implemented".to_string(),
+            ));
+        }
+        let mut token: i64 = (suffix_writer.len() as i64) << 3;
+        if is_leaf_block {
+            token |= 0x04;
+        }
+        self.tim.write_vlong(token)?;
+        self.tim.write_bytes(&suffix_writer)?;
+
+        let length_bytes = suffix_lengths.into_bytes();
+        let num_suffix_bytes = length_bytes.len();
+        if length_bytes[1..].iter().all(|&b| b == length_bytes[0]) {
+            self.tim.write_vint(((num_suffix_bytes << 1) | 1) as i32)?;
+            self.tim.write_byte(length_bytes[0])?;
+        } else {
+            self.tim.write_vint((num_suffix_bytes << 1) as i32)?;
+            self.tim.write_bytes(&length_bytes)?;
+        }
+
+        let stats_bytes = stats.out.as_slice().to_vec();
+        self.tim.write_vint(stats_bytes.len() as i32)?;
+        self.tim.write_bytes(&stats_bytes)?;
+
+        let meta_bytes = meta_writer.into_bytes();
+        self.tim.write_vint(meta_bytes.len() as i32)?;
+        self.tim.write_bytes(&meta_bytes)?;
+
+        if has_floor_lead_label {
+            prefix.push(floor_lead_label as u8);
+        }
+
+        Ok(PendingBlock {
+            prefix,
+            fp: start_fp,
+            has_terms,
+            is_floor,
+            floor_lead_byte: floor_lead_label,
+            sub_indices,
+            index: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codecs::lucene104_postings::{self, TermPostingsMetadata};
+    use crate::codecs::postings::{FieldPostings, Posting};
+    use std::collections::BTreeMap;
+
+    /// Oracle vector: 52 terms, 260 docs, one term per doc (`Lucene 10.6.0`).
+    const TIM: &str = "35d4016162636465666768696a6b6c6d6e6f707172737475767778797a3501340a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a001a7e0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c35d4016162636465666768696a6b6c6d6e6f707172737475767778797a3501340a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a001bb6030c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c051061620a03df0103700000";
+    const TIP: &str = "203720a663046158040304020000000000000000";
+    const TMD: &str = "01003484028402840202616102627a38044c5c000000000000003201000000000000";
+
+    /// Oracle vector: 60 terms `a{0,1}NN`, 300 docs (`Lucene 10.6.0`).
+    const FLOOR_TIM: &str = "50c4073030303030313030323030333030343030353030363030373030383030393031303031313031323031333031343031353031363031373031383031393130303130313130323130333130343130353130363130373130383130393131303131313131323131333131343131353131363131373131383131395103500a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a00287e0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c29e4033230303230313230323230333230343230353230363230373230383230393231303231313231323231333231343231353231363231373231383231392903280a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a000a0015de040c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0308610603f7020000";
+    const FLOOR_TIP: &str = "60370132ef03216106b8060000000000000000";
+    const FLOOR_TMD: &str =
+        "01003cac02ac02ac020461303030046132313938064b5b00000000000000c701000000000000";
+
+    fn decode(hex: &str) -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn vocab_ab() -> Vec<String> {
+        (0..26)
+            .map(|i| String::from_utf8(vec![b'a', b'a' + i]).unwrap())
+            .chain((0..26).map(|i| String::from_utf8(vec![b'b', b'a' + i]).unwrap()))
+            .collect()
+    }
+
+    fn vocab_floor() -> Vec<String> {
+        let mut v = Vec::new();
+        for &c in b"012" {
+            for i in 0..20u8 {
+                v.push(format!("a{}{:02}", c as char, i));
+            }
+        }
+        v
+    }
+
+    fn corpus_from(vocab: &[String], num_docs: i32) -> FieldPostings {
+        let mut terms: BTreeMap<String, Vec<Posting>> = BTreeMap::new();
+        for d in 0..num_docs {
+            terms
+                .entry(vocab[d as usize % vocab.len()].clone())
+                .or_default()
+                .push(Posting {
+                    doc: d,
+                    freq: 1,
+                    positions: Vec::new(),
+                    payloads: Vec::new(),
+                });
+        }
+        FieldPostings {
+            field_number: 0,
+            has_positions: false,
+            has_payloads: false,
+            terms,
+        }
+    }
+
+    fn field_terms(
+        postings: &FieldPostings,
+        meta: &BTreeMap<String, TermPostingsMetadata>,
+        doc_count: i32,
+    ) -> FieldTerms {
+        let terms = postings
+            .terms
+            .keys()
+            .map(|term| {
+                let m = meta[term];
+                Term {
+                    bytes: term.as_bytes().to_vec(),
+                    state: TermState {
+                        doc_start_fp: 63 + m.doc_start_fp,
+                        pos_start_fp: 63 + m.pos_start_fp,
+                        pay_start_fp: 63 + m.pay_start_fp,
+                        doc_freq: m.doc_freq,
+                        total_term_freq: m.total_term_freq,
+                        singleton_doc_id: m.singleton_doc_id,
+                        last_pos_block_offset: m.last_pos_block_offset,
+                    },
+                }
+            })
+            .collect();
+        let min_term = postings.terms.keys().next().unwrap().as_bytes().to_vec();
+        let max_term = postings
+            .terms
+            .keys()
+            .next_back()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        FieldTerms {
+            field_number: 0,
+            index_options: IndexOptions::DocsAndFreqs,
+            terms,
+            doc_count,
+            min_term,
+            max_term,
+        }
+    }
+
+    fn run(vocab: &[String], docs: i32, expect: (&str, &str, &str)) {
+        let postings = corpus_from(vocab, docs);
+        let files = lucene104_postings::write_all(
+            std::slice::from_ref(&postings),
+            [63, 63, 63],
+            true,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let terms = write_terms(
+            &[field_terms(&postings, &files.terms[&0], docs)],
+            [55, 56, 55],
+        )
+        .unwrap();
+        assert_eq!(terms.tim, decode(expect.0), ".tim body");
+        assert_eq!(terms.tip, decode(expect.1), ".tip body");
+        assert_eq!(terms.tmd, decode(expect.2), ".tmd body");
+    }
+
+    #[test]
+    fn terms_dict_matches_lucene() {
+        run(&vocab_ab(), 260, (TIM, TIP, TMD));
+    }
+
+    #[test]
+    fn terms_dict_floor_matches_lucene() {
+        run(&vocab_floor(), 300, (FLOOR_TIM, FLOOR_TIP, FLOOR_TMD));
+    }
+}

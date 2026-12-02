@@ -23,6 +23,7 @@ pub mod compound;
 pub mod doc_values;
 pub mod indexed_disi;
 pub mod live_docs;
+pub mod lucene103_blocktree;
 pub mod lucene104_postings;
 pub mod lucene90_doc_values;
 pub mod lucene90_stored_fields;
