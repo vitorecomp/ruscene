@@ -1514,7 +1514,7 @@ pub struct MergedPostingsEnum<'a> {
 
 /// One segment's contribution to a [`MergedPostingsEnum`].
 struct SegmentCursor<'a> {
-    cursor: Lucene104PostingsEnum,
+    cursor: Lucene104PostingsEnum<'a>,
     doc_base: i32,
     live: &'a [bool],
     /// The segment's next live document as a global id, or `None` at its end.
@@ -1532,6 +1532,23 @@ impl SegmentCursor<'_> {
         }
         self.current = None;
         Ok(())
+    }
+
+    /// Advances this segment to its first live document `>= global_target`.
+    fn advance_to(&mut self, mut global_target: i32) -> Result<()> {
+        loop {
+            match self.cursor.advance(global_target - self.doc_base)? {
+                Some(local) if self.live.get(local as usize).copied().unwrap_or(false) => {
+                    self.current = Some(self.doc_base + local);
+                    return Ok(());
+                }
+                Some(local) => global_target = self.doc_base + local + 1,
+                None => {
+                    self.current = None;
+                    return Ok(());
+                }
+            }
+        }
     }
 }
 
@@ -1583,6 +1600,22 @@ impl MergedPostingsEnum<'_> {
         } else {
             self.started = true;
         }
+        self.pick_min();
+        Ok(self.doc)
+    }
+
+    /// Advances to the first live document `>= target`, or `None` at the end.
+    ///
+    /// Only the segments still behind `target` are advanced; the rest keep their
+    /// pending document, so the result is the smallest live document at or after
+    /// `target`.
+    pub fn advance(&mut self, target: i32) -> Result<Option<i32>> {
+        for segment in &mut self.segments {
+            if segment.current.is_some_and(|doc| doc < target) {
+                segment.advance_to(target)?;
+            }
+        }
+        self.started = true;
         self.pick_min();
         Ok(self.doc)
     }

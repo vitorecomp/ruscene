@@ -45,6 +45,9 @@ const LEVEL1_NUM_DOCS: usize = LEVEL1_FACTOR * POSTINGS_BLOCK_SIZE;
 /// The mask that selects the last level-1 block boundary.
 const LEVEL1_MASK: usize = LEVEL1_NUM_DOCS - 1;
 
+/// Returned once a postings cursor is exhausted (`DocIdSetIterator.NO_MORE_DOCS`).
+const NO_MORE_DOCS: i32 = i32::MAX;
+
 /// Codec name recorded in the `.doc` header.
 pub const DOC_CODEC: &str = "Lucene104PostingsWriterDoc";
 /// Codec name recorded in the `.pos` header.
@@ -949,61 +952,146 @@ impl Lucene104PostingsReader {
     }
 
     /// A streaming cursor over the term `state` points at.
-    pub fn postings_enum(
-        &self,
+    ///
+    /// A field without positions is streamed lazily: only the 256-document
+    /// blocks a query visits are decoded, and
+    /// [`advance`](Lucene104PostingsEnum::advance) follows the term's level-1 and
+    /// level-0 skip records to jump over the blocks that end before the target
+    /// rather than walking them one by one. A field with positions is still
+    /// replayed from a fully decoded list, since positions are decoded per term.
+    pub fn postings_enum<'a>(
+        &'a self,
         field_number: i32,
         state: &TermState,
-    ) -> Result<Lucene104PostingsEnum> {
-        let has_positions = self.has_positions(field_number);
-        let has_payloads =
-            has_positions && self.options(field_number).is_some_and(|o| o.has_payloads);
-        let postings = self.postings(field_number, state)?;
+    ) -> Result<Lucene104PostingsEnum<'a>> {
+        if self.has_positions(field_number) {
+            let has_payloads = self.options(field_number).is_some_and(|o| o.has_payloads);
+            let postings = self.postings(field_number, state)?;
+            return Ok(Lucene104PostingsEnum {
+                source: PostingsSource::Eager(EagerPostingsEnum {
+                    postings,
+                    next_index: 0,
+                    current: None,
+                    position_index: 0,
+                }),
+                current: None,
+                has_payloads,
+            });
+        }
+        let write_freqs = self
+            .options(field_number)
+            .is_some_and(|o| o.index_options.subsumes(IndexOptions::DocsAndFreqs));
+        let metadata = TermPostingsMetadata {
+            doc_start_fp: state.doc_start_fp,
+            pos_start_fp: state.pos_start_fp,
+            pay_start_fp: state.pay_start_fp,
+            doc_freq: state.doc_freq,
+            total_term_freq: state.total_term_freq,
+            singleton_doc_id: state.singleton_doc_id,
+            last_pos_block_offset: state.last_pos_block_offset,
+        };
         Ok(Lucene104PostingsEnum {
-            postings,
-            next_index: 0,
+            source: PostingsSource::Lazy(Box::new(BlockDocsEnum::new(
+                &self.doc,
+                &metadata,
+                write_freqs,
+            ))),
             current: None,
-            position_index: 0,
-            has_payloads,
+            has_payloads: false,
         })
     }
 }
 
-/// A streaming cursor over one term's decoded postings.
+/// A streaming cursor over one term's postings.
 ///
-/// The postings are decoded eagerly; this cursor replays them one document and
-/// one position at a time, matching the native postings enumerator's interface.
-pub struct Lucene104PostingsEnum {
+/// [`advance`](Lucene104PostingsEnum::advance) may only be called with a target
+/// greater than the current document, as Lucene's `DocIdSetIterator` requires.
+pub struct Lucene104PostingsEnum<'a> {
+    source: PostingsSource<'a>,
+    current: Option<i32>,
+    has_payloads: bool,
+}
+
+/// The two ways a cursor can produce documents.
+enum PostingsSource<'a> {
+    /// Lazily decoded document/frequency blocks (a field without positions).
+    Lazy(Box<BlockDocsEnum<'a>>),
+    /// A fully decoded postings list (a field with positions).
+    Eager(EagerPostingsEnum),
+}
+
+/// The replay state of an eagerly decoded postings list.
+struct EagerPostingsEnum {
     postings: Vec<Posting>,
     next_index: usize,
     current: Option<usize>,
     position_index: usize,
-    has_payloads: bool,
 }
 
-impl Lucene104PostingsEnum {
+impl Lucene104PostingsEnum<'_> {
     /// The current document id, or `None` before the first [`next_doc`].
     ///
     /// [`next_doc`]: Lucene104PostingsEnum::next_doc
     pub fn doc_id(&self) -> Option<i32> {
-        self.current.map(|index| self.postings[index].doc)
+        self.current
     }
 
     /// The current document's term frequency, or `0` when exhausted.
     pub fn freq(&self) -> i32 {
-        self.current.map_or(0, |index| self.postings[index].freq)
+        match &self.source {
+            PostingsSource::Lazy(decoder) => decoder.freq(),
+            PostingsSource::Eager(eager) => {
+                eager.current.map_or(0, |index| eager.postings[index].freq)
+            }
+        }
     }
 
     /// Advances to the next document, or `None` at the end.
     pub fn next_doc(&mut self) -> Result<Option<i32>> {
-        self.position_index = 0;
-        if self.next_index >= self.postings.len() {
-            self.current = None;
-            return Ok(None);
-        }
-        let index = self.next_index;
-        self.next_index += 1;
-        self.current = Some(index);
-        Ok(Some(self.postings[index].doc))
+        let doc = match &mut self.source {
+            PostingsSource::Lazy(decoder) => decoder.next_doc()?,
+            PostingsSource::Eager(eager) => {
+                eager.position_index = 0;
+                if eager.next_index >= eager.postings.len() {
+                    eager.current = None;
+                    NO_MORE_DOCS
+                } else {
+                    let index = eager.next_index;
+                    eager.next_index += 1;
+                    eager.current = Some(index);
+                    eager.postings[index].doc
+                }
+            }
+        };
+        self.current = (doc != NO_MORE_DOCS).then_some(doc);
+        Ok(self.current)
+    }
+
+    /// Advances to the first document `>= target`, or `None` at the end.
+    pub fn advance(&mut self, target: i32) -> Result<Option<i32>> {
+        let doc = match &mut self.source {
+            PostingsSource::Lazy(decoder) => decoder.advance(target)?,
+            PostingsSource::Eager(eager) => {
+                eager.position_index = 0;
+                let from = eager.current.map_or(0, |index| index + 1);
+                let mut found = NO_MORE_DOCS;
+                for index in from..eager.postings.len() {
+                    if eager.postings[index].doc >= target {
+                        eager.current = Some(index);
+                        eager.next_index = index + 1;
+                        found = eager.postings[index].doc;
+                        break;
+                    }
+                }
+                if found == NO_MORE_DOCS {
+                    eager.current = None;
+                    eager.next_index = eager.postings.len();
+                }
+                found
+            }
+        };
+        self.current = (doc != NO_MORE_DOCS).then_some(doc);
+        Ok(self.current)
     }
 
     /// Whether this cursor reads per-position payloads for its field.
@@ -1013,15 +1101,18 @@ impl Lucene104PostingsEnum {
 
     /// The next position of the current document, or `None` when exhausted.
     pub fn next_position(&mut self) -> Result<Option<i32>> {
-        let Some(index) = self.current else {
+        let PostingsSource::Eager(eager) = &mut self.source else {
             return Ok(None);
         };
-        let positions = &self.postings[index].positions;
-        if self.position_index >= positions.len() {
+        let Some(index) = eager.current else {
+            return Ok(None);
+        };
+        let positions = &eager.postings[index].positions;
+        if eager.position_index >= positions.len() {
             return Ok(None);
         }
-        let position = positions[self.position_index];
-        self.position_index += 1;
+        let position = positions[eager.position_index];
+        eager.position_index += 1;
         Ok(Some(position))
     }
 
@@ -1032,10 +1123,378 @@ impl Lucene104PostingsEnum {
         if !self.has_payloads {
             return None;
         }
-        let index = self.current?;
-        let position = self.position_index.checked_sub(1)?;
-        self.postings[index].payloads.get(position)?.as_ref()
+        let PostingsSource::Eager(eager) = &self.source else {
+            return None;
+        };
+        let index = eager.current?;
+        let position = eager.position_index.checked_sub(1)?;
+        eager.postings[index].payloads.get(position)?.as_ref()
     }
+}
+
+/// The number of `u64` words in a full-block bit set (`FixedBitSet` sized
+/// `BLOCK_SIZE * 32` bits in Lucene, enough for the widest doc range).
+const BITSET_WORDS: usize = POSTINGS_BLOCK_SIZE * 32 / 64;
+
+/// The block encoding a full 256-document block uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// Frame-of-reference packed doc deltas (`ForUtil`).
+    Packed,
+    /// A bit set of doc ids (`u64` words).
+    Unary,
+}
+
+/// Lazily decodes one term's document/frequency blocks out of `.doc`.
+///
+/// This is the skipping counterpart of [`TermDecoder`]: a block is decoded only
+/// when a document is needed, and [`advance`](BlockDocsEnum::advance) follows the
+/// level-1 and level-0 skip records to jump over the blocks that end before the
+/// target instead of walking them. It handles both full-block encodings and the
+/// trailing group-varint block, and never touches positions or payloads.
+struct BlockDocsEnum<'a> {
+    cur: Cursor<'a>,
+    for_util: ForUtil,
+    pfor_util: PForUtil,
+    write_freqs: bool,
+    doc_freq: i32,
+    doc_count_left: i32,
+    /// The last document of the previous block; the base of the next block's
+    /// prefix sums (`Lucene104PostingsReader.prevDocID`).
+    previous_doc: i32,
+    /// The most recently returned document.
+    doc: i32,
+    doc_buffer: [i32; POSTINGS_BLOCK_SIZE],
+    freq_buffer: [i32; POSTINGS_BLOCK_SIZE],
+    doc_buffer_upto: usize,
+    doc_buffer_size: usize,
+    encoding: Encoding,
+    doc_bit_set: [u64; BITSET_WORDS],
+    doc_bit_set_base: i32,
+    doc_cumulative_word_pop_counts: [i32; BITSET_WORDS],
+    level1_last_doc_id: i32,
+    level1_doc_end_fp: u64,
+    level1_doc_count_upto: i32,
+    level0_last_doc_id: i32,
+    level0_doc_end_fp: u64,
+    singleton_doc_id: i32,
+    total_term_freq: i64,
+}
+
+impl<'a> BlockDocsEnum<'a> {
+    /// Builds a cursor positioned before the term's first block.
+    fn new(doc: &'a [u8], metadata: &TermPostingsMetadata, write_freqs: bool) -> Self {
+        let doc_freq = metadata.doc_freq;
+        let (level1_last_doc_id, level1_doc_end_fp) = if doc_freq < LEVEL1_NUM_DOCS as i32 {
+            (NO_MORE_DOCS, 0)
+        } else {
+            (-1, metadata.doc_start_fp)
+        };
+        BlockDocsEnum {
+            cur: Cursor::new(doc, metadata.doc_start_fp as usize),
+            for_util: ForUtil::new(),
+            pfor_util: PForUtil::new(),
+            write_freqs,
+            doc_freq,
+            doc_count_left: doc_freq,
+            previous_doc: -1,
+            doc: -1,
+            doc_buffer: [0; POSTINGS_BLOCK_SIZE],
+            freq_buffer: [0; POSTINGS_BLOCK_SIZE],
+            doc_buffer_upto: POSTINGS_BLOCK_SIZE,
+            doc_buffer_size: POSTINGS_BLOCK_SIZE,
+            encoding: Encoding::Packed,
+            doc_bit_set: [0; BITSET_WORDS],
+            doc_bit_set_base: 0,
+            doc_cumulative_word_pop_counts: [0; BITSET_WORDS],
+            level1_last_doc_id,
+            level1_doc_end_fp,
+            level1_doc_count_upto: 0,
+            level0_last_doc_id: -1,
+            level0_doc_end_fp: 0,
+            singleton_doc_id: metadata.singleton_doc_id,
+            total_term_freq: metadata.total_term_freq,
+        }
+    }
+
+    /// The current document's term frequency (1 when freqs are not stored).
+    fn freq(&self) -> i32 {
+        if self.write_freqs {
+            self.freq_buffer[self.doc_buffer_upto - 1]
+        } else {
+            1
+        }
+    }
+
+    /// Decodes and returns the next document, or [`NO_MORE_DOCS`] at the end.
+    fn next_doc(&mut self) -> Result<i32> {
+        if self.doc == NO_MORE_DOCS {
+            return Ok(NO_MORE_DOCS);
+        }
+        if self.doc == self.level0_last_doc_id {
+            self.move_to_next_level0_block()?;
+        }
+        self.doc = match self.encoding {
+            Encoding::Packed => self.doc_buffer[self.doc_buffer_upto],
+            Encoding::Unary => {
+                let from = (self.doc - self.doc_bit_set_base + 1) as usize;
+                let next = next_set_bit(&self.doc_bit_set, from);
+                self.doc_bit_set_base + next as i32
+            }
+        };
+        self.doc_buffer_upto += 1;
+        Ok(self.doc)
+    }
+
+    /// Advances to the first document `>= target`, or [`NO_MORE_DOCS`].
+    ///
+    /// `target` must be greater than the current document. The skip records are
+    /// used to reach the block that may contain `target` without decoding the
+    /// blocks before it.
+    fn advance(&mut self, target: i32) -> Result<i32> {
+        if self.doc == NO_MORE_DOCS {
+            return Ok(NO_MORE_DOCS);
+        }
+        if target > self.level0_last_doc_id {
+            if target > self.level1_last_doc_id {
+                self.skip_level1_to(target)?;
+            }
+            self.skip_level0_to(target)?;
+            self.refill_docs()?;
+        }
+        match self.encoding {
+            Encoding::Packed => {
+                let next = find_next_geq(
+                    &self.doc_buffer,
+                    target,
+                    self.doc_buffer_upto,
+                    self.doc_buffer_size,
+                );
+                self.doc = self.doc_buffer[next];
+                self.doc_buffer_upto = next + 1;
+            }
+            Encoding::Unary => {
+                let from = usize::try_from(target - self.doc_bit_set_base).unwrap_or(0);
+                let next = next_set_bit(&self.doc_bit_set, from);
+                self.doc = self.doc_bit_set_base + next as i32;
+                if self.write_freqs {
+                    let word = next >> 6;
+                    self.doc_buffer_upto = 1 + self.doc_cumulative_word_pop_counts[word] as usize
+                        - (self.doc_bit_set[word] >> (next & 63)).count_ones() as usize;
+                } else {
+                    self.doc_buffer_upto = 1;
+                }
+            }
+        }
+        Ok(self.doc)
+    }
+
+    /// Consumes the level-1 skip records up to the group that may hold `target`.
+    fn skip_level1_to(&mut self, target: i32) -> Result<()> {
+        loop {
+            self.previous_doc = self.level1_last_doc_id;
+            self.level0_last_doc_id = self.level1_last_doc_id;
+            self.cur.pos = self.level1_doc_end_fp as usize;
+            self.doc_count_left = self.doc_freq - self.level1_doc_count_upto;
+            self.level1_doc_count_upto += LEVEL1_NUM_DOCS as i32;
+            if self.doc_count_left < LEVEL1_NUM_DOCS as i32 {
+                self.level1_last_doc_id = NO_MORE_DOCS;
+                break;
+            }
+            self.level1_last_doc_id += self.cur.vint()?;
+            let delta = self.cur.vlong()?;
+            self.level1_doc_end_fp = delta + self.cur.pos as u64;
+            if self.write_freqs {
+                let _skip1_end = u64::from(self.cur.short()?) + self.cur.pos as u64;
+                let num_impact_bytes = self.cur.short()? as usize;
+                self.cur.pos += num_impact_bytes;
+            }
+            if self.level1_last_doc_id >= target {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Positions the cursor just past the level-0 skip record of the block that
+    /// may hold `target`, skipping every block that ends before it.
+    fn skip_level0_to(&mut self, target: i32) -> Result<()> {
+        loop {
+            self.previous_doc = self.level0_last_doc_id;
+            if self.doc_count_left >= POSTINGS_BLOCK_SIZE as i32 {
+                let num_skip_bytes = self.cur.vlong()?;
+                let skip0_end = self.cur.pos as u64 + num_skip_bytes;
+                self.level0_last_doc_id += self.cur.vint15()?;
+                let found = target <= self.level0_last_doc_id;
+                let block_len = self.cur.vlong15()?;
+                self.level0_doc_end_fp = self.cur.pos as u64 + block_len;
+                self.cur.pos = skip0_end as usize;
+                if found {
+                    break;
+                }
+                self.cur.pos = self.level0_doc_end_fp as usize;
+                self.doc_count_left -= POSTINGS_BLOCK_SIZE as i32;
+            } else {
+                self.level0_last_doc_id = NO_MORE_DOCS;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves to the next block during sequential iteration.
+    fn move_to_next_level0_block(&mut self) -> Result<()> {
+        if self.doc == self.level1_last_doc_id {
+            self.skip_level1_to(self.doc.wrapping_add(1))?;
+        }
+        self.previous_doc = self.level0_last_doc_id;
+        if self.doc_count_left >= POSTINGS_BLOCK_SIZE as i32 {
+            let num_skip_bytes = self.cur.vlong()?;
+            let end = self.cur.pos as u64 + num_skip_bytes;
+            self.level0_last_doc_id += self.cur.vint15()?;
+            self.cur.pos = end as usize;
+            self.refill_full_block()
+        } else {
+            self.level0_last_doc_id = NO_MORE_DOCS;
+            self.refill_remainder()
+        }
+    }
+
+    /// Decodes a block reached through the skip records (already positioned).
+    fn refill_docs(&mut self) -> Result<()> {
+        if self.doc_count_left >= POSTINGS_BLOCK_SIZE as i32 {
+            self.refill_full_block()
+        } else {
+            self.refill_remainder()
+        }
+    }
+
+    /// Decodes one full 256-document block (the cursor is at its encoding).
+    fn refill_full_block(&mut self) -> Result<()> {
+        let selector = self.cur.byte()? as i8;
+        if selector > 0 {
+            let data = self.cur.data;
+            self.for_util.decode(
+                selector as u32,
+                data,
+                &mut self.cur.pos,
+                &mut self.doc_buffer,
+            );
+            let mut doc = self.previous_doc;
+            for slot in self.doc_buffer.iter_mut() {
+                doc += *slot;
+                *slot = doc;
+            }
+            self.encoding = Encoding::Packed;
+        } else {
+            self.doc_bit_set_base = self.previous_doc + 1;
+            let mut bit_set = [0u64; BITSET_WORDS];
+            let num_longs = if selector == 0 {
+                POSTINGS_BLOCK_SIZE / 64
+            } else {
+                (-i32::from(selector)) as usize
+            };
+            if selector == 0 {
+                // Every one of the 256 docs is consecutive.
+                for slot in bit_set.iter_mut().take(num_longs) {
+                    *slot = u64::MAX;
+                }
+            } else {
+                for slot in bit_set.iter_mut().take(num_longs) {
+                    *slot = self.cur.long()?;
+                }
+            }
+            self.doc_bit_set = bit_set;
+            let mut cumulative = [0i32; BITSET_WORDS];
+            let mut acc = 0i32;
+            for (i, slot) in cumulative.iter_mut().enumerate().take(num_longs) {
+                acc += self.doc_bit_set[i].count_ones() as i32;
+                *slot = acc;
+            }
+            self.doc_cumulative_word_pop_counts = cumulative;
+            self.encoding = Encoding::Unary;
+        }
+        if self.write_freqs {
+            let data = self.cur.data;
+            self.pfor_util
+                .decode(data, &mut self.cur.pos, &mut self.freq_buffer);
+        }
+        self.doc_count_left -= POSTINGS_BLOCK_SIZE as i32;
+        self.doc_buffer_upto = 0;
+        self.doc_buffer_size = POSTINGS_BLOCK_SIZE;
+        Ok(())
+    }
+
+    /// Decodes the trailing group-varint block.
+    fn refill_remainder(&mut self) -> Result<()> {
+        if self.doc_freq == 1 {
+            self.doc_buffer[0] = self.singleton_doc_id;
+            self.freq_buffer[0] = self.total_term_freq as i32;
+            self.doc_buffer[1] = NO_MORE_DOCS;
+            self.doc_buffer_size = 1;
+        } else {
+            let num = self.doc_count_left as usize;
+            read_group_vints(self.cur.data, &mut self.cur.pos, &mut self.doc_buffer, num);
+            if self.write_freqs {
+                for (i, freq) in self.freq_buffer.iter_mut().enumerate().take(num) {
+                    let folded = self.doc_buffer[i];
+                    let mut value = folded & 1;
+                    self.doc_buffer[i] = folded >> 1;
+                    if value == 0 {
+                        value = self.cur.vint()?;
+                    }
+                    *freq = value;
+                }
+            }
+            let mut doc = self.previous_doc;
+            for slot in self.doc_buffer.iter_mut().take(num) {
+                doc += *slot;
+                *slot = doc;
+            }
+            self.doc_buffer[num] = NO_MORE_DOCS;
+            self.doc_buffer_size = num;
+        }
+        self.doc_count_left = 0;
+        self.previous_doc = self.doc_buffer[POSTINGS_BLOCK_SIZE - 1];
+        self.doc_buffer_upto = 0;
+        self.encoding = Encoding::Packed;
+        Ok(())
+    }
+}
+
+/// Finds the first index in `[from, to)` whose packed doc delta reaches
+/// `target`, or `to` when none does (`VectorUtil.findNextGEQ`).
+fn find_next_geq(buffer: &[i32], target: i32, from: usize, to: usize) -> usize {
+    let mut low = from;
+    let mut high = to;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if buffer[mid] < target {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// The first set bit at or after `from`, or the bit-set width when none is set.
+fn next_set_bit(bits: &[u64; BITSET_WORDS], from: usize) -> usize {
+    let mut word = from >> 6;
+    if word >= bits.len() {
+        return BITSET_WORDS * 64;
+    }
+    let mut current = bits[word] & (u64::MAX << (from & 63));
+    while word < bits.len() {
+        if current != 0 {
+            return word * 64 + current.trailing_zeros() as usize;
+        }
+        word += 1;
+        if word < bits.len() {
+            current = bits[word];
+        }
+    }
+    BITSET_WORDS * 64
 }
 
 /// Streams one term's doc/freq pairs out of `.doc`.
@@ -1790,6 +2249,109 @@ mod tests {
                     });
                 }
                 assert_eq!(&streamed, expected, "term {term} cursor");
+            }
+        }
+    }
+
+    /// The lazy, skip-list-backed cursor must return exactly the same documents
+    /// and frequencies as the eager sequential decoder, whether the caller walks
+    /// one document at a time or jumps with `advance`.
+    #[test]
+    fn skip_list_cursor_matches_sequential_scan() {
+        let corpora = [
+            // One consecutive full block plus a group-varint tail.
+            build_corpus(300, false, &|_| vec!["a".to_string()]).0,
+            // A bit-set (stride 2) full block: the "unary" encoding.
+            build_corpus(520, false, &|d| {
+                vec![if d % 2 == 0 { "a" } else { "b" }.to_string()]
+            })
+            .0,
+            // A frame-of-reference (stride 3) full block.
+            build_corpus(771, false, &|d| {
+                vec![
+                    match d % 3 {
+                        0 => "a",
+                        1 => "b",
+                        _ => "c",
+                    }
+                    .to_string(),
+                ]
+            })
+            .0,
+            // More than one level-1 group, so `advance` must follow the level-1
+            // skip records; the sparse term mixes both encodings.
+            build_corpus(9000, false, &|d| {
+                if d % 7 == 0 {
+                    vec!["sparse".to_string()]
+                } else {
+                    vec!["dense".to_string()]
+                }
+            })
+            .0,
+            // Singleton terms and a varying-frequency term.
+            corpus(false),
+        ];
+        for field in corpora {
+            let files =
+                write_all(std::slice::from_ref(&field), [63, 63, 63], &BTreeMap::new()).unwrap();
+            let mut options = BTreeMap::new();
+            options.insert(
+                field.field_number,
+                FieldPostingsOptions {
+                    index_options: IndexOptions::DocsAndFreqs,
+                    has_payloads: false,
+                },
+            );
+            let reader = Lucene104PostingsReader::new(
+                files.doc.clone(),
+                files.pos.clone(),
+                files.pay.clone(),
+                options,
+            );
+            for (term, expected) in &field.terms {
+                let state = state_from(&files.terms[&field.field_number][term]);
+                let want: Vec<(i32, i32)> = expected.iter().map(|p| (p.doc, p.freq)).collect();
+
+                // A straight scan decodes every block in order.
+                let mut cursor = reader.postings_enum(field.field_number, &state).unwrap();
+                let mut streamed = Vec::new();
+                while let Some(doc) = cursor.next_doc().unwrap() {
+                    streamed.push((doc, cursor.freq()));
+                }
+                assert_eq!(streamed, want, "term {term:?} next_doc");
+
+                // Jumping to each document in turn, from a fresh cursor.
+                for (doc, _) in &want {
+                    let mut cursor = reader.postings_enum(field.field_number, &state).unwrap();
+                    assert_eq!(
+                        cursor.advance(*doc).unwrap(),
+                        Some(*doc),
+                        "term {term:?} advance({doc})"
+                    );
+                }
+                // A target past the last document is exhausted; a target at or
+                // before the first yields the first.
+                let mut cursor = reader.postings_enum(field.field_number, &state).unwrap();
+                assert_eq!(
+                    cursor.advance(want.last().unwrap().0 + 1).unwrap(),
+                    None,
+                    "term {term:?} advance past end"
+                );
+                let mut cursor = reader.postings_enum(field.field_number, &state).unwrap();
+                assert_eq!(cursor.advance(0).unwrap(), Some(want[0].0));
+
+                // Interleaving `advance` and `next_doc` stays in sync.
+                let mut cursor = reader.postings_enum(field.field_number, &state).unwrap();
+                let mut visited = Vec::new();
+                for (i, (doc, _)) in want.iter().enumerate() {
+                    let got = if i % 2 == 0 {
+                        cursor.advance(*doc).unwrap()
+                    } else {
+                        cursor.next_doc().unwrap()
+                    };
+                    visited.push(got.unwrap());
+                }
+                assert_eq!(visited, want.iter().map(|(d, _)| *d).collect::<Vec<_>>());
             }
         }
     }

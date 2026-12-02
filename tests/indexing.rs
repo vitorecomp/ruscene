@@ -1168,6 +1168,71 @@ fn merged_postings_enum_skips_deleted_documents() {
 }
 
 #[test]
+fn merged_postings_enum_advance_matches_the_scan() {
+    // Two segments of a doc-only field, so the merged cursor advances through
+    // the lazy, skip-list-backed decoder, with deletions skipped in between.
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    for segment in 0..2 {
+        for i in 0..400 {
+            let mut document = Document::new();
+            document.add(Field::string("tag", "common"));
+            document.add(Field::string("uid", format!("s{segment}_{i:04}")));
+            writer.add_document(document).unwrap();
+        }
+        writer.commit().unwrap();
+    }
+    for i in (0..400).step_by(97) {
+        writer.delete_documents("uid", &format!("s0_{i:04}"));
+        writer.delete_documents("uid", &format!("s1_{i:04}"));
+    }
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    let expected: Vec<i32> = reader
+        .term_frequencies("tag", "common")
+        .unwrap()
+        .into_iter()
+        .map(|(doc, _)| doc)
+        .collect();
+    assert!(expected.len() < 800, "some documents should be deleted");
+
+    // A straight scan visits every live document.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    let mut streamed = Vec::new();
+    while let Some(doc) = cursor.next_doc().unwrap() {
+        streamed.push(doc);
+    }
+    assert_eq!(streamed, expected);
+
+    // Advancing to each document in turn, plus past the end.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    for &doc in &expected {
+        assert_eq!(cursor.advance(doc).unwrap(), Some(doc));
+    }
+    assert_eq!(cursor.advance(1_000_000).unwrap(), None);
+
+    // A fresh cursor can jump straight to a later document.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    let mid = expected[expected.len() / 2];
+    assert_eq!(cursor.advance(mid).unwrap(), Some(mid));
+
+    // Interleaving `advance` with `next_doc` stays in sync.
+    let mut cursor = reader.postings_enum("tag", "common").unwrap().unwrap();
+    let mut visited = Vec::new();
+    for (i, &doc) in expected.iter().enumerate() {
+        let got = if i % 3 == 0 {
+            cursor.next_doc().unwrap()
+        } else {
+            cursor.advance(doc).unwrap()
+        };
+        visited.push(got.unwrap());
+    }
+    assert_eq!(visited, expected);
+}
+
+#[test]
 fn points_round_trip_through_the_index() {
     let directory = RamDirectory::new();
     let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));

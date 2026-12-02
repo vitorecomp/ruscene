@@ -149,9 +149,10 @@ layout:
 - postings (`.doc`/`.pos`/`.pay`/`.psm`,
   `Lucene104PostingsWriter{Doc,Pos,Pay,Meta}`): the packed 256-document blocks
   with their competitive impacts, `ForUtil`/`PForUtil` doc and frequency
-  encodings, the level-1 skip records, the packed positions, and the payload
-  lengths/bytes that full position blocks keep in `.pay` (with the trailing
-  partial block interleaved into `.pos`);
+  encodings, the level-1 and level-0 skip records (which the streaming reader
+  follows to `advance` across whole blocks), the packed positions, and the
+  payload lengths/bytes that full position blocks keep in `.pay` (with the
+  trailing partial block interleaved into `.pos`);
 - term dictionary (`.tim`/`.tip`/`.tmd`,
   `BlockTreeTermsDict`/`BlockTreeTermsIndex`/`BlockTreeTermsMeta`): the
   Lucene103 block tree, with its shared-prefix blocks, the `.tip` trie and its
@@ -159,9 +160,8 @@ layout:
   `LowercaseAsciiCompression` suffix blobs, and each term's postings term state
   (byte pointers into `.doc`/`.pos`/`.pay`).
 
-The remaining gaps are the postings skip-list reader accelerations (ruscene
-walks a term's blocks sequentially) and the segment-level `segments_N`/`.si`
-files, which follow Lucene's shape but are not compared byte-for-byte.
+The remaining gap is the segment-level `segments_N`/`.si` files, which follow
+Lucene's shape but are not compared byte-for-byte.
 
 ## Testing
 
