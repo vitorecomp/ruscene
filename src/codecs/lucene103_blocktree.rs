@@ -28,6 +28,15 @@ pub const MIN_ITEMS_IN_BLOCK: usize = 25;
 /// Maximum number of entries in a block before it is split (`DEFAULT_MAX_BLOCK_SIZE`).
 pub const MAX_ITEMS_IN_BLOCK: usize = 48;
 
+/// Codec name written into a `.tim` header (`TERMS_CODEC_NAME`).
+pub const TIM_CODEC: &str = "BlockTreeTermsDict";
+/// Codec name written into a `.tip` header (`TERMS_INDEX_CODEC_NAME`).
+pub const TIP_CODEC: &str = "BlockTreeTermsIndex";
+/// Codec name written into a `.tmd` header (`TERMS_META_CODEC_NAME`).
+pub const TMD_CODEC: &str = "BlockTreeTermsMeta";
+/// On-disk version of the block-tree layout (`VERSION_CURRENT`).
+pub const TERMS_VERSION: i32 = 0;
+
 /// The postings term state the block tree stores in each term's metadata.
 ///
 /// These are absolute file pointers (they count the postings file headers),
@@ -1560,6 +1569,65 @@ impl BlockTreeTermsReader {
         };
         read_field(&self.tim, opts.index_options, opts.has_payloads, root_fp)
     }
+
+    /// An owned enumerator over every term of `field_number`, or `None` when
+    /// the field has no terms.
+    ///
+    /// The terms are read eagerly; the enumerator supports [`next`] and
+    /// [`seek_ceil`], matching the native terms dictionary's [`TermsEnum`].
+    ///
+    /// [`next`]: BlockTreeTermsEnum::next
+    /// [`seek_ceil`]: BlockTreeTermsEnum::seek_ceil
+    /// [`TermsEnum`]: crate::codecs::terms_dict::TermsEnum
+    pub fn terms_enum(&self, field_number: i32) -> Option<BlockTreeTermsEnum> {
+        if !self.options.contains_key(&field_number) {
+            return None;
+        }
+        let terms = self.terms(field_number).ok()?;
+        Some(BlockTreeTermsEnum { terms, pos: 0 })
+    }
+}
+
+/// An owned, forward-only enumerator over a field's terms.
+///
+/// Terms are decoded as UTF-8 so callers see the same `String` keys the native
+/// terms dictionary exposes.
+pub struct BlockTreeTermsEnum {
+    terms: Vec<(Vec<u8>, TermState)>,
+    pos: usize,
+}
+
+impl BlockTreeTermsEnum {
+    /// Advances to the next term, in byte order.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<(String, TermState)>> {
+        if self.pos >= self.terms.len() {
+            return Ok(None);
+        }
+        let (term, state) = self.terms[self.pos].clone();
+        self.pos += 1;
+        Ok(Some((term_to_string(&term)?, state)))
+    }
+
+    /// Positions on the smallest term at or after `target`, in byte order.
+    pub fn seek_ceil(&mut self, target: &str) -> Result<Option<(String, TermState)>> {
+        let index = self
+            .terms
+            .partition_point(|(term, _)| term.as_slice() < target.as_bytes());
+        if index >= self.terms.len() {
+            self.pos = self.terms.len();
+            return Ok(None);
+        }
+        let (term, state) = self.terms[index].clone();
+        self.pos = index + 1;
+        Ok(Some((term_to_string(&term)?, state)))
+    }
+}
+
+/// Decodes a term's bytes as UTF-8.
+fn term_to_string(term: &[u8]) -> Result<String> {
+    String::from_utf8(term.to_vec())
+        .map_err(|_| Error::corrupt("block tree: term is not valid UTF-8".to_string()))
 }
 
 /// Reads a length-prefixed byte string (`readBytesRef`).
@@ -1928,6 +1996,21 @@ mod tests {
                 }
                 assert_eq!(reader.term_info(0, b"not-a-term").unwrap(), None);
                 assert_eq!(reader.num_terms(7), None);
+
+                // The enumerator walks the same terms and supports `seek_ceil`.
+                let mut iter = reader.terms_enum(0).unwrap();
+                for (term, state) in &want {
+                    let (got_term, got_state) = iter.next().unwrap().unwrap();
+                    assert_eq!(got_term.as_bytes(), term.as_slice());
+                    assert_eq!(got_state, *state);
+                }
+                assert!(iter.next().unwrap().is_none());
+
+                let first = String::from_utf8(want.first().unwrap().0.clone()).unwrap();
+                let mut iter = reader.terms_enum(0).unwrap();
+                let (got, _) = iter.seek_ceil(&first).unwrap().unwrap();
+                assert_eq!(got, first);
+                assert!(reader.terms_enum(7).is_none());
             }
         }
     }

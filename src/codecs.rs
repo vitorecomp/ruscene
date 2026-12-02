@@ -54,6 +54,14 @@ pub use lucene90_doc_values::{
     DOC_VALUES_DATA_CODEC, DOC_VALUES_DISI_CODEC, DOC_VALUES_METADATA_CODEC,
 };
 pub use lucene90_term_vectors::{TermVector, TermVectorTerm};
+pub use lucene103_blocktree::{
+    BlockTreeTermsEnum, BlockTreeTermsReader, FieldOptions as BlockTreeFieldOptions,
+    TERMS_VERSION as BLOCK_TREE_VERSION, TIM_CODEC, TIP_CODEC, TMD_CODEC,
+};
+pub use lucene104_postings::{
+    DOC_CODEC, FieldPostingsOptions, Lucene104PostingsEnum, Lucene104PostingsReader, META_CODEC,
+    PAY_CODEC, POS_CODEC,
+};
 pub use norms::{NORMS_DATA_CODEC, NORMS_METADATA_CODEC, NORMS_VERSION};
 pub use points::{
     FieldPoints, POINTS_DATA_CODEC, POINTS_INDEX_CODEC, POINTS_META_CODEC, POINTS_VERSION,

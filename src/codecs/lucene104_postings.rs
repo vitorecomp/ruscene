@@ -22,8 +22,10 @@
 use std::cmp::min;
 use std::collections::BTreeMap;
 
+use crate::codecs::lucene103_blocktree::TermState;
 use crate::codecs::postings::{FieldPostings, Posting};
 use crate::error::{Error, Result};
+use crate::index::IndexOptions;
 use crate::store::{ByteArrayDataOutput, DataOutput};
 use crate::util::BytesRef;
 use crate::util::for_util::{ForUtil, PForUtil};
@@ -857,6 +859,183 @@ pub fn read_term(
     Ok(postings)
 }
 
+/// Per-field information a reader needs to decode a term's postings.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldPostingsOptions {
+    /// The field's index options, which select frequencies and positions.
+    pub index_options: IndexOptions,
+    /// Whether the field stores per-position payloads.
+    pub has_payloads: bool,
+}
+
+/// A reader over a segment's `.doc`/`.pos`/`.pay` bodies.
+///
+/// The three files are kept whole (index headers included) so the term states
+/// recorded in the `.tim` dictionary resolve directly.
+pub struct Lucene104PostingsReader {
+    doc: Vec<u8>,
+    pos: Vec<u8>,
+    pay: Vec<u8>,
+    write_freqs: bool,
+    fields: BTreeMap<i32, FieldPostingsOptions>,
+}
+
+impl Lucene104PostingsReader {
+    /// Creates a reader over the three postings bodies.
+    ///
+    /// `write_freqs` is whether the segment wrote term frequencies at all
+    /// (`state.fieldInfos.hasFreq()`); `fields` maps each indexed field to its
+    /// options.
+    pub fn new(
+        doc: Vec<u8>,
+        pos: Vec<u8>,
+        pay: Vec<u8>,
+        write_freqs: bool,
+        fields: BTreeMap<i32, FieldPostingsOptions>,
+    ) -> Self {
+        Lucene104PostingsReader {
+            doc,
+            pos,
+            pay,
+            write_freqs,
+            fields,
+        }
+    }
+
+    /// Whether `field_number`'s terms carry positions.
+    pub fn has_positions(&self, field_number: i32) -> bool {
+        self.options(field_number).is_some_and(|options| {
+            options
+                .index_options
+                .subsumes(IndexOptions::DocsAndFreqsAndPositions)
+        })
+    }
+
+    /// The field's options, or `None` when it has no postings here.
+    pub fn options(&self, field_number: i32) -> Option<FieldPostingsOptions> {
+        self.fields.get(&field_number).copied()
+    }
+
+    /// Decodes every posting `state` points at.
+    pub fn postings(&self, field_number: i32, state: &TermState) -> Result<Vec<Posting>> {
+        let options = self.options(field_number).unwrap_or(FieldPostingsOptions {
+            index_options: IndexOptions::None,
+            has_payloads: false,
+        });
+        let has_positions = options
+            .index_options
+            .subsumes(IndexOptions::DocsAndFreqsAndPositions);
+        let has_payloads = has_positions && options.has_payloads;
+        let metadata = TermPostingsMetadata {
+            doc_start_fp: state.doc_start_fp,
+            pos_start_fp: state.pos_start_fp,
+            pay_start_fp: state.pay_start_fp,
+            doc_freq: state.doc_freq,
+            total_term_freq: state.total_term_freq,
+            singleton_doc_id: state.singleton_doc_id,
+            last_pos_block_offset: state.last_pos_block_offset,
+        };
+        read_term(
+            &metadata,
+            has_positions,
+            has_payloads,
+            self.write_freqs,
+            &self.doc,
+            &self.pos,
+            &self.pay,
+        )
+    }
+
+    /// A streaming cursor over the term `state` points at.
+    pub fn postings_enum(
+        &self,
+        field_number: i32,
+        state: &TermState,
+    ) -> Result<Lucene104PostingsEnum> {
+        let has_positions = self.has_positions(field_number);
+        let has_payloads =
+            has_positions && self.options(field_number).is_some_and(|o| o.has_payloads);
+        let postings = self.postings(field_number, state)?;
+        Ok(Lucene104PostingsEnum {
+            postings,
+            next_index: 0,
+            current: None,
+            position_index: 0,
+            has_payloads,
+        })
+    }
+}
+
+/// A streaming cursor over one term's decoded postings.
+///
+/// The postings are decoded eagerly; this cursor replays them one document and
+/// one position at a time, matching the native postings enumerator's interface.
+pub struct Lucene104PostingsEnum {
+    postings: Vec<Posting>,
+    next_index: usize,
+    current: Option<usize>,
+    position_index: usize,
+    has_payloads: bool,
+}
+
+impl Lucene104PostingsEnum {
+    /// The current document id, or `None` before the first [`next_doc`].
+    ///
+    /// [`next_doc`]: Lucene104PostingsEnum::next_doc
+    pub fn doc_id(&self) -> Option<i32> {
+        self.current.map(|index| self.postings[index].doc)
+    }
+
+    /// The current document's term frequency, or `0` when exhausted.
+    pub fn freq(&self) -> i32 {
+        self.current.map_or(0, |index| self.postings[index].freq)
+    }
+
+    /// Advances to the next document, or `None` at the end.
+    pub fn next_doc(&mut self) -> Result<Option<i32>> {
+        self.position_index = 0;
+        if self.next_index >= self.postings.len() {
+            self.current = None;
+            return Ok(None);
+        }
+        let index = self.next_index;
+        self.next_index += 1;
+        self.current = Some(index);
+        Ok(Some(self.postings[index].doc))
+    }
+
+    /// Whether this cursor reads per-position payloads for its field.
+    pub fn has_payloads(&self) -> bool {
+        self.has_payloads
+    }
+
+    /// The next position of the current document, or `None` when exhausted.
+    pub fn next_position(&mut self) -> Result<Option<i32>> {
+        let Some(index) = self.current else {
+            return Ok(None);
+        };
+        let positions = &self.postings[index].positions;
+        if self.position_index >= positions.len() {
+            return Ok(None);
+        }
+        let position = positions[self.position_index];
+        self.position_index += 1;
+        Ok(Some(position))
+    }
+
+    /// The payload of the position [`next_position`] just returned.
+    ///
+    /// [`next_position`]: Lucene104PostingsEnum::next_position
+    pub fn next_payload(&self) -> Option<&BytesRef> {
+        if !self.has_payloads {
+            return None;
+        }
+        let index = self.current?;
+        let position = self.position_index.checked_sub(1)?;
+        self.postings[index].payloads.get(position)?.as_ref()
+    }
+}
+
 /// Streams one term's doc/freq pairs out of `.doc`.
 struct TermDecoder<'a> {
     cur: Cursor<'a>,
@@ -1540,5 +1719,85 @@ mod tests {
     fn writer_reader_round_trip_small_corpus() {
         assert_round_trip(&corpus(true), &BTreeMap::new(), true);
         assert_round_trip(&corpus(false), &BTreeMap::new(), true);
+    }
+
+    /// Builds a term state from a writer's body-relative metadata.
+    fn state_from(metadata: &TermPostingsMetadata) -> TermState {
+        TermState {
+            doc_start_fp: metadata.doc_start_fp,
+            pos_start_fp: metadata.pos_start_fp,
+            pay_start_fp: metadata.pay_start_fp,
+            doc_freq: metadata.doc_freq,
+            total_term_freq: metadata.total_term_freq,
+            singleton_doc_id: metadata.singleton_doc_id,
+            last_pos_block_offset: metadata.last_pos_block_offset,
+        }
+    }
+
+    #[test]
+    fn postings_reader_decodes_terms_and_payloads() {
+        for field in [corpus(true), corpus(false), payload_corpus()] {
+            let files = write_all(
+                std::slice::from_ref(&field),
+                [63, 63, 63],
+                true,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let mut options = BTreeMap::new();
+            options.insert(
+                field.field_number,
+                FieldPostingsOptions {
+                    index_options: if field.has_positions {
+                        crate::index::IndexOptions::DocsAndFreqsAndPositions
+                    } else {
+                        crate::index::IndexOptions::DocsAndFreqs
+                    },
+                    has_payloads: field.has_payloads,
+                },
+            );
+            let reader = Lucene104PostingsReader::new(
+                files.doc.clone(),
+                files.pos.clone(),
+                files.pay.clone(),
+                true,
+                options,
+            );
+            assert_eq!(
+                reader.has_positions(field.field_number),
+                field.has_positions
+            );
+            for (term, expected) in &field.terms {
+                let state = state_from(&files.terms[&field.field_number][term]);
+                let got = reader.postings(field.field_number, &state).unwrap();
+                assert_eq!(&got, expected, "term {term}");
+
+                // The cursor replays the same postings.
+                let mut cursor = reader.postings_enum(field.field_number, &state).unwrap();
+                assert_eq!(cursor.has_payloads(), field.has_payloads);
+                let mut streamed = Vec::new();
+                while let Some(doc) = cursor.next_doc().unwrap() {
+                    let mut positions = Vec::new();
+                    let mut payloads = Vec::new();
+                    while let Some(position) = cursor.next_position().unwrap() {
+                        positions.push(position);
+                        payloads.push(cursor.next_payload().cloned());
+                    }
+                    if !field.has_positions {
+                        positions = Vec::new();
+                    }
+                    if !field.has_payloads {
+                        payloads = Vec::new();
+                    }
+                    streamed.push(Posting {
+                        doc,
+                        freq: cursor.freq(),
+                        positions,
+                        payloads,
+                    });
+                }
+                assert_eq!(&streamed, expected, "term {term} cursor");
+            }
+        }
     }
 }
