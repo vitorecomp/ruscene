@@ -365,6 +365,11 @@ impl PostingsWriter {
         let field_norms = norms.get(&field.field_number).map(Vec::as_slice);
         let mut terms = BTreeMap::new();
         for (term, postings) in &field.terms {
+            // A term whose postings were all deleted by a merge has no on-disk
+            // record (Lucene drops `docFreq == 0` terms).
+            if postings.is_empty() {
+                continue;
+            }
             let metadata = self.write_term(term, postings, field_norms)?;
             terms.insert(term.clone(), metadata);
         }

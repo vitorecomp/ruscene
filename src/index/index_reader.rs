@@ -7,15 +7,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codecs::{
-    CompoundDirectory, DocValuesColumn, FOOTER_LENGTH, POINTS_META_CODEC, POINTS_VERSION,
-    POSTINGS_CODEC, POSTINGS_VERSION, PointsReader, Posting, PostingsEnum, PostingsReader,
-    TERMS_CODEC, TERMS_VERSION, TermVector, TermsDictReader, VECTOR_INDEX_CODEC,
-    VECTOR_INDEX_VERSION, VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader,
-    VectorValuesReader, check_footer, check_index_header, compound_entries_file_name, live_docs,
-    lucene90_doc_values, lucene90_stored_fields, lucene90_term_vectors, norms, retrieve_checksum,
+    BLOCK_TREE_VERSION, BlockTreeFieldOptions, BlockTreeTermsReader, CompoundDirectory, DOC_CODEC,
+    DocValuesColumn, FOOTER_LENGTH, FieldPostingsOptions, Lucene104PostingsEnum,
+    Lucene104PostingsReader, PAY_CODEC, POINTS_META_CODEC, POINTS_VERSION, POS_CODEC, PointsReader,
+    Posting, TIM_CODEC, TIP_CODEC, TMD_CODEC, TermVector, VECTOR_INDEX_CODEC, VECTOR_INDEX_VERSION,
+    VECTOR_VALUES_CODEC, VECTOR_VALUES_VERSION, VectorIndexReader, VectorValuesReader,
+    check_footer, check_index_header, compound_entries_file_name, live_docs, lucene90_doc_values,
+    lucene90_stored_fields, lucene90_term_vectors, lucene104_postings, norms, retrieve_checksum,
 };
 use crate::error::{Error, Result};
-use crate::store::{ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput};
+use crate::store::{
+    ByteArrayDataInput, ChecksumIndexInput, DataInput, Directory, IOContext, IndexInput,
+};
 use crate::util::bkd::{BKDConfig, IntersectVisitor};
 use crate::util::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::util::numeric::{sortable_bytes_to_int, sortable_bytes_to_long};
@@ -23,11 +26,28 @@ use crate::util::string_helper::long_to_base36;
 
 use super::field_infos::{FIELD_INFOS_CODEC, FIELD_INFOS_VERSION};
 use super::segment_infos::read_latest;
-use super::{FieldInfo, FieldInfos, Relation, SegmentInfo, SegmentInfos, VectorEncoding};
+use super::{
+    FieldInfo, FieldInfos, IndexOptions, Relation, SegmentInfo, SegmentInfos, VectorEncoding,
+};
 
-/// Reads a terms file's payload bytes, verifying its header and CRC footer.
-fn read_terms_payload(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
-    read_framed_payload(directory, name, id, TERMS_CODEC, TERMS_VERSION)
+/// Reads a block-tree `.tmd` payload and skips the postings terms header and
+/// the block-size vint that Lucene writes right after the `.tmd` header.
+///
+/// The returned bytes start at the block-tree field count, which is what
+/// [`BlockTreeTermsReader::open`] expects.
+fn read_block_tree_meta(directory: &dyn Directory, name: &str, id: &[u8]) -> Result<Vec<u8>> {
+    let payload = read_framed_payload(directory, name, id, TMD_CODEC, BLOCK_TREE_VERSION)?;
+    let mut input = ByteArrayDataInput::from_slice(&payload);
+    check_index_header(
+        &mut input,
+        lucene104_postings::TERMS_CODEC,
+        lucene104_postings::POSTINGS_VERSION,
+        lucene104_postings::POSTINGS_VERSION,
+        id,
+        "",
+    )?;
+    let _block_size = input.read_vint()?;
+    Ok(payload[input.position()..].to_vec())
 }
 
 /// Reads a codec file's payload bytes, verifying its header and CRC footer.
@@ -121,6 +141,24 @@ fn read_verified_file(
     Ok(bytes)
 }
 
+/// Reads a codec file whole like [`read_verified_file`], or returns an empty
+/// buffer when the file does not exist.
+///
+/// Lucene only creates `.pos`/`.pay` when the segment has positions/payloads,
+/// so their absence is expected.
+fn read_optional_verified_file(
+    directory: &dyn Directory,
+    name: &str,
+    codec: &str,
+    version: i32,
+    id: &[u8],
+) -> Result<Vec<u8>> {
+    if !directory.file_exists(name) {
+        return Ok(Vec::new());
+    }
+    read_verified_file(directory, name, codec, version, id)
+}
+
 /// Adapts one segment's tree walk to the reader's global document space.
 ///
 /// Deleted documents are dropped, live ones are shifted by the segment's
@@ -154,8 +192,8 @@ impl<V: IntersectVisitor> IntersectVisitor for SegmentIntersectVisitor<'_, V> {
 struct SegmentReader {
     info: SegmentInfo,
     field_infos: FieldInfos,
-    postings: PostingsReader,
-    terms: TermsDictReader,
+    postings: Lucene104PostingsReader,
+    terms: BlockTreeTermsReader,
     stored: Vec<Vec<(String, String)>>,
     norms: BTreeMap<i32, Vec<u8>>,
     term_vectors: BTreeMap<i32, Vec<TermVector>>,
@@ -254,26 +292,82 @@ impl SegmentReader {
             values
         };
 
+        let write_freqs = field_infos.as_slice().iter().any(|info| {
+            info.is_indexed() && info.index_options().subsumes(IndexOptions::DocsAndFreqs)
+        });
+
         let postings = {
-            let mut input = ChecksumIndexInput::new(
-                directory.open_input(&format!("{name}.pst"), IOContext::DEFAULT)?,
-            );
-            check_index_header(
-                &mut input,
-                POSTINGS_CODEC,
-                POSTINGS_VERSION,
-                POSTINGS_VERSION,
+            let doc = read_verified_file(
+                directory,
+                &format!("{name}.doc"),
+                DOC_CODEC,
+                lucene104_postings::POSTINGS_VERSION,
                 id,
-                "",
             )?;
-            PostingsReader::open(Box::new(input))?
+            let pos = read_optional_verified_file(
+                directory,
+                &format!("{name}.pos"),
+                POS_CODEC,
+                lucene104_postings::POSTINGS_VERSION,
+                id,
+            )?;
+            let pay = read_optional_verified_file(
+                directory,
+                &format!("{name}.pay"),
+                PAY_CODEC,
+                lucene104_postings::POSTINGS_VERSION,
+                id,
+            )?;
+            let fields = field_infos
+                .as_slice()
+                .iter()
+                .filter(|info| info.is_indexed())
+                .map(|info| {
+                    (
+                        info.number(),
+                        FieldPostingsOptions {
+                            index_options: info.index_options(),
+                            has_payloads: info.has_payloads(),
+                        },
+                    )
+                })
+                .collect();
+            Lucene104PostingsReader::new(doc, pos, pay, write_freqs, fields)
         };
 
         let terms = {
-            let tim = read_terms_payload(directory, &format!("{name}.tim"), id)?;
-            let tmd = read_terms_payload(directory, &format!("{name}.tmd"), id)?;
-            let tip = read_terms_payload(directory, &format!("{name}.tip"), id)?;
-            TermsDictReader::open(tim, &tmd, &tip)?
+            let tim = read_framed_payload(
+                directory,
+                &format!("{name}.tim"),
+                id,
+                TIM_CODEC,
+                BLOCK_TREE_VERSION,
+            )?;
+            let tip = read_framed_payload(
+                directory,
+                &format!("{name}.tip"),
+                id,
+                TIP_CODEC,
+                BLOCK_TREE_VERSION,
+            )?;
+            let tmd = read_block_tree_meta(directory, &format!("{name}.tmd"), id)?;
+            let options = field_infos
+                .as_slice()
+                .iter()
+                .filter(|info| info.is_indexed())
+                .map(|info| {
+                    (
+                        info.number(),
+                        BlockTreeFieldOptions {
+                            index_options: info.index_options(),
+                            has_payloads: info.has_payloads(),
+                        },
+                    )
+                })
+                .collect();
+            let tim_header = crate::codecs::codec_util::index_header_length(TIM_CODEC, "");
+            let tip_header = crate::codecs::codec_util::index_header_length(TIP_CODEC, "");
+            BlockTreeTermsReader::open(tim, tim_header, tip, tip_header, &tmd, options)?
         };
 
         let term_vectors = if field_infos
@@ -1030,7 +1124,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for posting in &segment.postings.postings(number, term_info)? {
+            for posting in &segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     docs.push(segment.doc_base + posting.doc);
                 }
@@ -1051,7 +1145,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for posting in &segment.postings.postings(number, term_info)? {
+            for posting in &segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     entries.push((segment.doc_base + posting.doc, posting.freq));
                 }
@@ -1072,7 +1166,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for posting in segment.postings.postings(number, term_info)? {
+            for posting in segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     entries.push((
                         segment.doc_base + posting.doc,
@@ -1102,7 +1196,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            for mut posting in segment.postings.postings(number, term_info)? {
+            for mut posting in segment.postings.postings(number, &term_info)? {
                 if segment.is_live(posting.doc as usize) {
                     posting.doc += segment.doc_base;
                     entries.push(posting);
@@ -1141,7 +1235,7 @@ impl IndexReader {
             let Some(term_info) = segment.terms.term_info(number, term) else {
                 continue;
             };
-            let Ok(postings) = segment.postings.postings(number, term_info) else {
+            let Ok(postings) = segment.postings.postings(number, &term_info) else {
                 continue;
             };
             for posting in postings {
@@ -1362,7 +1456,7 @@ impl IndexReader {
                 continue;
             };
             segments.push(SegmentCursor {
-                cursor: segment.postings.postings_enum(number, term_info)?,
+                cursor: segment.postings.postings_enum(number, &term_info)?,
                 doc_base: segment.doc_base,
                 live: &segment.live,
                 current: None,
@@ -1426,7 +1520,7 @@ pub struct MergedPostingsEnum<'a> {
 
 /// One segment's contribution to a [`MergedPostingsEnum`].
 struct SegmentCursor<'a> {
-    cursor: PostingsEnum,
+    cursor: Lucene104PostingsEnum,
     doc_base: i32,
     live: &'a [bool],
     /// The segment's next live document as a global id, or `None` at its end.

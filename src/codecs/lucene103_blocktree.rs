@@ -1551,13 +1551,9 @@ impl BlockTreeTermsReader {
     }
 
     /// Looks up one term's dictionary entry, or `None` when it is absent.
-    pub fn term_info(&self, field_number: i32, term: &[u8]) -> Result<Option<TermState>> {
-        let Some(meta) = self.fields.get(&field_number) else {
-            return Ok(None);
-        };
-        let Some(opts) = self.options.get(&field_number) else {
-            return Ok(None);
-        };
+    pub fn term_info(&self, field_number: i32, term: &str) -> Option<TermState> {
+        let meta = self.fields.get(&field_number)?;
+        let opts = self.options.get(&field_number)?;
         let trie_fp = (meta.index_start - self.tip_header_length) + meta.root_fp;
         seek_exact(
             &self.tim,
@@ -1566,8 +1562,10 @@ impl BlockTreeTermsReader {
             trie_fp,
             opts.index_options,
             opts.has_payloads,
-            term,
+            term.as_bytes(),
         )
+        .ok()
+        .flatten()
     }
 
     /// Reads every `(term, state)` of `field_number`, in term order.
@@ -2093,9 +2091,10 @@ mod tests {
 
                 // Point lookups match too, and absent terms return `None`.
                 for (term, state) in &want {
-                    assert_eq!(reader.term_info(0, term).unwrap(), Some(*state), "{term:?}");
+                    let key = std::str::from_utf8(term).unwrap();
+                    assert_eq!(reader.term_info(0, key), Some(*state), "{term:?}");
                 }
-                assert_eq!(reader.term_info(0, b"not-a-term").unwrap(), None);
+                assert_eq!(reader.term_info(0, "not-a-term"), None);
                 assert_eq!(reader.num_terms(7), None);
 
                 // The enumerator walks the same terms and supports `seek_ceil`.

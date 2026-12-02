@@ -111,7 +111,7 @@ Lucene-shaped. The `codecs::Codec` abstraction is the extension point for the
 per-segment formats, and the first concrete codec, `codecs::Lucene90Codec`, is
 registered under Lucene's own name.
 
-Seven formats are ported to Lucene's exact byte layout and covered by
+Nine formats are ported to Lucene's exact byte layout and covered by
 byte-for-byte tests that compare a real commit's files against the documented
 layout:
 
@@ -145,14 +145,23 @@ layout:
   `Lucene90PointsFormatData`/`Index`/`Meta`): the BKD tree in `util::bkd`, with
   its leaf common-prefix and cardinality compression, prefix-coded packed
   index, the `DocIdsWriter` doc-id encodings, and the per-field metadata that
-  records the tree shape and absolute file pointers.
+  records the tree shape and absolute file pointers;
+- postings (`.doc`/`.pos`/`.pay`/`.psm`,
+  `Lucene104PostingsWriter{Doc,Pos,Pay,Meta}`): the packed 256-document blocks
+  with their competitive impacts, `ForUtil`/`PForUtil` doc and frequency
+  encodings, the level-1 skip records, the packed positions, and the payload
+  lengths/bytes that full position blocks keep in `.pay` (with the trailing
+  partial block interleaved into `.pos`);
+- term dictionary (`.tim`/`.tip`/`.tmd`,
+  `BlockTreeTermsDict`/`BlockTreeTermsIndex`/`BlockTreeTermsMeta`): the
+  Lucene103 block tree, with its shared-prefix blocks, the `.tip` trie and its
+  floor splits, the run-length-coded term statistics, and each term's postings
+  term state (byte pointers into `.doc`/`.pos`/`.pay`).
 
-The remaining per-segment formats (postings and the terms dictionary) are
-still ruscene-native layouts — they read back what ruscene wrote, and are
-covered by round-trip tests, but they are not yet byte-compatible with Lucene's
-own files. Each follows the pattern established by the seven above: port it to
-Lucene's layout, register its codec names on `Lucene90Codec`, and add a
-byte-for-byte test.
+The remaining gaps are the postings skip-list reader accelerations (ruscene
+walks a term's blocks sequentially), suffix compression in the block tree (LZ4
+and `LowercaseAsciiCompression`), and the segment-level `segments_N`/`.si`
+files, which follow Lucene's shape but are not compared byte-for-byte.
 
 ## Testing
 

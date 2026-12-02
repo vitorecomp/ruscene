@@ -13,9 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::codecs::{
-    POSTINGS_CODEC, POSTINGS_VERSION, TERMS_CODEC, TERMS_VERSION, live_docs, lucene90_doc_values,
-    lucene90_stored_fields, lucene90_term_vectors, norms, points, postings, vector_index,
-    vector_values, write_compound_file, write_footer, write_index_header,
+    live_docs, lucene90_doc_values, lucene90_stored_fields, lucene90_term_vectors,
+    lucene103_blocktree, lucene104_postings, norms, points, vector_index, vector_values,
+    write_compound_file, write_footer, write_index_header,
 };
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -30,7 +30,7 @@ use super::merge::merge_segments;
 use super::merge_policy::MergePolicy;
 use super::segment_info::{SEGMENT_INFO_CODEC, SEGMENT_INFO_VERSION};
 use super::segment_infos::{SegmentInfos, read_latest};
-use super::{IndexReader, SegmentData, SegmentInfo, SegmentWriter};
+use super::{FieldInfo, IndexOptions, IndexReader, SegmentData, SegmentInfo, SegmentWriter};
 
 /// The conventional name of the exclusive lock an [`IndexWriter`] holds.
 pub const WRITE_LOCK_NAME: &str = "write.lock";
@@ -508,51 +508,7 @@ impl IndexWriter {
         )?;
         files.insert(field_infos_file);
 
-        let written = postings::write_all(&data.postings)?;
-
-        let postings_file = format!("{name}.pst");
-        write_index_file(
-            &*self.directory,
-            &postings_file,
-            POSTINGS_CODEC,
-            POSTINGS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.pst),
-        )?;
-        files.insert(postings_file);
-
-        let tim_file = format!("{name}.tim");
-        write_index_file(
-            &*self.directory,
-            &tim_file,
-            TERMS_CODEC,
-            TERMS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.terms.tim),
-        )?;
-        files.insert(tim_file);
-
-        let tmd_file = format!("{name}.tmd");
-        write_index_file(
-            &*self.directory,
-            &tmd_file,
-            TERMS_CODEC,
-            TERMS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.terms.tmd),
-        )?;
-        files.insert(tmd_file);
-
-        let tip_file = format!("{name}.tip");
-        write_index_file(
-            &*self.directory,
-            &tip_file,
-            TERMS_CODEC,
-            TERMS_VERSION,
-            &id,
-            |out| out.write_bytes(&written.terms.tip),
-        )?;
-        files.insert(tip_file);
+        files.extend(write_postings_and_terms(&*self.directory, name, &id, data)?);
 
         let norms_data_file = format!("{name}.nvd");
         let norms_meta_file = format!("{name}.nvm");
@@ -786,6 +742,198 @@ fn delete_index_files(directory: &dyn Directory) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Writes a segment's Lucene104 postings (`.doc`/`.pos`/`.pay`/`.psm`) and its
+/// Lucene103 block-tree terms dictionary (`.tim`/`.tip`/`.tmd`), returning the
+/// names of the files created.
+///
+/// The postings writer produces the bodies and each term's body-relative
+/// pointers; the block-tree writer turns those (offset by the postings file
+/// header lengths) into the term dictionary, and every file is framed with its
+/// Lucene index header.
+fn write_postings_and_terms(
+    directory: &dyn Directory,
+    name: &str,
+    id: &[u8; ID_LENGTH],
+    data: &SegmentData,
+) -> Result<BTreeSet<String>> {
+    let index_header_length = crate::codecs::codec_util::index_header_length;
+    let mut files = BTreeSet::new();
+
+    let doc_header = index_header_length(lucene104_postings::DOC_CODEC, "");
+    let pos_header = index_header_length(lucene104_postings::POS_CODEC, "");
+    let pay_header = index_header_length(lucene104_postings::PAY_CODEC, "");
+    let tim_header = index_header_length(lucene103_blocktree::TIM_CODEC, "");
+    let tip_header = index_header_length(lucene103_blocktree::TIP_CODEC, "");
+    let tmd_header = index_header_length(lucene103_blocktree::TMD_CODEC, "");
+
+    let write_freqs =
+        data.field_infos.as_slice().iter().any(|info| {
+            info.is_indexed() && info.index_options().subsumes(IndexOptions::DocsAndFreqs)
+        });
+    let has_positions = data.postings.iter().any(|field| field.has_positions);
+    let has_payloads = data.postings.iter().any(|field| field.has_payloads);
+
+    let written = lucene104_postings::write_all(
+        &data.postings,
+        [doc_header, pos_header, pay_header],
+        write_freqs,
+        &data.norms,
+    )?;
+
+    let mut field_terms = Vec::with_capacity(data.postings.len());
+    for field in &data.postings {
+        let Some(field_written) = written.terms.get(&field.field_number) else {
+            continue;
+        };
+        if field_written.is_empty() {
+            continue;
+        }
+        let info = data.field_infos.field_info_by_number(field.field_number);
+        let index_options = info.map_or(IndexOptions::Docs, FieldInfo::index_options);
+        let has_field_payloads = info.is_some_and(FieldInfo::has_payloads);
+        let terms = field_written
+            .iter()
+            .map(|(term, metadata)| lucene103_blocktree::Term {
+                bytes: term.as_bytes().to_vec(),
+                state: lucene103_blocktree::TermState {
+                    doc_start_fp: doc_header + metadata.doc_start_fp,
+                    pos_start_fp: pos_header + metadata.pos_start_fp,
+                    pay_start_fp: pay_header + metadata.pay_start_fp,
+                    doc_freq: metadata.doc_freq,
+                    total_term_freq: metadata.total_term_freq,
+                    singleton_doc_id: metadata.singleton_doc_id,
+                    last_pos_block_offset: metadata.last_pos_block_offset,
+                },
+            })
+            .collect();
+        field_terms.push(lucene103_blocktree::FieldTerms {
+            field_number: field.field_number,
+            index_options,
+            has_payloads: has_field_payloads,
+            terms,
+            doc_count: docs_seen(field),
+            min_term: field_written.keys().next().unwrap().as_bytes().to_vec(),
+            max_term: field_written
+                .keys()
+                .next_back()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        });
+    }
+    let terms =
+        lucene103_blocktree::write_terms(&field_terms, [tim_header, tip_header, tmd_header])?;
+
+    let doc_file = format!("{name}.doc");
+    write_index_file(
+        directory,
+        &doc_file,
+        lucene104_postings::DOC_CODEC,
+        lucene104_postings::POSTINGS_VERSION,
+        id,
+        |out| out.write_bytes(&written.doc),
+    )?;
+    files.insert(doc_file);
+
+    if has_positions {
+        let pos_file = format!("{name}.pos");
+        write_index_file(
+            directory,
+            &pos_file,
+            lucene104_postings::POS_CODEC,
+            lucene104_postings::POSTINGS_VERSION,
+            id,
+            |out| out.write_bytes(&written.pos),
+        )?;
+        files.insert(pos_file);
+    }
+    if has_payloads {
+        let pay_file = format!("{name}.pay");
+        write_index_file(
+            directory,
+            &pay_file,
+            lucene104_postings::PAY_CODEC,
+            lucene104_postings::POSTINGS_VERSION,
+            id,
+            |out| out.write_bytes(&written.pay),
+        )?;
+        files.insert(pay_file);
+    }
+
+    let meta_file = format!("{name}.psm");
+    write_index_file(
+        directory,
+        &meta_file,
+        lucene104_postings::META_CODEC,
+        lucene104_postings::POSTINGS_VERSION,
+        id,
+        |out| out.write_bytes(&written.meta),
+    )?;
+    files.insert(meta_file);
+
+    let tim_file = format!("{name}.tim");
+    write_index_file(
+        directory,
+        &tim_file,
+        lucene103_blocktree::TIM_CODEC,
+        lucene103_blocktree::TERMS_VERSION,
+        id,
+        |out| out.write_bytes(&terms.tim),
+    )?;
+    files.insert(tim_file);
+
+    let tip_file = format!("{name}.tip");
+    write_index_file(
+        directory,
+        &tip_file,
+        lucene103_blocktree::TIP_CODEC,
+        lucene103_blocktree::TERMS_VERSION,
+        id,
+        |out| out.write_bytes(&terms.tip),
+    )?;
+    files.insert(tip_file);
+
+    // The `.tmd` carries the postings terms header and the block-size vint
+    // between its own header and the block-tree field metadata.
+    let tmd_file = format!("{name}.tmd");
+    {
+        let mut output =
+            ChecksumIndexOutput::new(directory.create_output(&tmd_file, IOContext::DEFAULT)?);
+        write_index_header(
+            &mut output,
+            lucene103_blocktree::TMD_CODEC,
+            lucene103_blocktree::TERMS_VERSION,
+            id,
+            "",
+        )?;
+        write_index_header(
+            &mut output,
+            lucene104_postings::TERMS_CODEC,
+            lucene104_postings::POSTINGS_VERSION,
+            id,
+            "",
+        )?;
+        output.write_vint(lucene104_postings::POSTINGS_BLOCK_SIZE as i32)?;
+        output.write_bytes(&terms.tmd)?;
+        write_footer(&mut output)?;
+        output.close()?;
+    }
+    files.insert(tmd_file);
+
+    Ok(files)
+}
+
+/// The number of documents that contain at least one term of `field`.
+fn docs_seen(field: &crate::codecs::FieldPostings) -> i32 {
+    let mut docs = BTreeSet::new();
+    for postings in field.terms.values() {
+        for posting in postings {
+            docs.insert(posting.doc);
+        }
+    }
+    docs.len() as i32
 }
 
 fn write_index_file(

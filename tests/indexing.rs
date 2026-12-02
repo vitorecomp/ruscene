@@ -924,7 +924,7 @@ fn writer_can_pack_segments_into_compound_files() {
     let files = directory.list_all().unwrap();
     assert!(files.iter().any(|file| file.ends_with(".cfs")));
     assert!(files.iter().any(|file| file.ends_with(".cfe")));
-    assert!(!files.iter().any(|file| file.ends_with(".pst")));
+    assert!(!files.iter().any(|file| file.ends_with(".doc")));
     assert!(!files.iter().any(|file| file.ends_with(".fdt")));
 
     let reader = IndexReader::open(Box::new(directory)).unwrap();
@@ -937,6 +937,36 @@ fn writer_can_pack_segments_into_compound_files() {
             .unwrap()
             .total_hits,
         1
+    );
+}
+
+#[test]
+fn commit_writes_lucene_postings_and_terms_files() {
+    let directory = RamDirectory::new();
+    let mut writer = IndexWriter::new(IndexWriterConfig::default(), Box::new(directory.clone()));
+    add_document(&mut writer, "One", "quick brown fox", None);
+    writer.commit().unwrap();
+    writer.close().unwrap();
+
+    let files = directory.list_all().unwrap();
+    for extension in [".doc", ".pos", ".psm", ".tim", ".tip", ".tmd"] {
+        assert!(
+            files.iter().any(|name| name.ends_with(extension)),
+            "missing {extension} among {files:?}"
+        );
+    }
+    // The ruscene-native postings file is gone.
+    assert!(!files.iter().any(|name| name.ends_with(".pst")));
+
+    // And the segment reads back through the new formats.
+    let reader = IndexReader::open(Box::new(directory)).unwrap();
+    assert_eq!(reader.postings("body", "fox").unwrap(), vec![0]);
+    assert_eq!(reader.terms("body"), vec!["brown", "fox", "quick"]);
+    assert_eq!(reader.doc_freq("body", "fox"), 1);
+    assert_eq!(reader.total_term_freq("body", "fox"), 1);
+    assert_eq!(
+        reader.postings_detailed("body", "fox").unwrap(),
+        vec![(0, 1, vec![2])]
     );
 }
 
